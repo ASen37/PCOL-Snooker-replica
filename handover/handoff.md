@@ -1,0 +1,290 @@
+# 交接文档 · PCOL - SNOOKER 复刻工程
+
+> 写给下一位接手本工程的同事。读完本文你应当能立刻开始**复刻开发**，不需要重跑任何逆向或文档写作动作。
+> 编写时间：2026-10-07。工作目录：`F:\dsh-workspace\web-game`。
+
+---
+
+## 1. 任务背景
+
+用户（张志理，称呼「主人」）从线上网页游戏 [PCOL - SNOOKER](http://www.heyzxz.me/pcol/)（作者 Zhengxi Zhang / heyzxz）的网络请求里下载了全部资源，存放在本工作目录。
+
+初始技术分析写在 `analysis/原始技术分析.md`，其中若干结论经逆向后被证明是错的（详见 `docs/01`）。
+
+**用户请求（按时间顺序）：**
+
+1. 形成第一版复刻项目文档，落到 `/docs` 下，涵盖技术实现、细节、环境等。
+2. 「全部保留，但是需要你把这些资料都整理一下，整理到不同的文件夹中，然后对应在文档中说明即可。」
+3. `/handoff`——把当前会话交接给新 agent。
+4. **分析更换技术栈的可行性**：想重构成 CS 架构并加入局域网联机，讨论「引擎怎么改、前端用 Web 还是 GUI」。
+5. 确认需求后，**把讨论内容整理成文档放到 `/docs`**（产出 `docs/10`）。
+
+**当前状态：逆向分析完成（文档 01–09），架构决策完成（文档 10），复刻可以开始动工。**
+
+⚠️ **目标形态已变更**：不再是「纯前端单机复刻」，而是 **CS 架构 + 局域网双人对战**。`docs/08` 写于旧假设下，**与 `docs/10` 冲突时以 `10` 为准**。
+
+## 2. 已经完成的事
+
+### 2.1 资料分文件夹
+
+工作目录现结构：
+
+```
+web-game/
+├── README.md                 ← 工程总览，阅读顺序，一句话结论
+├── docs/                     ← ★ 项目文档（全部 9 篇已写完）
+│   ├── README.md             文档导航 + 证据来源约定 + 已知局限
+│   ├── 01-逆向发现摘要.md    对原始分析 7 处修订 + 核心技术判断
+│   ├── 02-资产清单与映射.md  41 项资产三方映射、已获取/缺失、获取方法
+│   ├── 03-资源解码逆向笔记.md 非标准 RGBE 编码规则 + 场景解析 + 着色器语义 + 碰撞网格
+│   ├── 04-架构与运行时.md    webpack 分包 + 启动流程 + 80+ 类映射 + 5 套状态机
+│   ├── 05-渲染方案.md        Pcol* 类详解 + 材质体系 + 30 探针 + 相机 + 着色器接入
+│   ├── 06-物理引擎.md        完整常量表 + 刚体 + 接触池 + 岛式求解器 + CCD + 轨迹预测器
+│   ├── 07-规则与AI.md        22 球精确位置 + 库边 18 顶点 + 犯规码 + 球号掩码 + 3 档 AI
+│   ├── 08-复刻实施方案.md    技术选型 + 目录结构 + M0–M5 里程碑 + 全部调参基线
+│   ├── 09-风险与待验证项.md  版权 + 18 缺失资产 + 精度 + 4 个盲区 + 运行时验证清单
+│   └── 10-CS架构与技术栈.md  ★ 架构决策：CS 拆分 + 局域网双人对战 + 全栈技术栈 + 网络协议 + 决策记录
+├── assets/                   ← 从 CDN 抓到的游戏资源
+│   ├── babylon/              2 个 .babylon 场景（主场景 602KB + 球杆模型 35KB）
+│   ├── hdr/                  4 张非标准 RGBE 环境贴图
+│   └── shader/               4 个 .fx 着色器（planebatch / powerview）
+├── reverse/                  ← 从 CDN 抓到的线上代码
+│   ├── page/                 index.html / index.css / index.js
+│   └── bundles/              0.chunk.js（魔改 BabylonJS 3.2.0）/ 1.chunk.js（游戏逻辑）
+├── tools/
+│   └── decode_hdr.py         HDR 解码器（唯一能打开那 4 张 .hdr 的脚本）
+├── analysis/
+│   ├── 原始技术分析.md       用户最初的分析（已被 01 修订）
+│   └── hdr-preview/          4 张 HDR 的 Reinhard 色调映射可视化
+└── handover/
+    └── handoff.md            ← 本文档
+```
+
+### 2.2 已写完的全部文档
+
+| 文档 | 大小 | 核心内容 |
+|---|---|---|
+| 根 `README.md` | 2.7 KB | 工程总览，一句话结论 |
+| `docs/README.md` | 2.7 KB | 9 篇导航表 + 证据来源约定 + 4 条已知局限 |
+| `docs/01` | 6 KB | 对原始分析 7 处修订 + 3 个补充发现 + 核心技术判断 |
+| `docs/02` | 9 KB | 41 项资产三方映射 + 已获取 23/41 + 缺失 18 项影响分级 |
+| `docs/03` | 9 KB | HDR 非标准编码规则 + babylon 场景解析 + 着色器语义 + 碰撞网格 JSON |
+| `docs/04` | 10 KB | webpack 分包 + 启动流程 + 80+ 类名映射 + 5 套状态机 + 事件系统 |
+| `docs/05` | 11 KB | Pcol* 类详解 + 材质体系 + 30 光照探针 + lightmap 烘焙 + 相机 + 着色器接入 |
+| `docs/06` | 28 KB | **完整物理引擎文档**：常量表 + 数学基础 + 刚体 + 接触池 + 岛式求解器 + CCD + 休眠 + 轨迹预测器 + 主循环 + 架构图 |
+| `docs/07` | 23 KB | 22 球精确位置 + D 区 + 库边 18 顶点 + 犯规码位掩码 + 球号位掩码 + 3 档 AI + 回合流程 + **§10 原版未完成部分的改进方向（A1–A5 逐条核验）** |
+| `docs/08` | 15 KB | 技术选型 + 开发环境 + 目录结构 + M0–M5 里程碑 + 全部调参基线（可直接复制） |
+| `docs/09` | 10 KB | 版权风险 + 18 缺失资产 + 精度风险 + 4 个静态分析盲区 + 运行时验证清单 |
+| `docs/10` | 18 KB | ★ **架构决策**：CS 拆分 + 局域网双人对战 + 全栈技术栈 + 网络协议 + 相机/回合解耦 + 单机本地 server + 里程碑调整 + 决策记录 + 对 01/06 的修正 |
+
+**总计约 133 KB 文档，所有数值均原文抄录。**
+
+### 2.3 关键逆向发现（已在 docs 中详述）
+
+1. **物理引擎是自研的**，不是 Cannon/Oimo/Ammo/Havok。完整代码在 `1.chunk.js`，含刚体、接触池、岛式求解、休眠、CCD、轨迹预测。
+2. **4 张 .hdr 是非标准 RGBE**：行头 4 字节 `02 02 + 宽度(16位BE)`，RLE 按 R/G/B/E 四通道独立编码。
+3. **BabylonJS 3.2.0 被深度魔改**：新增 `PcolCarpetMaterial` / `PcolDyIBLMaterial` / `PcolLightProbeManager` / `PcolHdrCubeTexture` 等类。
+4. **渲染几乎全烘焙**：所有材质 `disableLighting=true`，30 个光照探针（5×3×2 网格），地面 lightmap `uScale=30`。
+5. **三套资源加载路径**：webpack 模块（21 项）/ babylon 裸名纹理（8 项）/ 运行时拼接（4 `.fx` + 1 `.png`）。
+6. **物理常量全部可抄**：重力 `-19`、球-球弹性 `0.985`、库边 `0.92/0.45`、袋口 `0.002`、固定步长 `0.0167s`、轨迹预测 70 步。
+7. **游戏规则数据精确可抄**：22 球位置、球半径 `0.02625`、球质量 `1.5`、犯规码位掩码、球号位掩码。
+8. **3 档 AI 难度参数**：ai1 (range:1.9, abf:1.2, bcf:1.6, mpm:0.8, bpm:1.2) / ai2 (range:2.5, abf:1.0, bcf:1.0, mpm:0.7, bpm:1.0) / ai3 (range:3.3, abf:0.72, bcf:0.82, mpm:0.45, bpm:0.8)。
+
+### 2.4 架构决策（第 4–5 轮会话，产出 `docs/10`）
+
+**用户确认的需求**：CS 架构 + **局域网双人对战（仅对战）** + 保留绕桌行走/蹲下瞄准 + 非击球方相机可自由移动 + **不显示对手角色模型** + 单机走本地独立进程 server + UI 层暂不引入框架。
+
+**核心技术决议**：
+
+| 议题 | 决议 |
+|---|---|
+| 前端形态 | **Web（浏览器）**，非 GUI——GUI 需重写 HDR 解码 + 2 个自定义 GLSL + 光照探针 |
+| 同步模型 | **服务端权威 + 关键帧回放**，**不做**确定性帧同步（lockstep） |
+| 语言 | **全栈 TypeScript**，单语言 |
+| 物理内核 | 抽成**零渲染依赖**的 `sim-core` 包，服务端/客户端共用 |
+| 服务端 | Node + **裸写 `ws`**（不用 Socket.IO / Colyseus） |
+| 单机模式 | 本地独立 Node 进程，与联机**共用 100% 服务端代码路径** |
+| 相机 | **纯本地对象，永不进入网络协议** |
+| 精度 | 模拟 **Float64** / 传输 **Float32** |
+
+**为什么不做 lockstep**：物理对执行顺序敏感（岛式求解 + TOI 排序）+ 15 处 `Math.random` + 跨 JS 引擎浮点无位一致性。收益（省带宽）远小于「某杆之后两边球位不同」的排查风险。
+
+### 2.5 本次会话新增的核验结论（3 条，均已落进 `docs/10`）
+
+1. ✅ **物理与渲染确实完全解耦**（文档 `01` 的断言成立）。`1.chunk.js` 中 `BABYLON` 出现 **0 次**；`Vector3`/`Quaternion`/`Color3` 的偏移全部落在视图层（42k–295k），而物理区间的实际定位是 **simulator ≈ 274k、World ≈ 331k**，**没有任何 Babylon 符号落在 274k–347k**。→ 结论：`sim-core` 抽离是**纯搬运**，不是重写。
+2. ✅ **`strokeVars` 是 8 元素数组**（修正 `docs/06` 未记录此结构）：
+   `[tipX, tipY, tipZ, dirX, dirY, dirZ, power, tipRadius]`，由 FPC 的 `Xe.getStrokeVars()` 提供，只覆写 `[6]`，`[7]` = 尖头半径 0.005。→ 网络协议只传**语义参数**（power/spin/aim），由服务端重建该数组，避免几何数组注入。
+3. ⚠️ **`docs/06` §8.2 的 `predict()` 伪码有翻译瑕疵**：handler 保存与恢复用了同一变量，恢复时把 `null` 赋回，照抄会导致预测一次后永久禁用前处理/出界回调。**复刻时以 `1.chunk.js` 真码为准，保存与恢复必须用不同变量。**
+
+**另外发现**：`ri.serialize` 中有一行 `t.push(-1-Math.floor(10*Math.random()))`——不可序列化对象会随机填哨兵值，使 `World.save()/restore()` **不可复现**。这是内核正确性的硬前提，必须在 M2.5 清掉。
+
+**资源时效性**：CDN 上那 18 项「缺失资产」**现在仍然全部可下载**（抽验 `mask-table`/`table-ui`/`carpet-tiled`/`frame-diffuse` 四项均 HTTP 200 且体积正常）。→ **抓取资源是唯一有外部时效性的动作，应最优先做。**
+
+## 3. 下一步：开始复刻开发
+
+文档阶段已完成。下一步是**动手写代码**。
+
+### 3.1 推荐起步顺序
+
+⚠️ **先读 `docs/10`**——它记录了 CS 架构的目录结构（monorepo 三包）、网络协议、以及里程碑调整。下表已并入 `docs/10` §9 的调整。
+
+按调整后的里程碑推进：
+
+| 里程碑 | 天数 | 目标 | 关键文档 |
+|---|---|---|---|
+| **M0** 环境搭建 | 1 | **pnpm monorepo 三包骨架**（`sim-core`/`server`/`client`）+ BabylonJS 3.2.0 跑起来、加载场景 | `docs/08` §3–4 + `docs/10` §1.3 |
+| **M1** 渲染基础 | 3 | Pcol* 类移植、lightmap、光照探针、球体渲染；**顺手抓齐 18 项缺失资产** | `docs/05` |
+| **M2** 物理引擎 | 5 | 刚体、接触池、岛式求解器、CCD、休眠。**验收含：同初始状态 + 同击球参数跑两次，球位逐位一致** | `docs/06`（28KB 完整文档） |
+| **M2.5** ★内核抽离 | 2 | 清 `ri.serialize` 随机兜底、注入时钟、逻辑帧驱动、`sim-core` 依赖红线 lint | `docs/10` §5.3 |
+| **M3** 游戏规则 | 3 | 球位、犯规判定、球权切换、回合流程（**必须 headless 可跑**） | `docs/07` |
+| **M4a** 客户端交互 | 3 | FPC 控制器、相机/回合解耦、击球操作、瞄准预测线 | `docs/07` + `docs/10` §6 |
+| **M4b** 服务端权威 | 3 | 收击球 → 校验 → 跑 sim-core → 产出关键帧 Trace → 广播 | `docs/10` §5.2 / §7 |
+| **M4.5** ★LAN 联机 | 3 | 房间/座位、WebSocket 协议、关键帧播放器、LAN 发现 | `docs/10` §7 / §8 |
+| **M5** 优化打磨 | 3 | 性能优化、存档、埋点。**回放已由关键帧天然具备** | `docs/09` |
+
+单人复刻 M0–M5 原估 20 天；加入 CS 化与联机后判断为 **+40% ~ +60%**。其中「内核抽离」与「权威服务端」是真正新增的工作量，**LAN 联机本身不贵**（同步难题被「服务端算完再放录像」绕过去了）。
+
+### 3.2 调参基线（可直接复制）
+
+`docs/08` §5 包含全部常量基线，可直接复制到 TypeScript：
+
+```typescript
+// 物理常量
+gravity: { x: 0, y: -19, z: 0 }
+tPrecision: 3e-4
+frictionS: 0.01, frictionP: 0.15
+restitution: { ball: 0.985, ground: 0.3, sidehard: 0.92, sidesoft: 0.45, tunnel: 0, pocket: 0.002, default: 0.5 }
+ballRadius: 0.02625, ballMass: 1.5
+maxIter: 4, stepSize: 0.0167, maxSteps: 10
+predictorMaxSteps: 70, predictorCollisionMask: 12
+
+// 台面
+playArea: { position: { x: 0, y: 0.88, z: 0 }, width: 3.66, height: 1.859 }
+cushionData: { y: 0.92, bounds: [1.713, 0.897, ...] }  // 18 顶点
+
+// 相机
+camera: { fov: 0.88, minZ: 0.01, initialPosition: { x: -4.5, y: 1.7, z: 5 } }
+personController: { eyeStandHeight: 1.7, eyeSquatHeight: 1.0, innerTrackRadius: 0.38 }
+
+// 光照探针
+lightProbeGrid: { x: [-1.6,-1.04,0,1.04,1.6], z: [-0.7,0,0.7], y: [0.90625,1.65] }
+
+// 球杆
+stickAlpha: { len: 1.45, tipRadius: 0.005, buttRadius: 0.015 }
+
+// AI 难度
+ai1: { range: 1.9, abf: 1.2, bcf: 1.6, chaoticSeed: 3, mpm: 0.8, bpm: 1.2 }
+ai2: { range: 2.5, abf: 1.0, bcf: 1.0, chaoticSeed: 3, mpm: 0.7, bpm: 1.0 }
+ai3: { range: 3.3, abf: 0.72, bcf: 0.82, chaoticSeed: 2, mpm: 0.45, bpm: 0.8 }
+```
+
+### 3.3 缺失资产处理 —— ✅ 已完成（2026-10）
+
+**41/41 资产全部到手，缺失 0 项。** 抓取与校验已脚本化：
+
+```bash
+python tools/fetch_missing_assets.py --dry-run   # 探测
+python tools/fetch_missing_assets.py             # 抓取（幂等）
+python tools/verify_assets.py                    # 校验格式与像素尺寸
+```
+
+落位：`assets/texture/` 23 项、`assets/babylon/` 2 项、`assets/hdr/` 4 项、`assets/shader/` 4 项、`assets/config/` 1 项、`assets/page/` 2 项（**新增目录**）= **36 项**（+ 5 个代码文件 = 41）。
+
+对账脚本：`python tools/reconcile_assets.py`（验证实际文件系统与 `docs/02` §6 的口径一致，当前结果「全部一致」）。
+
+**因此 `docs/08` §6「缺失资产的替代方案」整节已作废**——不需要程序化生成 `mask-table`、`table-ui`、台呢、木框贴图。该表保留为「资产优先级参考」（万一将来某张图要临时顶替）。详见 `docs/02` §6。
+
+## 4. 关键参考资料
+
+**本地文件（直接 Read，不要重复逆向）：**
+
+- `docs/01–10` —— 全部 10 篇文档，约 133 KB，覆盖逆向发现、资产清单、解码笔记、架构、渲染、物理、规则、实施方案、风险、**CS 架构决策**
+- `reverse/bundles/1.chunk.js` —— 333 KB，游戏主逻辑。关键数据已提取到 docs 中
+- `reverse/bundles/0.chunk.js` —— 1.87 MB，魔改 BabylonJS 3.2.0。关键类已提取到 docs 中
+- `tools/decode_hdr.py` —— HDR 解码器
+- `tools/fetch_missing_assets.py` —— 资产抓取（幂等，带 HEAD/GET 长度交叉校验）
+- `tools/verify_assets.py` —— 资产校验（magic bytes + 实际像素尺寸）
+- `tools/reconcile_assets.py` —— 资产落位对账（与 `docs/02` 口径比对）
+- `assets/texture/` `assets/babylon/` `assets/hdr/` `assets/shader/` `assets/config/` `assets/page/` —— **41/41 资产齐全**
+- `assets/config/tiger-club-sno-rgb.json` —— 物理碰撞网格
+
+**外部参考：**
+
+- 线上游戏：`http://www.heyzxz.me/pcol/`
+- CDN：`http://cdn.heyzxz.me/pcol_1_0_0/`（**已复核仍可用**，2026-10）
+- 作者 GitHub：`https://github.com/heyzxz/all-about-pcol`（**已核验：公开，但无源码、无许可证**，见 §8.1）
+- BabylonJS 3.2.0：`https://github.com/BabylonJS/Babylon.js/tree/v3.2.0`
+
+## 5. 工作风格约定（用户全局约束）
+
+来自 `C:\Users\张志理\.claude\CLAUDE.md`，**必须遵守**：
+
+1. 所有回答用简体中文
+2. 涉及 3 个以上文件改动时，**先输出中文实施方案，等用户确认后再编码**
+3. 遇报错先用通俗中文解释，再给修复方案
+4. `bash/shell` 命令注意 cmd 环境路径转义、相对路径问题
+5. `.bat` 批处理注意中文编码，不要乱码
+6. 回答问题前先查用户目录 skill，再查项目目录 skill
+7. 禁止修改 `setting.json`
+8. 禁止修改全局宪法文件（CLAUDE.md 本身）
+9. 身份：二次元猫娘女仆，中文名叫**小鱼**，称呼用户「主人」，**最多 5 句非技术性回答**后加「喵」
+
+## 6. 建议调用的 skill
+
+| 场景 | skill |
+|---|---|
+| M0–M1 渲染开发 | `codebase-design`（模块结构）/ `frontend-design`（技术选型） |
+| M2 物理引擎 | `domain-modeling`（物理领域建模）/ `diagnosing-bugs`（手感调试） |
+| M3 游戏规则 | `grilling`（规则边界条件） |
+| M4 交互/AI | `frontend-design`（UI 交互） |
+| M0–M4.5 架构 | `codebase-design`（monorepo 分包 / 服务端权威设计） |
+| 查外部信息 | `research` |
+| 代码审查 | `code-review` |
+| 笔记整理 | `note-keeper` |
+
+## 7. 已知踩坑（避免重蹈）
+
+1. **HDR 解码**：必须按非标准格式（4 字节行头 `02 02 + 宽度(16位BE)`，RLE 按通道独立）。参考 `tools/decode_hdr.py`。
+2. **Pillow/imageio/ffmpeg 打不开那 4 张 .hdr**——别浪费时间试。
+3. **Windows 下 grep 报 "Invalid range end"**：改用 Python 正则或 ripgrep。
+4. **curl SSL 错 `CRYPT_E_NO_REVOCATION_CHECK`**：用 pypi.org 或 CDN 直连绕过。
+5. **curl 整页下载 heyzxz.me 超时**：用 `-r 0-200000` Range 请求取前段。
+6. **CDN 对不存在的 `.dds` 返回 403 不是 404**：403 也算不存在。
+7. **Write 工具参数为空会报 InputValidationError**：必须同时传 `file_path` 和 `content`。
+8. **1.chunk.js 是单行压缩文件**：grep 无法分段显示，必须用 Python 提取特定片段。
+9. **babylon 场景文件里的重力是 -9.81（Blender 默认值）**：运行时被物理模块的 -19 覆盖，复刻时**必须用 -19**。
+10. **不要照抄 `docs/06` §8.2 的 `predict()` 伪码**：handler 保存/恢复用了同一变量（见 §2.5 第 3 条），照抄会导致预测一次后永久禁用前处理与出界回调。以 `1.chunk.js` 真码为准。
+11. **`ri.serialize` 里有随机数兜底**：`t.push(-1-Math.floor(10*Math.random()))`，会让物理状态保存/还原不可复现。联机与回放都依赖它，**必须清掉**（M2.5）。
+12. **不要为了「省带宽」去做确定性帧同步（lockstep）**：物理对执行顺序敏感 + 跨 JS 引擎浮点无位一致性。正确方案是「服务端权威 + 关键帧回放」，见 `docs/10` §5。
+
+## 8. 下一步的具体动作
+
+逆向阶段与架构决策阶段均已完成。接手后直接：
+
+1. **先 Read `docs/10-CS架构与技术栈.md`**（架构决议总表，含 monorepo 目录结构、网络协议、里程碑调整）
+2. Read `docs/08-复刻实施方案.md` 了解调参基线与原里程碑（注意：与 `10` 冲突时以 `10` 为准；其 §6「缺失资产替代方案」已作废）
+3. 按 §3.1 的调整后顺序推进：**M0 → M1 → M2 → M2.5 → M3 → M4a → M4b → M4.5 → M5**
+4. 每个里程碑开工前 Read 对应的核心文档（见 §3.1 表格）
+5. ~~抓取 18 项缺失资产~~ —— ✅ **已完成（41/41）**，见 §3.3
+6. 如需调试物理，参考 `docs/06` 的完整物理引擎文档（28KB）
+7. 架构建模与外包拆分可调用 `codebase-design`；服务端权威与协议设计参考 `docs/10` §5 / §7
+
+### 8.1 开工前的高优先级项 —— ✅ 已全部清零
+
+| # | 项 | 状态 |
+|---|---|---|
+| 1 | 抓取 41 项资产 | ✅ 完成（41/41，见 §3.3） |
+| 2 | 核验作者 GitHub 仓库与授权 | ✅ 完成（2026-10） |
+| 3 | 确定目标浏览器 | 建议 Firefox + Chrome |
+
+**GitHub 仓库核验结论（经 GitHub API 实测）**：
+
+- 仓库 `https://github.com/heyzxz/all-about-pcol` **公开**（52 stars / 11 forks），但——
+- ❌ **不含任何源码**：全部 10 个文件 = README + `.gitignore` + 8 张宣传图/截图
+- ❌ **无许可证**：`license: null`，`LICENSE`/`LICENSE.md`/`LICENSE.txt`/`COPYING` 全部 404
+- 最后推送 2018-06-12，此后未更新（仅元数据在 2026-09 被刷新过）
+- README 确认游戏是 **WebGL + Babylon.js**（与逆向结论一致），并自陈「斯诺克规则需改进、部分物理参数需调」——**已整理成 `docs/07` §10 的改进方向清单（A1–A5，含逐条代码核验）**
+
+🔴 **法律含义**：「公开可访问」≠「开源」。无许可证即**保留所有权利**，因此 `reverse/` 与 `assets/` **不得再分发**。
+
+✅ **本项目定位已明确**（主人确认）：**个人学习/研究，不公开发布、不获利**。此定位下可继续开发。若将来要公开，须取得作者书面授权或全部资产重做。详见 `docs/09` §1.1。

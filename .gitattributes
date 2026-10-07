@@ -1,0 +1,34 @@
+# ============================================================
+# 行尾与二进制处理
+# 目的：消除 Windows 下的 LF/CRLF 警告，并确保二进制资产
+#       不被 git 做任何行尾转换（否则会破坏文件、造成假 diff）。
+# ============================================================
+
+# 默认：交给 git 自动判定文本，并在仓库内统一存为 LF
+* text=auto eol=lf
+
+# ---------- 明确声明为二进制（禁止任何转换）----------
+*.png   binary
+*.jpg   binary
+*.jpeg  binary
+*.gif   binary
+*.webp  binary
+*.hdr   binary
+*.babylon binary
+
+# ---------- 明确声明为文本 ----------
+*.md    text eol=lf
+*.json  text eol=lf
+*.js    text eol=lf
+*.ts    text eol=lf
+*.css   text eol=lf
+*.html  text eol=lf
+*.py    text eol=lf
+*.yml   text eol=lf
+*.yaml  text eol=lf
+*.fx    text eol=lf
+*.glsl  text eol=lf
+
+# ---------- 语言识别（GitHub 统计用）----------
+*.py    linguist-language=Python
+*.ts    linguist-language=TypeScript

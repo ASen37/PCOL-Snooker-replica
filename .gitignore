@@ -1,0 +1,83 @@
+# ============================================================
+# PCOL-SNOOKER 复刻工程 · .gitignore
+# 原则：只忽略「可再生成的产物」与「本机个性化配置」，
+#       逆向结论、抓取到的原始资产、全部文档一律纳入版本控制。
+# ============================================================
+
+# ---------- Node / 前端构建产物 ----------
+node_modules/
+dist/
+build/
+out/
+.vite/
+.turbo/
+*.tsbuildinfo
+.eslintcache
+.pnpm-store/
+coverage/
+
+# ---------- Python ----------
+__pycache__/
+*.py[cod]
+*.so
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# ---------- 工具生成的衍生文件 ----------
+# tools/decode_hdr.py 导出的可视化预览（可用脚本随时重新生成）
+_hdr*.png
+# tools/fetch_missing_assets.py 的下载临时文件
+*.download
+*.part
+
+# ---------- 编辑器 / IDE ----------
+# 保留 .vscode/extensions.json（团队共享的扩展推荐），其余忽略
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+!.vscode/launch.json
+.idea/
+*.iml
+*.swp
+*.swo
+*~
+
+# ---------- 操作系统 ----------
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+.DS_Store
+._*
+
+# ---------- 日志与临时文件 ----------
+*.log
+npm-debug.log*
+pnpm-debug.log*
+yarn-error.log*
+*.tmp
+tmp/
+temp/
+
+# ---------- 本地环境变量与密钥 ----------
+.env
+.env.*
+!.env.example
+
+# ---------- 会话遗留的探针文件 ----------
+.write-probe
+tools/_*.py
+
+# ============================================================
+# 注意：以下内容【不】忽略，必须纳入版本控制
+# ------------------------------------------------------------
+#   reverse/          线上代码逆向资料（版权归原作者，见 README 声明）
+#   assets/           从 CDN 抓取的游戏资源（同上）
+#   docs/             全部项目文档
+#   handover/         交接文档
+#   analysis/         早期技术分析
+#   tools/            资源抓取与校验脚本
+# ============================================================
