@@ -1,4 +1,4 @@
-/**
+﻿/**
  * 游戏视图主类。
  *
  * 来源：docs/04 §3.3（`Tt` / GView）、docs/05 §6（渲染管线总览）
@@ -34,8 +34,8 @@ import { loadScene, splitSceneUrl } from '../engine/sceneLoader.js';
 import { createBalls, type BallMeshSet } from './balls.js';
 import { addDynamicFillLight, beautifyScene, type BeautifyReport } from './sceneBeautify.js';
 import {
-  addTableAmbientFill,
-  applyInterimTableMaterials,
+  addFrameFallbackLight,
+  applyTableMaterials,
   type TableMaterialReport,
 } from './tableMaterials.js';
 import { loadStick, type StickHandle } from './stick.js';
@@ -193,8 +193,14 @@ export class GView {
       // ---- 5. 台面与木框的过渡材质 + GameLight 改造成专用台面灯 ----
       //     原版是运行时挂 PcolCarpetMaterial / PcolDyIBLMaterial，
       //     过渡实现用的是**同一批原版数值**，见 tableMaterials.ts
-      this.tableMaterials = applyInterimTableMaterials(this.scene);
-      this.tableFill = addTableAmbientFill(this.scene);
+      // 台呢默认走「过渡材质」（观感已知正确）；加 ?carpet=pcol 打开原版自研着色器
+      const usePcolCarpet =
+        import.meta.env.DEV &&
+        new URLSearchParams(location.search).get('carpet') === 'pcol';
+      this.tableMaterials = applyTableMaterials(this.scene, {
+        usePcolCarpetMaterial: usePcolCarpet,
+      });
+      this.tableFill = addFrameFallbackLight(this.scene);
 
       // ---- 6. 22 个球（位置数据与物理内核共用同一份 BALL_SET）----
       this.balls = createBalls(this.scene);

@@ -60,6 +60,20 @@ export default tseslint.config(
     },
   },
 
+  // ---------------------------------------------------------------- 构建脚本
+  {
+    /*
+     * tools/ 下的 .mjs 是 Node 侧的一次性构建脚本（例如从逆向文档生成 GLSL 常量）。
+     * 它们已被 tsconfig.eslint.json 收录，所以**类型层面**由 TS 兜底；
+     * 关掉 ESLint 的 `no-undef` 是因为它不认识 Node 全局（console / process），
+     * 而本项目没有引入 `globals` 包，不值得为两个脚本加一个依赖。
+     */
+    files: ['tools/**/*.mjs'],
+    rules: {
+      'no-undef': 'off',
+    },
+  },
+
   // ---------------------------------------------------------------- 内核红线
   {
     files: ['packages/sim-core/src/**/*.ts'],

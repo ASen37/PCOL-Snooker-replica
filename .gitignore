@@ -31,6 +31,9 @@ packages/client/.cache/
 tools/.params-editor-out/
 # 渲染冒烟自检的截图输出（tools/smoke_render.py 生成，可随时重跑）
 tools/.smoke-out*/
+# 原版游戏的参考截图（tools/capture_reference.py 抓的线上页面）
+# ⚠️ 版权归原作者，只作本机比对用，绝不入库（见 README 声明）
+tools/.reference/
 # 服务端启动时加载的参数覆盖（本机调参结果；基线仍是代码里的 DEFAULT_PARAMS）
 params.json
 
