@@ -136,8 +136,8 @@ export class IslandManager {
     // ---- 5. 岛编号按根序号升序，保证确定 ----
     this.islands.sort((a, b) => a.id - b.id);
     for (let i = 0; i < this.islands.length; i++) {
-      this.islands[i]!.id = i;
-      this.islands[i]!.dirty = true;
+      this.islands[i].id = i;
+      this.islands[i].dirty = true;
     }
     this.nIslands = this.islands.length;
   }

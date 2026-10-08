@@ -35,6 +35,30 @@ export abstract class Contact {
   /** 穿透深度 */
   protected _penetration = 0;
 
+  /**
+   * 本接触的弹性系数与摩擦系数。
+   *
+   * 🔴 **2026-10 从 `1.chunk.js` 核对出的关键结构**：
+   *    这两个值挂在 **Contact 上**，而不是靠求解器临时从两个刚体算出来。
+   *    每种接触在 `reset*` 里按自己的语义设置：
+   *
+   *    | 接触类型 | restitution | friction |
+   *    |---|---|---|
+   *    | 球-球 | `min(bi, bj)` | `sqrt(bi · bj)` |
+   *    | 球-面 | `min(ball, poly)` | `sqrt(ball · poly)` |
+   *    | 球-尖头 | **0**（固定） | **0.9**（固定） |
+   *
+   * ⚠️ 尖头的 `friction = 0.9` 是**塞杆能成立的根本原因**：
+   *    旋转只能来自切向摩擦冲量，而摩擦锥上限是 `μ · jn`。
+   *    球-球 μ ≈ 0.01、球-面 μ ≈ 0.039（都很小，符合「清脆不粘」），
+   *    只有球杆尖头用 0.9，才能把足够大的切向冲量灌进母球。
+   */
+  restitution = 0;
+  friction = 0;
+
+  /** 滚动摩擦（原版 `Contact.rollingFriction = 0.013`） */
+  rollingFriction = 0.013;
+
   /** Time of Impact（CCD 用） */
   toi = 0;
   /** 接触寿命（CCD 用） */
@@ -86,10 +110,36 @@ export abstract class Contact {
     return this._armJ;
   }
 
-  /** 接近速度：< 0 表示正在接近（docs/06 §5.4 `getCloseSpeed`） */
+  /**
+   * 接近速度：`< 0` 表示正在接近（docs/06 §5.4 `getCloseSpeed`）。
+   *
+   * 🔴 **必须惰性重算**，不能只返回缓存字段。
+   *
+   * 岛式求解器是**按接近速度挑选最紧急接触**的：
+   * ```js
+   * if (contact.getCloseSpeed() < -EPSILON) this.solveContact(contact)
+   * ```
+   * 如果这个值停在 0（缓存从未刷新），求解器会认为「没有任何接触在接近」，
+   * 于是**一个接触都不解**——表现为球直接穿过台面掉下去、母球穿过红球堆。
+   * 这个 bug 在开发期真实发生过，所以这里直接把重算写进 getter，
+   * 让「忘记刷新缓存」在结构上不可能发生。
+   */
   getCloseSpeed(): number {
+    this.updateRelVelocity();
     return this._closeSpeed;
   }
+
+  /**
+   * 重叠深度（**正数 = 真的重叠**）。
+   *
+   * ⚠️ 必须显式提供，因为两种接触的 `_penetration` **符号约定相反**：
+   * - 球-球：`_penetration = (ri + rj) − d` → 重叠时**为正**
+   * - 球-面：`_penetration = dist − radius` → 重叠时**为负**（且 > −EPSILON 会被夹成 0）
+   *
+   * 这是原版就存在的历史包袱（`docs/06` §4.3 / §4.4 两段伪码符号不同）。
+   * 与其在求解器里到处判断类型，不如让每种接触自己回答「重叠了多少」。
+   */
+  abstract getOverlap(): number;
 
   /** 更新力臂。球-球与球-面都是固定为球半径（docs/06 §4.3 / §4.4） */
   abstract updateForceArm(): void;

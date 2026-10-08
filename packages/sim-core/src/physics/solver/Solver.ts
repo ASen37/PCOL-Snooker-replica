@@ -62,6 +62,15 @@ export class Solver {
 
   readonly stats: SolveStats = { nIslands: 0, nSolvedCts: 0, nInterrupts: 0 };
 
+  /**
+   * 当前子步时长（秒）。
+   *
+   * 用于 `bounceThreshold = 2.3 · dt · (g · n)`——原版把阈值挂在
+   * `stepSize` 的 setter 上（见 `sleep.ts`），这里由 `World` 每子步写入，
+   * 保证子步细分时阈值也跟着缩放。
+   */
+  stepDt = 0.0167;
+
   get maxIter(): number {
     return getParams().solver.maxIter;
   }
@@ -89,7 +98,7 @@ export class Solver {
 
     for (let i = 0; i < islands.length; i++) {
       if (this.interrupt) return;
-      this.solveIsland(islands[i]!);
+      this.solveIsland(islands[i]);
     }
   }
 
@@ -106,11 +115,36 @@ export class Solver {
   }
 
   /**
-   * 求解最紧急的子接触，最多 `island.totalItems` 次。
+   * 求解岛内最紧急的接触。
    *
-   * 原文逻辑（docs/06 §5.4）：
-   * - 单接触岛走快路径
-   * - 否则每轮找**接近速度最负**的接触；若无接近接触则提前结束
+   * 原文（docs/06 §5.4 与 `1.chunk.js` 一致）：
+   * ```js
+   * _solveMostUrgentChildren(island) {
+   *   if (island.totalItems === 1) { ...单接触快路径...; return true }
+   *   for (let n = 0, o = island.totalItems; n !== o; ++n) {
+   *     // 找出当前「最紧急」（接近速度最负）的接触
+   *     ...
+   *     if (!(worst && worstSpeed < -EPSILON)) return true;
+   *     this.solveContact(worst);
+   *     if (callback(worst)) { interrupt = true; return true }
+   *   }
+   *   return false;
+   * }
+   * ```
+   *
+   * ## 🔴 内层这个 `totalItems` 次循环绝对不能省
+   *
+   * 每轮只解**一个**接触。若只解一个就返回，那么外层 `maxIter = 4` 的限制
+   * 会让「一个岛每步最多只解 4 个接触」。
+   *
+   * 而**所有静置在台面上的球，都会通过台面这一个多面体连成同一个岛**
+   * （22 个台面接触 + 若干球间接触 = 33 项）。于是：
+   * - 正确的实现：每步最多 `4 × 33 = 132` 次接触求解，够用
+   * - 漏掉内层循环：每步只能解 4 个 → 剩下 18 个球的重力速度没被抵消
+   *   → **它们每步下沉 `g·dt² ≈ 5.3 mm`，然后因为动能太低直接睡着，
+   *   永远陷在台面里**
+   *
+   * 这个 bug 在开发期真实出现过（表现为「开局 18 个球比台面低 5 毫米」）。
    *
    * @returns 是否应当结束本岛的迭代
    */
@@ -120,7 +154,7 @@ export class Solver {
 
     // 快路径：单接触岛
     if (contacts.length === 1) {
-      const c = contacts[0]!;
+      const c = contacts[0];
       if (c.getCloseSpeed() < -EPSILON) {
         this.solveContact(c);
         return this.fireCallback(c);
@@ -128,22 +162,25 @@ export class Solver {
       return true;
     }
 
-    // 找最紧急（接近速度最负）的接触
-    let worst: Contact | null = null;
-    let worstSpeed = 0;
-    for (let i = 0; i < contacts.length; i++) {
-      const c = contacts[i]!;
-      const s = c.getCloseSpeed();
-      if (s < worstSpeed) {
-        worstSpeed = s;
-        worst = c;
+    // 一般路径：最多求解 totalItems 个最紧急接触
+    for (let n = 0; n < contacts.length; n++) {
+      let worst: Contact | null = null;
+      let worstSpeed = 0;
+      for (let i = 0; i < contacts.length; i++) {
+        const c = contacts[i];
+        const s = c.getCloseSpeed();
+        if (s < worstSpeed) {
+          worstSpeed = s;
+          worst = c;
+        }
       }
+
+      if (!worst || worstSpeed >= -EPSILON) return true; // 无接近接触 → 结束
+
+      this.solveContact(worst);
+      if (this.fireCallback(worst)) return true;
     }
-
-    if (!worst || worstSpeed >= -EPSILON) return true; // 无接近接触 → 结束
-
-    this.solveContact(worst);
-    return this.fireCallback(worst);
+    return false;
   }
 
   /** 触发回调；返回 true 表示求解被中断 */
@@ -159,20 +196,27 @@ export class Solver {
   /** 穿透分离：把重叠的物体推出 */
   private solveChildrenPenetration(island: Island): void {
     for (let i = 0; i < island.contacts.length; i++) {
-      const c = island.contacts[i]!;
-      if (c.penetration > -EPSILON) this.separate(c);
+      const c = island.contacts[i];
+      if (c.getOverlap() > EPSILON) this.separate(c);
     }
   }
 
   /**
-   * 位置修正（Baumgarte 比例法）。
+   * 位置修正（原版的 `_sloveChildrenPene` + `addPeneOffset`）。
    *
-   * ⚠️ 修正方向：`bi` 沿 `-normal` 移动、`bj` 沿 `+normal` 移动。
-   *    因为接触法线由 `bj` 指向 `bi`，所以这是**互相推开**。
-   *    `Contact.solvePenetration` 里的写法与此相反，这里按正确方向实现。
+   * ⚠️ 这里**不直接搬动位置**，而是把分离位移记到物体的 `peneOffset` 上，
+   *    由下一个子步的 `Body.step()` 统一施加。原因见 `Body.addPeneOffset`。
+   *
+   * ⚠️ 修正方向（很容易写反，写反的后果是**把球往碰撞面里推**）：
+   *    接触法线 `n` 由 `bj` 指向 `bi`，所以
+   *    - `bi` 沿 **+n** 移动（远离 bj）
+   *    - `bj` 沿 **−n** 移动（远离 bi）
+   *
+   *    这与冲量方向完全一致（`applyImpulse` 里 bi 取 +impulse、bj 取 −impulse）。
+   *    开发期这里写反过一次，表现为「球越推越陷进台面，最后掉出台面」。
    */
   private separate(contact: Contact): void {
-    const pen = contact.penetration;
+    const pen = contact.getOverlap();
     const totalInvMass = contact.bi.invMass + contact.bj.invMass;
     if (totalInvMass <= 0) return;
 
@@ -181,18 +225,41 @@ export class Solver {
     const correction = (pen * BETA) / totalInvMass;
     const n = contact.normal;
 
-    contact.bi.position.addScaled(n, -correction * contact.bi.invMass);
-    contact.bj.position.addScaled(n, correction * contact.bj.invMass);
+    // 负值 = 重叠（与原版 addPeneOffset 的符号约定一致）
+    this._tmpA.scaleVector(correction * contact.bi.invMass, n);
+    this._tmpB.scaleVector(-correction * contact.bj.invMass, n);
+    contact.bi.addPeneOffset(-pen, this._tmpA);
+    contact.bj.addPeneOffset(-pen, this._tmpB);
   }
 
   /**
    * 求解单个接触（法向脉冲 + 切向摩擦 + 角速度）。
    *
-   * 原文四步（docs/06 §5.4）：
-   * 1. 计算相对速度 → 法向相对速度 vN
-   * 2. 冲量 j = -(1 + e) * vN / (invMassI + invMassJ + 角速度项)
-   * 3. 应用冲量
-   * 4. 切向摩擦
+   * ## 与原版 `Contact.solveContact` 的对应关系（2026-10 逐行核对）
+   *
+   * 原版在**接触局部空间**里算（x = 法向、y/z = 切向），用一个
+   * 「局部速度 → 冲量」的有效质量算子 `transformLocVel2Imp` 变换，
+   * 逻辑等价于本函数：
+   *
+   * | 原版 | 本实现 |
+   * |---|---|
+   * | `s = wor2Loc(相对速度)`，`s.x` = 分离速度 | `vN = v_rel · n`（`< 0` 表示接近） |
+   * | `n = -1 - restitution` | `e = contact.restitution`（接触级） |
+   * | `r = s.x >= bounceThreshold ? -s.x : n·s.x` | 见 `bounceThreshold` 分支 |
+   * | 切向分量 `(-s.y, -s.z)` 全额抵消 | `jt = -vt / denomT`（等价） |
+   * | `\|d.yz\| > d.x·friction` 则等比截断 | `\|jt\| ≤ μ · jn` |
+   * | `rollingFriction` 记录 `rfPower/rfDir` | 近似为「贴地时角速度同比例衰减」 |
+   *
+   * ## `bounceThreshold` 这个细节值得单独说
+   *
+   * 阈值 = `2.3 · dt · (g · n)`：
+   * - **台面**（n = +y）：阈值 = `2.3·dt·(−19)` ≈ `−0.73`。球静止时每步的
+   *   法向接近速度只有 `g·dt ≈ 0.317`（在阈值之上）→ 走 `s.x >= 阈值` 分支
+   *   → **完全非弹性**。这正是「球在台面上不弹跳」的来源。
+   * - **垂直库边**（g·n = 0）：阈值 = 0 → 走 `-(1+e)·s.x` 分支 → 按
+   *   `restitution.sidehard` 正常反弹。
+   *
+   * 少了这一条，球会在台面上永远微弹不停，永远进不了休眠。
    */
   solveContact(contact: Contact): void {
     const n = contact.normal;
@@ -215,11 +282,11 @@ export class Solver {
     const denom = invMassSum + rotI + rotJ;
     if (denom <= 0) return;
 
-    // 弹性取两侧较小值（docs/06 §5.4）
-    const e = Math.min(bi.restitution, bj.restitution);
+    // ---- 3. 弹性：接触级 restitution + bounceThreshold 抑制低速弹跳 ----
+    const e = this.effectiveRestitution(contact, vN);
 
-    // ---- 3. 法向冲量（bias 处理残余穿透，避免抖动）----
-    const bias = this.penetrationBias(contact.penetration);
+    // ---- 4. 法向冲量（bias 处理残余穿透，避免抖动）----
+    const bias = this.penetrationBias(contact.getOverlap());
     const jn = (-(1 + e) * vN + bias) / denom;
     if (jn <= 0) return;
 
@@ -228,7 +295,7 @@ export class Solver {
     this.applyImpulse(bj, armJ, this._impulse, -1);
     this.stats.nSolvedCts++;
 
-    // ---- 4. 切向摩擦 ----
+    // ---- 5. 切向摩擦 ----
     // 重新计算相对速度（法向冲量已改变速度）
     this.computeRelativeVelocity(contact, this._rel);
     const vnAfter = this._rel.dot(n);
@@ -246,15 +313,33 @@ export class Solver {
     const vt = this._rel.dot(this._tangent);
     let jt = -vt / denomT;
 
-    // Coulomb 摩擦锥：|jt| ≤ μ * jn
-    const mu = Math.sqrt(bi.friction * bj.friction);
-    const maxFriction = mu * jn;
+    // Coulomb 摩擦锥：|jt| ≤ μ · jn
+    // ⚠️ μ 来自 **contact.friction**（接触级），不是求解时临时算的
+    const maxFriction = contact.friction * jn;
     if (jt > maxFriction) jt = maxFriction;
     else if (jt < -maxFriction) jt = -maxFriction;
 
     this._impulse.scaleVector(jt, this._tangent);
     this.applyImpulse(bi, armI, this._impulse, 1);
     this.applyImpulse(bj, armJ, this._impulse, -1);
+  }
+
+  /**
+   * 有效弹性系数（含 `bounceThreshold` 低速抑制）。
+   *
+   * 对应原版：
+   * ```js
+   * let n = -1 - t.restitution;
+   * let r = s.x >= t.bounceThreshold ? -s.x : n * s.x;
+   * ```
+   * 其中 `s.x` 是**分离方向**的相对速度（本实现里就是 `vN`）。
+   */
+  private effectiveRestitution(contact: Contact, vN: number): number {
+    const g = getParams().gravity;
+    const n = contact.normal;
+    const bounceThreshold = 2.3 * this.stepDt * (g.x * n.x + g.y * n.y + g.z * n.z);
+    // vN >= 阈值 → 低速接触，按完全非弹性处理
+    return vN >= bounceThreshold ? 0 : contact.restitution;
   }
 
   /**
@@ -294,9 +379,22 @@ export class Solver {
    *
    * `sign = +1` 表示对 `bi`（沿 +impulse），`-1` 表示对 `bj`。
    * 同时更新角速度：`Δw = I⁻¹ (r × impulse)`
+   *
+   * ⚠️ 这里把 `canSleep` 复位为 true（原版 `applyImpulseAtPoint` 的
+   *    `this.canSleep = !0`）。规则是：
+   *    - **被施加冲量** → 说明这一次接触是被正常求解掉的，允许休眠
+   *    - **被施加分离位移** → 说明只是被硬推开，还不稳定，禁止休眠
+   *    少了这一句，只要发生过一次穿透分离，球就**永远睡不着**。
    */
   private applyImpulse(
-    body: { v: Vec3; w: Vec3; invMass: number; invInertiaScalar: number; vChangedCount: number },
+    body: {
+      v: Vec3;
+      w: Vec3;
+      invMass: number;
+      invInertiaScalar: number;
+      vChangedCount: number;
+      canSleep: boolean;
+    },
     arm: Readonly<Vec3>,
     impulse: Readonly<Vec3>,
     sign: number,
@@ -308,6 +406,7 @@ export class Solver {
       this._dw.crossVectors(arm, impulse).scale(sign * invI);
       body.w.add(this._dw);
     }
+    body.canSleep = true;
     body.vChangedCount++;
   }
 

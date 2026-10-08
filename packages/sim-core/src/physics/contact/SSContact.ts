@@ -43,6 +43,11 @@ export class SSContact extends Contact {
       .addScaled(this._normal, (-ball1.radius / d) * (rSum / 2));
 
     if (d > 0) this._normal.scale(1 / d);
+
+    // 弹性取两侧较小值、摩擦取几何平均（与原版 Contact 的语义一致）
+    this.restitution = Math.min(ball1.restitution, ball2.restitution);
+    this.friction = Math.sqrt(ball1.friction * ball2.friction);
+
     this.updateForceArm();
   }
 
@@ -51,5 +56,10 @@ export class SSContact extends Contact {
     this._armLenI = this.bi.radius;
     this._armI.scaleVector(-this._armLenI, this._normal);
     this._armJ.scaleVector(this.bj.radius, this._normal);
+  }
+
+  /** 球-球的重叠量就是 `_penetration` 本身（重叠时为正） */
+  override getOverlap(): number {
+    return this._penetration;
   }
 }

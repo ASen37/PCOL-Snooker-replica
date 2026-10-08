@@ -57,13 +57,15 @@ export const COLLISION_GROUP = {
 export const BALL_COLLISION_MASK_ALL =
   COLLISION_GROUP.ground | COLLISION_GROUP.side | COLLISION_GROUP.tunnel;
 
-/** 休眠状态（docs/06 §6.1） */
+/** 休眠状态（docs/06 §6.1）。刚体的 `vState` 就取这里的值 */
 export const V_STATES = {
   ZERO: 0,
   SLOWER: 1,
   FASTER: 2,
   DIR_CHANGE: 3,
 } as const;
+
+export type VStateValue = (typeof V_STATES)[keyof typeof V_STATES];
 
 /** 休眠常量（docs/06 §6.2） */
 export const SLEEP = P.sleep;

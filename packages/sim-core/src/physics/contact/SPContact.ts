@@ -47,6 +47,11 @@ export class SPContact extends Contact {
     else this._normal.scale(1 / d);
 
     this.faceNormal.copy(poly.normal);
+
+    // 弹性取较小值（台面/库边的弹性低于球时由它主导）、摩擦取几何平均
+    this.restitution = Math.min(ball.restitution, poly.restitution);
+    this.friction = Math.sqrt(ball.friction * poly.friction);
+
     this.updateForceArm();
   }
 
@@ -56,5 +61,13 @@ export class SPContact extends Contact {
     // 球-面：多面体是**静态**的（invMass=0、invInertiaScalar=0），力臂恒为零向量。
     // 因此库边不会「被撞动」，球也不会因为撞库边而获得旋转以外的异常力矩。
     this._armJ.set(0, 0, 0);
+  }
+
+  /**
+   * 球-面的 `_penetration = dist − radius`，**重叠时为负**，
+   * 所以重叠深度要取反（与球-球相反，见 Contact.getOverlap 的说明）。
+   */
+  override getOverlap(): number {
+    return -this._penetration;
   }
 }

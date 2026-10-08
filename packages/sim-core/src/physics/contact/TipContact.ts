@@ -34,6 +34,22 @@ export function createStrokeVars(): number[] {
 }
 
 /**
+ * 球杆尖头的默认质量。
+ *
+ * 🔴 **2026-10 从 `1.chunk.js` 核对出的关键数值**（原骨架写成 10，是错的）：
+ * ```js
+ * shoot(t, e) { this.tipContact || (this.tipContact = new p(.15)); ... }
+ * ```
+ * 即 `new TipContact(0.15)`。
+ *
+ * 这个数直接决定**力度 → 球速**的换算，是手感的核心参数之一：
+ * 接触求解里 `j = |v_tip| / (invMass_ball + invMass_tip)`，
+ * 而 `invMass_tip = 1/0.15 = 6.667`、`invMass_ball = 1/1.5 = 0.667`，
+ * 所以球获得的初速是尖头速度的 `0.667 / 7.333 = 1/11`。
+ */
+export const DEFAULT_TIP_MASS = 0.15;
+
+/**
  * 虚拟的球杆尖头物体。
  *
  * 来源：docs/06 §4.5
@@ -45,18 +61,18 @@ class TipBody extends Body {
   /** 尖头半径（默认取 stickAlpha 的 tipRadius，见 docs/07 §7.5） */
   radius = 0.005;
 
-  constructor() {
+  constructor(mass = DEFAULT_TIP_MASS) {
     super(-2);
     this.serializable = false;
-    this.mass = 10;
-    this.invMass = 1 / 10;
+    this.mass = mass;
+    this.invMass = mass > 0 ? 1 / mass : 0;
     this.invInertia.zero();
-    this.restitution = 0;
-    this.friction = 0.9;
+    this.invInertiaScalar = 0;
   }
 
   override updateDerived(): void {
     this.vSq = this.v.lengthSq();
+    this.wSq = 0;
   }
 }
 
@@ -82,9 +98,24 @@ export class TipContact extends Contact {
 
   /**
    * 虚拟球体（代表球杆尖头）。
-   * 弹性 0、摩擦 0.9 定义在 TipBody 上（docs/06 §4.5）。
+   *
+   * 质量默认 `DEFAULT_TIP_MASS = 0.15`（原版 `new TipContact(.15)`）。
    */
   override bj = new TipBody();
+
+  constructor() {
+    super();
+    /**
+     * 🔴 尖头接触的固定弹性与摩擦（原版 `TipContact` 构造函数里写死的两个值）：
+     * - `restitution = 0`：出杆不反弹（球杆不会把球「弹」回去）
+     * - `friction = 0.9`：**极高**，这是塞杆（侧旋/高低杆）能产生的唯一来源
+     *
+     * ⚠️ 球-球与球-面的 μ 只有 0.01 / 0.039 量级，
+     *    如果尖头也用这个量级，母球几乎不会获得旋转，拉杆与跟进会完全失效。
+     */
+    this.restitution = 0;
+    this.friction = 0.9;
+  }
 
   resetTip(ball: BallBody, strokeVars: StrokeVars): void {
     this.bi = ball;
@@ -109,5 +140,10 @@ export class TipContact extends Contact {
   override updateForceArm(): void {
     this._armLenI = this.bi.radius;
     this._armI.scaleVector(-this._armLenI, this._normal);
+  }
+
+  /** 尖头接触是一次瞬时冲量，不做穿透分离 */
+  override getOverlap(): number {
+    return 0;
   }
 }

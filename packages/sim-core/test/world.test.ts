@@ -1,0 +1,359 @@
+import { beforeEach, describe, expect, it } from 'vitest';
+import meshJson from '../../../assets/config/tiger-club-sno-rgb.json';
+import { PLAY_AREA } from '../src/data/playArea.js';
+import { getParams, resetParams } from '../src/params.js';
+import type { CollisionMeshJson } from '../src/physics/meshLoader.js';
+import { createCueOnlyWorld, createWorld } from '../src/physics/setup.js';
+import { buildStrokeVars } from '../src/shot.js';
+import type { World } from '../src/physics/World.js';
+
+/**
+ * 物理世界的集成验收（M2）。
+ *
+ * 这些用例**不需要画面**就能判定对错，正是 docs/08 §7.3 说的
+ * 「物理可以脱离渲染独立验证」。四类判据：
+ *
+ * 1. **几何合法**：球位、球心高度、球不重叠
+ * 2. **能停**：有摩擦、能进休眠、不会永远抖
+ * 3. **不穿透**：满力击球不会穿出库边飞出世界
+ * 4. **确定性**：同初始状态 + 同击球参数 → 逐位一致（docs/10 §5.3 的硬要求）
+ */
+const mesh = meshJson as CollisionMeshJson;
+const R = () => getParams().ball.radius;
+const TABLE_Y = PLAY_AREA.position.y;
+
+/** 两种助记的击球参数：朝 +X 方向 */
+function shot(power: number, overrides: Partial<Parameters<typeof buildStrokeVars>[1]> = {}) {
+  return { aimYaw: 0, aimPitch: 0, power, sideSpin: 0, verticalSpin: 0, ...overrides };
+}
+
+/** 跑 n 步固定步长 */
+function run(world: World, steps: number): void {
+  for (let i = 0; i < steps; i++) world.internalStep();
+}
+
+/** 逐位快照（用于确定性比对）：只取位置与速度 */
+function snapshot(world: World): number[] {
+  const out: number[] = [];
+  for (const b of world.balls) {
+    out.push(b.position.x, b.position.y, b.position.z);
+    out.push(b.v.x, b.v.y, b.v.z);
+    out.push(b.w.x, b.w.y, b.w.z);
+  }
+  return out;
+}
+
+beforeEach(() => {
+  resetParams();
+});
+
+describe('装配与初始球位', () => {
+  it('22 个球，母球是第 0 个', () => {
+    const world = createWorld({ mesh });
+    expect(world.balls.length).toBe(22);
+    expect(world.balls[0].number).toBe(0);
+    expect(world.cueBall).toBe(world.balls[0]);
+  });
+
+  it('球心高度 = 台面 + 半径', () => {
+    const world = createWorld({ mesh });
+    for (const b of world.balls) {
+      expect(b.position.y, `球号 ${b.number}`).toBeCloseTo(TABLE_Y + R(), 12);
+    }
+  });
+
+  it('红球三角相切：相邻球心距 ≥ 2 × 半径（不重叠）', () => {
+    const world = createWorld({ mesh });
+    const cue = world.balls[0];
+    const reds = world.balls.filter((b) => b.number === 1);
+    const first = reds[0];
+    // 母球与首排红球之间是开球前的空隙，不受相切约束
+    expect(cue.position.distanceTo(first.position)).toBeGreaterThan(2 * R());
+    for (const red of reds) {
+      if (red === first) continue;
+      // 不重叠是硬要求；上界不再断言（三角内最远两点是边长 4×半径，无需约束）
+      expect(red.position.distanceTo(first.position)).toBeGreaterThanOrEqual(2 * R() - 1e-9);
+    }
+  });
+
+  it('构建时没有球相互重叠（初始解的分离生效）', () => {
+    const world = createWorld({ mesh });
+    const balls = world.balls;
+    for (let i = 0; i < balls.length; i++) {
+      for (let j = i + 1; j < balls.length; j++) {
+        const d = balls[i].position.distanceTo(balls[j].position);
+        expect(d, `球 ${i} 与 ${j} 重叠`).toBeGreaterThan(2 * R() - 1e-6);
+      }
+    }
+  });
+
+  it('出界阈值 = 台面高度（对原版 lowestPosition 的修正，见 World.lowestBoundY）', () => {
+    const world = createWorld({ mesh });
+    expect(world.lowestBoundY).toBeCloseTo(TABLE_Y, 9);
+    // 袋道底面比台面低 0.28 m——若照抄原版的「最低面中心」，
+    // 球会卡在袋道里永远不算入袋（回归断言）
+    const tunnelLowest = Math.min(
+      ...world.meshBody
+        .filter((g) => g.id === 'tunnel')
+        .flatMap((g) => g.polys.map((p) => p.centerPosition.y)),
+    );
+    expect(tunnelLowest).toBeLessThan(TABLE_Y);
+    expect(world.lowestBoundY).toBeGreaterThan(tunnelLowest);
+  });
+
+  it('未 reset 就模拟会给出明确错误', () => {
+    const world = createCueOnlyWorld(mesh);
+    expect(world.environmentReady).toBe(true);
+    // 新世界（未装配）应当拒绝模拟
+    expect(() => new (world.constructor as new () => World)().internalStep()).toThrow();
+  });
+});
+
+describe('静止与休眠', () => {
+  it('开局静置 2 秒后全部球睡着', () => {
+    const world = createWorld({ mesh });
+    run(world, 120);
+    expect(world.allAsleep).toBe(true);
+    expect(world.countAwake()).toBe(0);
+  });
+
+  it('静置期间球位几乎不动（不会自己漂）', () => {
+    const world = createWorld({ mesh });
+    const before = snapshot(world);
+    run(world, 120);
+    const after = snapshot(world);
+    for (let i = 0; i < before.length; i++) {
+      expect(Math.abs(after[i] - before[i]), `分量 ${i}`).toBeLessThan(1e-6);
+    }
+  });
+
+  it('轻推母球：能停下来（不会永远滚）', () => {
+    const world = createCueOnlyWorld(mesh, -1.2, 0);
+    const cue = world.balls[0];
+    world.shoot(cue, buildStrokeVars(cue, shot(0.35)));
+
+    expect(cue.getMotion()).toBeGreaterThan(0);
+    let steps = 0;
+    while (!world.allAsleep && steps < 3000) {
+      world.internalStep();
+      steps++;
+    }
+    expect(world.allAsleep, `跑了 ${steps} 步还没停`).toBe(true);
+    // 母球应当离开原位（确实动了），但没出界
+    expect(cue.active).toBe(true);
+    expect(cue.position.x).toBeGreaterThan(-1.2);
+  });
+});
+
+describe('击球与力度曲线', () => {
+  it('满力击球让母球获得约 9.6 m/s 的初速（原版公式的必然结果）', () => {
+    const world = createCueOnlyWorld(mesh, -1.2, 0);
+    const cue = world.balls[0];
+    world.shoot(cue, buildStrokeVars(cue, shot(1)));
+    // (0.5 + 11) × (3.2 + 6) = 105.8 的杆头速度 → 母球 v = 105.8 / 11 ≈ 9.62
+    expect(cue.v.length()).toBeGreaterThan(9);
+    expect(cue.v.length()).toBeLessThan(10);
+  });
+
+  it('力度越大初速越大（单调）', () => {
+    const speeds: number[] = [];
+    for (const p of [0.2, 0.5, 0.8, 1]) {
+      const world = createCueOnlyWorld(mesh, -1.2, 0);
+      const cue = world.balls[0];
+      world.shoot(cue, buildStrokeVars(cue, shot(p)));
+      speeds.push(cue.v.length());
+    }
+    for (let i = 1; i < speeds.length; i++) {
+      expect(speeds[i]).toBeGreaterThan(speeds[i - 1]);
+    }
+  });
+
+  it('低杆（verticalSpin = −1）能打出回旋：角速度与「自然滚动」方向相反', () => {
+    const world = createCueOnlyWorld(mesh, -1.2, 0);
+    const cue = world.balls[0];
+    world.shoot(cue, buildStrokeVars(cue, shot(0.6, { verticalSpin: -1 })));
+    // 朝 +X 出杆时，自然滚动（右手法则）是绕 −Z 旋转（w.z < 0）；
+    // 低杆要打出「反向旋转」→ w.z > 0
+    expect(Math.abs(cue.w.z)).toBeGreaterThan(1);
+    expect(cue.w.z).toBeGreaterThan(0);
+  });
+
+  it('高杆与低杆的角速度方向相反', () => {
+    const make = (verticalSpin: number) => {
+      const world = createCueOnlyWorld(mesh, -1.2, 0);
+      const cue = world.balls[0];
+      world.shoot(cue, buildStrokeVars(cue, shot(0.6, { verticalSpin })));
+      return cue.w.z;
+    };
+    // 高杆 = 跟进（与自然滚动同向，w.z < 0）；低杆 = 缩杆（反向，w.z > 0）
+    expect(make(1)).toBeLessThan(0);
+    expect(make(-1)).toBeGreaterThan(0);
+    // 不打塞时不应有旋转
+    expect(make(0)).toBeCloseTo(0, 6);
+  });
+});
+
+describe('CCD：满力击球不穿透', () => {
+  it('朝库边满力直冲：母球始终留在世界内（不会被穿出去）', () => {
+    const world = createCueOnlyWorld(mesh, -1.2, 0);
+    const cue = world.balls[0];
+    // 朝 +X 满力，正对右侧库边
+    world.shoot(cue, buildStrokeVars(cue, shot(1)));
+
+    let escaped = false;
+    for (let i = 0; i < 400; i++) {
+      world.internalStep();
+      // 台面半长 3.66/2 = 1.83，再给库边厚度留 0.2 的余量
+      if (Math.abs(cue.position.x) > 2.1 || Math.abs(cue.position.z) > 1.3) {
+        if (cue.active) escaped = true;
+      }
+      if (!cue.active) break; // 入袋属于合法结局
+    }
+    expect(escaped, '母球穿出了库边').toBe(false);
+  });
+
+  it('高速球触发的子步细分确实发生（CCD 真的在工作）', () => {
+    const world = createCueOnlyWorld(mesh, -1.2, 0);
+    const cue = world.balls[0];
+    world.shoot(cue, buildStrokeVars(cue, shot(1)));
+    world.internalStep();
+    expect(world.ccdPlan.maxSpeed).toBeGreaterThan(5);
+    expect(world.ccdPlan.substeps).toBeGreaterThan(1);
+  });
+
+  it('慢速球不做细分（保证常规手感走的是单步管线）', () => {
+    const world = createCueOnlyWorld(mesh, -1.2, 0);
+    const cue = world.balls[0];
+    world.shoot(cue, buildStrokeVars(cue, shot(0.02)));
+    world.internalStep();
+    expect(world.ccdPlan.substeps).toBe(1);
+  });
+});
+
+describe('确定性（docs/10 §5.3 的硬要求）', () => {
+  it('同初始状态 + 同击球参数 → 两次模拟逐位一致', () => {
+    const a = createWorld({ mesh });
+    const b = createWorld({ mesh });
+
+    const varsA = buildStrokeVars(a.balls[0], shot(0.75, { sideSpin: 0.4 }));
+    const varsB = buildStrokeVars(b.balls[0], shot(0.75, { sideSpin: 0.4 }));
+    expect(varsA).toEqual(varsB);
+
+    a.shoot(a.balls[0], varsA);
+    b.shoot(b.balls[0], varsB);
+
+    run(a, 200);
+    run(b, 200);
+
+    const sa = snapshot(a);
+    const sb = snapshot(b);
+    expect(sa.length).toBe(sb.length);
+    for (let i = 0; i < sa.length; i++) {
+      // 逐位一致：不允许「差不多」
+      expect(sa[i], `分量 ${i}`).toBe(sb[i]);
+    }
+  });
+
+  it('save/restore 把世界精确还原（预测器不破坏真实状态的前提）', () => {
+    const world = createWorld({ mesh });
+    world.shoot(world.balls[0], buildStrokeVars(world.balls[0], shot(0.8)));
+    run(world, 60);
+
+    const before = snapshot(world);
+    world.save();
+    run(world, 30); // 往前走一段
+    world.restore();
+    const after = snapshot(world);
+
+    for (let i = 0; i < before.length; i++) {
+      expect(after[i], `分量 ${i}`).toBe(before[i]);
+    }
+    expect(world.evolution).toBeGreaterThan(0);
+  });
+
+  it('predict 不改变世界状态（只读预测）', () => {
+    const world = createWorld({ mesh });
+    const cue = world.balls[0];
+    world.shoot(cue, buildStrokeVars(cue, shot(0.5)));
+    run(world, 30);
+
+    const before = snapshot(world);
+    world.predict(cue, buildStrokeVars(cue, shot(0.5)));
+    const after = snapshot(world);
+
+    for (let i = 0; i < before.length; i++) {
+      expect(after[i], `分量 ${i}`).toBe(before[i]);
+    }
+  });
+
+  it('predict 能给出瞄准线端点，且不残留碰撞掩码改动', () => {
+    const world = createWorld({ mesh });
+    const cue = world.balls[0];
+    const ctx = world.predict(cue, buildStrokeVars(cue, shot(0.6)));
+    expect(ctx.cueBall).toBe(cue);
+    expect(ctx.p0.distanceTo(ctx.p1)).toBeGreaterThan(0);
+    expect(cue.collisionMask).toBe(14); // 预测结束必须还原成「全部组」
+  });
+
+  it('预测后回调没有被永久清空（原版伪码的翻译瑕疵回归）', () => {
+    const world = createWorld({ mesh });
+    let cushionHits = 0;
+    world.onCushionHit = () => {
+      cushionHits++;
+    };
+    const cue = world.balls[0];
+    world.predict(cue, buildStrokeVars(cue, shot(0.6)));
+
+    // 预测结束后回调必须还在
+    expect(world.onCushionHit).not.toBeNull();
+    // 且仍能被正常触发（满力朝库边打）
+    world.shoot(cue, buildStrokeVars(cue, shot(1)));
+    run(world, 200);
+    expect(cushionHits).toBeGreaterThan(0);
+  });
+});
+
+describe('结果记录与事件', () => {
+  it('母球撞到红球堆时记录 firstKiss，并只记一次', () => {
+    const world = createWorld({ mesh });
+    const cue = world.balls[0];
+    let kissEvents = 0;
+    world.onFirstKiss = () => {
+      kissEvents++;
+    };
+
+    // 朝红球堆方向满力开球
+    world.shoot(cue, buildStrokeVars(cue, shot(1)));
+    run(world, 300);
+
+    expect(world.result.firstKissIndex).toBeGreaterThan(0);
+    expect(world.result.nKissed).toBeGreaterThan(0);
+    expect(kissEvents).toBe(1);
+  });
+
+  it('球心掉到台面以下即判入袋（出界机制）', () => {
+    const world = createCueOnlyWorld(mesh, -1.2, 0);
+    const cue = world.balls[0];
+    let potted = 0;
+    world.onPotted = () => {
+      potted++;
+    };
+
+    // 直接放到台面以下（等价于「掉进袋里」）
+    world.placeBall(cue, 0, TABLE_Y - 0.05, 0);
+    run(world, 1);
+
+    expect(cue.active).toBe(false);
+    expect(potted).toBe(1);
+    expect(world.result.pottedIndices).toContain(0);
+  });
+
+  it('静置后没有任何球悬空或陷进台面（都在台面 + 半径的高度）', () => {
+    const world = createWorld({ mesh });
+    run(world, 600);
+    for (const b of world.balls) {
+      if (!b.active) continue;
+      expect(Math.abs(b.position.y - (TABLE_Y + R())), `球号 ${b.number} 的高度`).toBeLessThan(1e-6);
+    }
+  });
+});

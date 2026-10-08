@@ -1,4 +1,5 @@
 import { Vec3 } from '../../math/Vec3.js';
+import { PREDICTOR } from '../constants.js';
 import type { BallBody } from '../body/BallBody.js';
 
 /**
@@ -39,6 +40,17 @@ export class PredictionCtx {
   impactOccured = false;
   hasImpactTarget = false;
 
+  /**
+   * 进入预测前两个球的碰撞掩码。
+   *
+   * ⚠️ 必须**原样保存并恢复**。原版 `onPredictionEnd` 把掩码写死成 `0`
+   *    （原版约定「0 = 全部组」）；本实现的约定是**位掩码**
+   *    （`0` = 不与任何组碰撞，默认值是 14 = ground|side|tunnel）。
+   *    照抄原版的 `= 0` 会让母球在预测结束后**穿过所有东西**。
+   */
+  private b1Mask = 0;
+  private b2Mask = 0;
+
   get cueBall(): BallBody | null {
     return this.b1;
   }
@@ -48,6 +60,7 @@ export class PredictionCtx {
     this.b2 = null;
     this.impactOccured = false;
     this.hasImpactTarget = false;
+    this.b1Mask = ball.collisionMask;
     this.p0.copy(ball.position);
     this.cue.copy(this.p0);
   }
@@ -64,12 +77,13 @@ export class PredictionCtx {
     if (!this.b1) return;
     this.impactOccured = true;
     this.p1.copy(this.b1.position);
-    this.b1.collisionMask = 12; // 预测期碰撞掩码：只检测库边与袋道
+    this.b1.collisionMask = PREDICTOR.collisionMask; // 预测期：只检测库边与袋道
     if (targetBall) {
       this.hasImpactTarget = true;
       this.b2 = targetBall;
+      this.b2Mask = targetBall.collisionMask;
       this.p2.copy(targetBall.position);
-      targetBall.collisionMask = 12;
+      targetBall.collisionMask = PREDICTOR.collisionMask;
       this.targetNumber = targetBall.number;
     }
   }
@@ -77,12 +91,12 @@ export class PredictionCtx {
   onPredictionEnd(): void {
     if (this.b1) {
       this.cueVSq = this.b1.vSq;
-      this.b1.collisionMask = 0;
+      this.b1.collisionMask = this.b1Mask;
     }
     if (this.b2) {
       this.target.copy(this.b2.position);
       this.targetVSq = this.b2.vSq;
-      this.b2.collisionMask = 0;
+      this.b2.collisionMask = this.b2Mask;
     }
   }
 }

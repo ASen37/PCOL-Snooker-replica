@@ -61,7 +61,7 @@ describe('碰撞网格 JSON 的原始结构', () => {
     expect(mesh.side!.q.every((p) => p.i.length === 4)).toBe(true);
     expect(mesh.tunnel!.q.every((p) => p.i.length === 4)).toBe(true);
     expect(mesh.ground!.q).toHaveLength(1);
-    expect(mesh.ground!.q[0]!.i.length).toBe(8);
+    expect(mesh.ground!.q[0].i.length).toBe(8);
   });
 
   it('⚠️ 绕序实测为 CW：叉积与法线反向（66 面全部如此）', () => {
@@ -71,20 +71,20 @@ describe('碰撞网格 JSON 的原始结构', () => {
       if (!group) continue;
       for (const poly of group.q) {
         const v = poly.i.map((i) => [
-          group.p[i * 3]!,
-          group.p[i * 3 + 1]!,
-          group.p[i * 3 + 2]!,
+          group.p[i * 3],
+          group.p[i * 3 + 1],
+          group.p[i * 3 + 2],
         ]);
-        const e1 = [v[1]![0]! - v[0]![0]!, v[1]![1]! - v[0]![1]!, v[1]![2]! - v[0]![2]!];
-        const e2 = [v[2]![0]! - v[0]![0]!, v[2]![1]! - v[0]![1]!, v[2]![2]! - v[0]![2]!];
+        const e1 = [v[1][0] - v[0][0], v[1][1] - v[0][1], v[1][2] - v[0][2]];
+        const e2 = [v[2][0] - v[0][0], v[2][1] - v[0][1], v[2][2] - v[0][2]];
         const cr = [
-          e1[1]! * e2[2]! - e1[2]! * e2[1]!,
-          e1[2]! * e2[0]! - e1[0]! * e2[2]!,
-          e1[0]! * e2[1]! - e1[1]! * e2[0]!,
+          e1[1] * e2[2] - e1[2] * e2[1],
+          e1[2] * e2[0] - e1[0] * e2[2],
+          e1[0] * e2[1] - e1[1] * e2[0],
         ];
-        const len = Math.hypot(cr[0]!, cr[1]!, cr[2]!) || 1;
+        const len = Math.hypot(cr[0], cr[1], cr[2]) || 1;
         const dot =
-          (cr[0]! / len) * poly.n[0]! + (cr[1]! / len) * poly.n[1]! + (cr[2]! / len) * poly.n[2]!;
+          (cr[0] / len) * poly.n[0] + (cr[1] / len) * poly.n[1] + (cr[2] / len) * poly.n[2];
         expect(dot, '绕序应与法线反向（CW 约定）').toBeLessThan(0);
         checked++;
       }
@@ -101,7 +101,7 @@ describe('碰撞网格 JSON 的原始结构', () => {
     expect(withoutSphere.every((p) => p.f.includes('sidehard'))).toBe(true);
     for (const p of withSphere) {
       expect(p.s!.length).toBe(4);
-      expect(p.s![3]!).toBeGreaterThan(0);
+      expect(p.s![3]).toBeGreaterThan(0);
     }
   });
 
@@ -140,7 +140,7 @@ describe('loadCollisionMesh', () => {
     expect(ground).toBeDefined();
     expect(ground!.polys).toHaveLength(1);
 
-    const plane = ground!.polys[0]!;
+    const plane = ground!.polys[0];
     expect(plane.ground).toBe(true);
     // 法线朝上
     expect(plane.normal.y).toBeCloseTo(1, 6);
@@ -150,7 +150,7 @@ describe('loadCollisionMesh', () => {
   });
 
   it('台面是 8 顶点八边形，范围与实测一致（略小于 playArea，角部有凹口）', () => {
-    const ground = groups.find((g) => g.id === 'ground')!.polys[0]!;
+    const ground = groups.find((g) => g.id === 'ground')!.polys[0];
     expect(ground.edges).toHaveLength(8);
 
     const xs = ground.edges.map((e) => e.v0.x);
@@ -242,7 +242,7 @@ describe('几何自洽性校验（validatePolyBody）', () => {
 
   it('distanceFromPointToPlane 的符号正确：球心在法线一侧为正', () => {
     const groups = loadCollisionMesh(mesh);
-    const ground = groups.find((g) => g.id === 'ground')!.polys[0]!;
+    const ground = groups.find((g) => g.id === 'ground')!.polys[0];
     // 台面上方（球所在的一侧）
     expect(ground.distanceFromPointToPlane({ x: 0, y: 0.88 + BALL.radius, z: 0 })).toBeCloseTo(
       BALL.radius,

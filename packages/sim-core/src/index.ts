@@ -49,6 +49,7 @@ export * from './ai/AIController.js';
 export * from './params.js';
 export * from './rng.js';
 export * from './trace.js';
+export * from './shot.js';
 
 /** 内核版本标识，随协议协商一起上报 */
 export const SIM_CORE_VERSION = '0.0.0';

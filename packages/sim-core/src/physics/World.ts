@@ -1,17 +1,34 @@
-import type { Vec3 } from '../math/Vec3.js';
+import { Vec3 } from '../math/Vec3.js';
 import { getParams } from '../params.js';
-import type { BallBody } from './body/BallBody.js';
+import { BALL_COLLISION_MASK_ALL } from './constants.js';
+import type { BallBody} from './body/BallBody.js';
+import { setBallFrictionAndRestitution, setBallMassProperties } from './body/BallBody.js';
+import type { Body } from './body/Body.js';
 import type { PolyBody, PolyGroup } from './body/PolyBody.js';
-import { PendingStack } from './ccd/PendingStack.js';
+import { CcdPlanner, type CcdPlan } from './ccd/CcdPlanner.js';
+import type { Contact } from './contact/Contact.js';
+import { ContactPool } from './contact/ContactPool.js';
+import { TipContact, type StrokeVars } from './contact/TipContact.js';
+import { closestPointOnPolygon } from './geometry.js';
 import { PredictionCtx } from './predictor/PredictionCtx.js';
 import { IslandManager } from './solver/IslandManager.js';
-import { Solver } from './solver/Solver.js';
+import { Solver, type SolveCallback } from './solver/Solver.js';
+import { updateSleepEnergies } from './sleep.js';
 
-/** 一次击球后的模拟结果（供规则判定与关键帧记录使用） */
-export interface SimulatorResult {
+/**
+ * 接触判定的容差（米）。
+ *
+ * 静止在台面上的球，其球心到台面的距离**恰好**等于球半径，
+ * 若用严格小于（`dist < radius`）判定，会漏掉这个「恰好相切」的接触，
+ * 于是重力每步把球往下拉，出现「静置的球缓慢下沉、球位自己漂移」。
+ * 容差取得极小（1e-9），只用于吸收浮点误差，不会引入幽灵接触。
+ */
+const CONTACT_SLOP = 1e-9;
+
+/** 一次击球后的模拟结果（供规则判定与关键帧记录使用） */export interface SimulatorResult {
   /** 母球碰到的球数 */
   nKissed: number;
-  /** 首个被母球击中的球的下标（0 表示未击中任何球） */
+  /** 首个被母球击中的球的下标（-1 表示未击中任何球） */
   firstKissIndex: number;
   /** 入袋球的下标列表 */
   pottedIndices: number[];
@@ -22,39 +39,60 @@ export interface SimulatorResult {
 /**
  * 物理世界。
  *
- * 来源：docs/06 §9、§10
+ * 来源：docs/06 §9、§10；主循环时序于 2026-10 从 `1.chunk.js` 的
+ * `__internalStep__` 逐段核对（见下文的「与原版的差异」）。
  *
- * 主循环（固定步长 1/60 秒）：
+ * ## 单个物理步（`docs/06` §9.1 的七步）
+ *
  * ```
- * step(deltaTime)
- *   accumulator += deltaTime
- *   while accumulator >= stepSize && nSteps < maxSteps:
- *       internalStep(stepSize)
- *       accumulator -= stepSize
+ * internalStep()
+ *   ├── 0. CCD 规划：本步要不要细分成 n 个子步（CcdPlanner）
+ *   └── 对每个子步：
+ *         1. 速度积分（重力 + 角阻尼 + 滚动阻力）      integrateVelocity
+ *         2. 位置与朝向积分 + 休眠判定                  integratePosition / Body.step
+ *         3. 碰撞检测（球-球 + 球-面，含多边形最近点）    detectContacts
+ *         4. CCD —— 由第 0 步的子步细分保证，无需额外处理
+ *         5. 岛式求解（最紧急接触迭代 + 穿透分离）        solver.solveList
+ *         6. 休眠 —— 在第 2 步的 `Body.step` 内完成
+ *         7. 出界检测                                   checkOutOfBounds
  * ```
  *
- * internalStep 七步（docs/06 §9.1）：
- *   1. 积分速度（重力 + 阻尼 + 地面摩擦）
- *   2. 位置更新
- *   3. 碰撞检测
- *   4. CCD（TOI 处理）
- *   5. 岛式求解
- *   6. 休眠检测
- *   7. 出界检测
+ * ## ⚠️ 与原版的差异（有意为之，逐条记录）
  *
- * ⚠️ CS 架构注意（docs/10 §5.2）：
- *    这个类**只跑在服务端**（以及单机模式的本地 server）。
- *    客户端不跑权威物理，只播放服务端下发的关键帧。
- *    客户端的瞄准预测线走 `predict()`，但结果仅用于显示。
+ * | 项 | 原版 | 本实现 | 原因 |
+ * |---|---|---|---|
+ * | CCD | TOI 栈 + 一步内反复切分时间轴 | 保守推进 + 均匀子步细分 | 原版时序（`step2`/`updateSPToi`/`updateSSToi`/`handleRechecks` 交织）逆向资料不完整 |
+ * | 滚动阻力 | `rfPower`/`rfDir` 机制，角速度逐分量衰减 | 贴地时线速度与角速度按同一比例衰减 | 同上；且两者都要靠实测校准 |
+ * | 岛管理 | 增量式双向链表 | 每步 union-find 重建 | 见 `IslandManager` 的说明 |
+ *
+ * 这些差异**只影响「数值细节」**，不影响物理模型的骨架（冲量法、接触级摩擦、
+ * 休眠 EMA、出界判据都与原版一致），并且全部落在调参面板可覆盖的范围内。
+ *
+ * ## CS 架构约束（docs/10 §5.2）
+ *
+ * 这个类**只跑在服务端**（以及单机模式的本地 server）。
+ * 客户端不跑权威物理，只播放服务端下发的关键帧；
+ * 客户端的瞄准预测线走 `predict()`，结果仅用于显示。
  */
 export class World {
   readonly balls: BallBody[] = [];
-  readonly meshBody: PolyGroup[] = [];
+  /** 碰撞网格（按组聚合的平面多边形） */
+  meshBody: PolyGroup[] = [];
 
+  /** 母球引用（`reset()` 时取 `balls[0]`） */
+  cueBall: BallBody | null = null;
+
+  private readonly contactPool = new ContactPool();
   private readonly islandManager: IslandManager;
   private readonly solver = new Solver();
-  private readonly pendingStack = new PendingStack();
+  private readonly ccd = new CcdPlanner();
   readonly predictionCtx = new PredictionCtx();
+
+  /** 尖头接触对象（复用；质量 0.15，见 `TipContact`） */
+  private readonly tipContact = new TipContact();
+
+  /** 复用的临时向量 */
+  private readonly _closest = new Vec3();
 
   /**
    * 固定步长（秒）。
@@ -65,162 +103,634 @@ export class World {
   get stepSize(): number {
     return getParams().solver.stepSize;
   }
+
   private accumulator = 0;
 
-  /** 上一次步进中「球被唤醒」的次数（调参用，见 docs/08 §2.4 的调试面板指标） */
+  /** 上一次步进中「球仍醒着」的次数（调参用，见 docs/08 §2.4 的调试面板指标） */
   nAwakened = 0;
+  /** 演化代数（每步 +1；原版用 `evolution` 取代时间戳，见 bundle 的 `get timestamp`） */
+  evolution = 0;
+  /** 物理环境是否已就绪（必须显式 `reset()`） */
+  environmentReady = false;
+
+  /**
+   * 出界判据：球心 y 低于这个值即判出界（入袋即由此实现）。
+   *
+   * ## ⚠️ 这里对原版做了一处**有意的修正**
+   *
+   * 原版：`setMeshBody(t) { this.lowestBoundY = t.lowestPosition.y }`，
+   * 而 `lowestPosition` 是**所有碰撞面中心 y 的最小值**。
+   *
+   * 实测 `assets/config/tiger-club-sno-rgb.json`：
+   *
+   * | 组 | 面中心 y |
+   * |---|---|
+   * | `side` | 0.9400 |
+   * | `ground` | **0.8800**（台面） |
+   * | `tunnel` | 0.6033 ~ 0.7438 |
+   *
+   * 也就是原版算出来的阈值是 **0.6033**——那是**袋道底面**的高度。
+   * 但袋道底面是**实实在在的碰撞面**，球掉进袋口后会被它接住，
+   * 球心停在 `0.6033 + 半径 ≈ 0.63`，**高于** 0.6033，
+   * 于是 `position.y < lowestBoundY` 永远不成立 → 球卡在袋道里不算入袋。
+   *
+   * 所以本实现改用**台面高度**作阈值：球心一旦低于台面，说明它已经不在
+   * 台面上了，即判入袋。这既符合游戏语义，也不会误伤正常滚动的球
+   * （正常球心高度是 `台面 + 半径`，余量正好一个半径）。
+   */
+  lowestBoundY = -Number.MAX_VALUE;
+
+  /** 本杆的模拟结果 */
+  readonly result: SimulatorResult = {
+    nKissed: 0,
+    firstKissIndex: -1,
+    pottedIndices: [],
+    outOfBoundsIndices: [],
+  };
+
+  /** 本杆被母球碰过的球下标（用于去重统计 `nKissed`） */
+  private readonly kissedFlags = new Set<number>();
+
+  // ------------------------------------------------------------ 事件回调
+  //
+  // ⚠️ 设计要点（docs/10 §7.2）：事件由**服务端**判定并写进关键帧，
+  //    客户端只负责照播，避免「两端判定不一致」这一整类 bug。
+
+  /** 母球首次击中目标球 */
+  onFirstKiss: ((ball: BallBody) => void) | null = null;
+  /** 球入袋（出界） */
+  onPotted: ((ball: BallBody) => void) | null = null;
+  /** 球撞到库边/袋口等非台面碰撞面 */
+  onCushionHit: ((ball: BallBody, poly: PolyBody) => void) | null = null;
+  /** 接触被检出（按确定顺序） */
+  onTouchPresolve: ((contact: Contact) => void) | null = null;
+
+  /** CCD 规划结果（诊断/调参面板用） */
+  get ccdPlan(): Readonly<CcdPlan> {
+    return this.ccd.lastPlan;
+  }
 
   constructor(maxBodies = 64) {
     this.islandManager = new IslandManager(maxBodies);
     Solver.sharedInstance = this.solver;
   }
 
+  // ------------------------------------------------------------ 装配
+
+  /** 加入一个球（必须在 `reset()` 之前） */
+  addBall(ball: BallBody): void {
+    if (this.environmentReady) throw new Error('addBall 必须在 reset() 之前调用');
+    this.balls.push(ball);
+  }
+
+  /** 设置碰撞网格（必须在 `reset()` 之前） */
+  setMeshBody(groups: readonly PolyGroup[]): void {
+    if (this.environmentReady) throw new Error('setMeshBody 必须在 reset() 之前调用');
+    this.meshBody = groups.slice();
+
+    // 出界阈值取**台面高度**（见 lowestBoundY 的说明）；
+    // 网格里没有台面时退回原版的「最低面中心」语义。
+    let groundY = Number.NaN;
+    let lowest = Number.POSITIVE_INFINITY;
+    for (const g of this.meshBody) {
+      for (const p of g.polys) {
+        if (p.ground && Number.isNaN(groundY)) groundY = p.centerPosition.y;
+        if (p.centerPosition.y < lowest) lowest = p.centerPosition.y;
+      }
+    }
+    this.lowestBoundY = Number.isFinite(groundY)
+      ? groundY
+      : Number.isFinite(lowest)
+        ? lowest
+        : -Number.MAX_VALUE;
+  }
+
+  /**
+   * 建立物理环境（必须在任何模拟之前调用）。
+   *
+   * 对应原版的 `_rebuildEnvironment()` + `reset()`：
+   * - 分配 uid（多面体在前、球在后，两者不冲突）
+   * - 给球套用**活参数**里的摩擦/弹性/质量属性
+   * - 做一次初始碰撞检测，让「开局时红球相互紧贴」也能被正确分离
+   */
+  reset(): void {
+    if (this.meshBody.length === 0) throw new Error('reset() 之前必须先调用 setMeshBody()');
+    if (this.balls.length === 0) throw new Error('reset() 之前必须先调用 addBall()');
+
+    this.environmentReady = true;
+    this.evolution++;
+
+    // ---- uid 分配：沿用「多面体在前、球在后」的约定 ----
+    let maxPolyUid = -1;
+    for (const g of this.meshBody) {
+      for (const p of g.polys) {
+        if (p.uid > maxPolyUid) maxPolyUid = p.uid;
+      }
+    }
+    let uid = maxPolyUid + 1;
+    for (const ball of this.balls) {
+      ball.uid = uid++;
+      ball.collisionMask = BALL_COLLISION_MASK_ALL;
+      setBallFrictionAndRestitution(ball);
+      setBallMassProperties(ball);
+      ball.updateDerived();
+      ball.updateVProps();
+      ball.updateVState();
+    }
+    this.cueBall = this.balls[0] ?? null;
+
+    updateSleepEnergies();
+    this.accumulator = 0;
+    this.clearResult();
+
+    // 初始接触（开局红球三角是相切的，必须先解一次，否则第一步会出现穿透）
+    this.detectContacts();
+    this.solver.stepDt = this.stepSize;
+    this.solver.solveList(this.islandManager);
+  }
+
+  // ------------------------------------------------------------ 主循环
+
   /** 物理世界主循环；返回本帧执行的子步数 */
   step(deltaTime: number): number {
+    if (!this.environmentReady) {
+      throw new Error('reset() 必须在任何模拟开始前显式调用');
+    }
+
     this.accumulator += deltaTime;
     const { stepSize, maxSteps } = getParams().solver;
     let nSteps = 0;
+
     while (this.accumulator >= stepSize && nSteps < maxSteps) {
-      this.internalStep();
       this.accumulator -= stepSize;
       nSteps++;
+      this.internalStep();
     }
+
+    if (nSteps === 0) this.nAwakened = this.countAwake();
     return nSteps;
+  }
+
+  /** 单个物理步（见类注释里的七步结构） */
+  internalStep(): void {
+    if (!this.environmentReady) {
+      throw new Error('reset() 必须在任何模拟开始前显式调用');
+    }
+
+    this.evolution++;
+    updateSleepEnergies();
+
+    const dt = this.stepSize;
+    const n = this.ccd.planSubsteps(this.balls, this.meshBody, dt);
+
+    if (n <= 1) {
+      this.substep(dt);
+      return;
+    }
+
+    // CCD：把一步均分成 n 份，每份都跑完整管线。
+    // 只要单份内位移 < 球半径 × maxTravelFraction，就不可能漏检碰撞面。
+    const sub = dt / n;
+    for (let k = 0; k < n; k++) this.substep(sub);
   }
 
   /**
    * 单个物理子步。
    *
-   * ⚠️ TODO(M2)：按 docs/06 §9.1 的七步逐项实现。
-   *    当前只有积分与位置更新两步的骨架。
+   * ## ⚠️ 顺序：**先求解，后积分位置**（与 `docs/06` §9.1 的伪码顺序不同）
+   *
+   * 原版 `__internalStep__` 的实际时序是
+   * `predVelocities(重力) → solveList → { step(位置) → 更新岛 → solveList }`，
+   * 也就是**速度求解发生在位置积分之前**。
+   *
+   * 这个顺序不是细节，它决定「静置的球会不会每步下沉」：
+   * - 若先积分位置再求解：重力让球每步下沉 `g·dt² ≈ 5.3 mm`，
+   *   求解器只能**事后**把它推回来，稳态下球会陷进台面约半个毫米到几毫米。
+   * - 先求解再积分：求解器先把重力带来的接近速度抵消掉，
+   *   位置积分时 `v ≈ 0`，球稳定停在台面高度上。
+   *
+   * `docs/06` §9.1 的伪码是**简化描述**，这里按 bundle 的实际时序实现。
    */
-  internalStep(): void {
-    this.integrateVelocity();
-    this.integratePosition();
-    // TODO(M2): 3. 碰撞检测      (docs/06 §9.2)
-    // TODO(M2): 4. CCD TOI 处理  (this.pendingStack.step2)
-    // TODO(M2): 5. 岛式求解      (this.solver.solveList)
-    // TODO(M2): 6. 休眠检测      (docs/06 §6.3)
-    // TODO(M2): 7. 出界检测      (outOfBoundsHandler)
+  private substep(dt: number): void {
+    this.integrateVelocity(dt); //               1. 速度积分
+    this.detectContacts(); //                    3. 碰撞检测
+    this.solver.stepDt = dt;
+    this.solver.solveList(this.islandManager); // 5. 岛式求解
+    const nAwake = this.integratePosition(dt); // 2. 位置/朝向 + 6. 休眠
+    this.checkOutOfBounds(); //                  7. 出界检测
+
+    this.nAwakened = nAwake;
+    // 全部球都睡着 → 清空时间累加器，避免醒来时「补跑」一大堆子步
+    if (nAwake === 0) this.accumulator = 0;
   }
 
-  /** 第 1 步：积分速度（重力 + 阻尼 + 摩擦） */
-  private integrateVelocity(): void {
-    const dt = this.stepSize;
-    const g = getParams().gravity;
-    const airDamping = getParams().airAngularDamping;
+  /**
+   * 第 1 步：速度积分（重力 + 角阻尼 + 滚动阻力）。
+   *
+   * ⚠️ 阻尼按**整步量纲**折算：`airAngularDamping^(dt/stepSize)`。
+   *    原版是「每步乘 0.99」，若子步细分时也每子步乘 0.99，
+   *    快球的旋转会被衰减 n 倍——那是子步细分引入的伪影，不是物理。
+   */
+  private integrateVelocity(dt: number): void {
+    const p = getParams();
+    const g = p.gravity;
+    const wDamp = Math.pow(p.airAngularDamping, dt / p.solver.stepSize);
+
     for (const ball of this.balls) {
-      if (ball.isSleeping) continue;
+      if (!ball.active || ball.asleep) continue;
 
       // 重力
       ball.v.x += g.x * dt;
       ball.v.y += g.y * dt;
       ball.v.z += g.z * dt;
 
-      // 空气阻尼
-      ball.w.scale(airDamping);
+      // 空气角阻尼
+      ball.w.scale(wDamp);
 
-      // 地面摩擦（滚动阻力）
+      // 滚动阻力（贴地时）：
+      // 线速度按库仑量级衰减 `frictionS · |g|`，角速度按同一比例衰减。
       if (ball.onGround) {
         const speed = ball.v.length();
         if (speed > 0) {
-          const frictionForce = ball.friction * ball.mass * Math.abs(g.y);
-          const decel = Math.min(frictionForce / ball.mass, speed / dt);
-          ball.v.scale(Math.max(0, 1 - (decel / speed) * dt));
+          const decel = Math.min(ball.friction * Math.abs(g.y), speed / dt);
+          const factor = Math.max(0, 1 - (decel / speed) * dt);
+          ball.v.scale(factor);
+          ball.w.scale(factor);
         }
       }
-      ball.updateDerived();
-    }
-  }
 
-  /** 第 2 步：位置更新（角速度不直接改变位置，纯滚动由摩擦体现） */
-  private integratePosition(): void {
-    const dt = this.stepSize;
-    for (const ball of this.balls) {
-      if (ball.isSleeping) continue;
-      ball.position.addScaled(ball.v, dt);
+      ball.updateVProps();
+      ball.updateVState();
     }
   }
 
   /**
-   * 碰撞检测。
+   * 第 2 步：位置与朝向积分（并在内部完成第 6 步的休眠判定）。
    *
-   * 来源：docs/06 §9.2
+   * @returns 积分后仍**醒着**的球数
+   */
+  private integratePosition(dt: number): number {
+    let awake = 0;
+    for (const ball of this.balls) {
+      if (!ball.active) continue;
+      if (!ball.step(dt)) awake++;
+    }
+    return awake;
+  }
+
+  // ------------------------------------------------------------ 碰撞检测
+
+  /**
+   * 第 3 步：碰撞检测。
+   *
+   * 来源：docs/06 §9.2（结构）+ 本文件对「接触点」的补全（见 `geometry.ts`）
+   *
    * - 球-球：O(n²)，n = 22，完全可接受
-   * - 球-面：先用包围球快速排斥，再做「球心到平面距离」精确判定
+   * - 球-面：包围球粗筛 → **平面距离**粗筛 → **多边形最近点**精筛
    *
-   * ⚠️ TODO(M2)：实现并把接触加入 islandManager。
+   * ⚠️ 顺序必须确定（球按数组序、面按组序与组内序），否则接触的求解顺序
+   *    会随对象地址变化，破坏「同状态跑两次逐位一致」的确定性要求
+   *    （docs/10 §3.3）。
    */
   detectContacts(): void {
+    const pool = this.contactPool;
+    pool.beginStep();
+
     const balls = this.balls;
+    const groups = this.meshBody;
+    const cue = this.cueBall;
+
+    // ---- 1. 球-球 ----
     for (let i = 0; i < balls.length; i++) {
       const a = balls[i];
-      if (!a) continue;
+      if (!a.active) continue;
+
       for (let j = i + 1; j < balls.length; j++) {
         const b = balls[j];
-        if (!b) continue;
+        if (!b.active) continue;
+
         const rSum = a.radius + b.radius;
-        if (a.position.distanceToSquared(b.position) < rSum * rSum) {
-          // TODO(M2): 从 ContactPool 取 SSContact 并 resetWithBiBj(a, b)
+        if (a.position.distanceToSquared(b.position) >= rSum * rSum) continue;
+
+        const c = pool.acquireSS();
+        c.resetWithBiBj(a, b);
+
+        // 唤醒：只要有一颗在动，另一颗就不能继续睡
+        // （沉睡球的 step() 会直接返回，冲量施加了也不会体现到位置上）
+        if (a.asleep !== b.asleep) {
+          a.wakeUp();
+          b.wakeUp();
+        }
+
+        // 母球碰到球 → 记录结果并抛出事件
+        //
+        // ⚠️ `nKissed` 统计的是**不同的球数**，不是接触次数：
+        //    两球贴上之后接触会连续存在很多步，按接触计数会得到荒谬的数字。
+        if (cue && (a === cue || b === cue)) {
+          const other = a === cue ? b : a;
+          const idx = balls.indexOf(other);
+          if (!this.kissedFlags.has(idx)) {
+            this.kissedFlags.add(idx);
+            this.result.nKissed = this.kissedFlags.size;
+            if (this.result.firstKissIndex < 0) {
+              this.result.firstKissIndex = idx;
+              this.onFirstKiss?.(other);
+            }
+          }
+        }
+
+        this.onTouchPresolve?.(c);
+      }
+    }
+
+    // ---- 2. 球-面 ----
+    for (let i = 0; i < balls.length; i++) {
+      const ball = balls[i];
+      if (!ball.active || ball.asleep) continue;
+
+      // 贴地状态每子步重算（滚动摩擦的前提）
+      ball.onGround = false;
+
+      for (let g = 0; g < groups.length; g++) {
+        const group = groups[g];
+        if ((group.collisionGroup & ball.collisionMask) === 0) continue;
+
+        const polys = group.polys;
+        for (let k = 0; k < polys.length; k++) {
+          const poly = polys[k];
+
+          // 粗筛 1：包围球（实测只有 54/66 个面有包围球，没有的只能跳过这一层）
+          if (poly.bCenter) {
+            const rr = poly.bR + ball.radius;
+            if (ball.position.distanceToSquared(poly.bCenter) > rr * rr) continue;
+          }
+
+          // 粗筛 2：平面距离。最近点距离 **≥** 平面距离，所以这一步不会误杀。
+          if (poly.distanceFromPointToPlane(ball.position) > ball.radius + CONTACT_SLOP) continue;
+
+          // 精筛：多边形上的最近点（凸多边形包含性 + 边/顶点最近点）
+          const dist = closestPointOnPolygon(poly, ball.position, this._closest);
+          if (dist > ball.radius + CONTACT_SLOP) continue;
+
+          const c = pool.acquireSP();
+          c.resetRestingWithPeneCP(ball, poly, dist - ball.radius, this._closest);
+
+          if (poly.ground) ball.onGround = true;
+          else this.onCushionHit?.(ball, poly);
+
+          this.onTouchPresolve?.(c);
         }
       }
     }
-    // TODO(M2): 球-面检测（包围球排斥 + 平面距离判定）
+
+    // ---- 3. 按接触集合重建岛 ----
+    this.islandManager.buildIslands(pool.active);
   }
+
+  // ------------------------------------------------------------ 出界
+
+  /** 第 7 步：出界检测（入袋即「掉到台面以下」） */
+  private checkOutOfBounds(): void {
+    const lowest = this.lowestBoundY;
+    for (let i = 0; i < this.balls.length; i++) {
+      const ball = this.balls[i];
+      if (!ball.active) continue;
+      if (ball.position.y >= lowest) continue;
+
+      this.inactivateBall(ball);
+      this.result.pottedIndices.push(i);
+      this.result.outOfBoundsIndices.push(i);
+      this.onPotted?.(ball);
+    }
+  }
+
+  /** 停用一个球（出界 / 预测器临时停用其他球） */
+  inactivateBall(ball: BallBody): void {
+    if (!ball.active) return;
+    ball.active = false;
+  }
+
+  // ------------------------------------------------------------ 击球
 
   /**
    * 击球：给母球施加球杆尖头的冲量。
    *
-   * 来源：docs/06 §9.3 与 `1.chunk.js` 偏移 ≈274358：
+   * 来源：`1.chunk.js` 偏移 ≈255368（2026-10 核对，docs/06 §9.3 的引用偏移有误）：
+   *
    * ```js
-   * stroke(t) { this.clearResult(); this._world.shoot(this._world.balls[0], t); ... }
+   * shoot(t, e) {
+   *   this.tipContact || (this.tipContact = new TipContact(.15));
+   *   this.tipContact.resetTip(t, e);
+   *   this.solver.solveContact(this.tipContact);
+   *   this.tipContact.free();
+   *   t.wakeUp();
+   * }
    * ```
    *
-   * @param cueBall 母球
-   * @param tipPos 尖头位置
-   * @param direction 击球方向（单位向量）
-   * @param power 力度（0..1）
+   * ⚠️ 只需要「解一次接触」——尖头是一个质量 0.15 的虚拟球体，
+   *    一次冲量就把 `power` 换算成了母球初速（比值 1/11，见 `TipContact`）。
    */
-  shoot(cueBall: BallBody, tipPos: Readonly<Vec3>, direction: Readonly<Vec3>, power: number): void {
-    void cueBall;
-    void tipPos;
-    void direction;
-    void power;
-    throw new Error('World.shoot 尚未实现（M2）');
+  shoot(cueBall: BallBody, strokeVars: StrokeVars): void {
+    this.clearResult();
+    this.tipContact.resetTip(cueBall, strokeVars);
+    this.solver.stepDt = this.stepSize;
+    this.solver.solveContact(this.tipContact);
+    cueBall.wakeUp();
+  }
+
+  /** 清空上一杆的结果记录 */
+  clearResult(): void {
+    this.result.nKissed = 0;
+    this.result.firstKissIndex = -1;
+    this.result.pottedIndices.length = 0;
+    this.result.outOfBoundsIndices.length = 0;
+    this.kissedFlags.clear();
+  }
+
+  // ------------------------------------------------------------ 轨迹预测
+
+  /**
+   * 轨迹预测（瞄准辅助线用）。
+   *
+   * 来源：docs/06 §8.2（原文伪码），并修掉了原文的两处问题：
+   *
+   * 1. 🔴 **handler 保存/恢复用了同一个变量**（docs/06 §10.3 的翻译瑕疵）——
+   *    照抄会导致「预测一次后，前处理与出界回调被永久置空」。
+   *    本实现用**独立变量**保存/恢复。
+   * 2. 🔴 原文伪码**漏了 `save()`**，却在中途 `restore()`——
+   *    那样还原的是上一次的快照，预测会把真实世界改坏。
+   *
+   * @param maxTime 预测时长上限（秒），默认 `params.predictor.maxTime`
+   */
+  predict(
+    cueBall: BallBody,
+    strokeVars: StrokeVars,
+    maxTime = getParams().predictor.maxTime,
+  ): PredictionCtx {
+    const ctx = this.predictionCtx;
+    const maxSteps = getParams().predictor.maxSteps;
+
+    // ---- 1. 保存回调与状态（⚠️ 用不同的变量，不要合成一个）----
+    const savedPresolve: ((c: Contact) => void) | null = this.onTouchPresolve;
+    const savedPotted: ((b: BallBody) => void) | null = this.onPotted;
+    const savedCushion: ((b: BallBody, p: PolyBody) => void) | null = this.onCushionHit;
+    const savedFirstKiss: ((b: BallBody) => void) | null = this.onFirstKiss;
+
+    this.save();
+
+    // ---- 2. 预测模式：禁用所有会改变世界或记录结果的回调 ----
+    this.onTouchPresolve = null;
+    this.onPotted = null;
+    this.onCushionHit = null;
+    this.onFirstKiss = null;
+    this.solver.reset(this.makePredictorCallback(cueBall, ctx));
+
+    // ---- 3. 启动预测 ----
+    ctx.onPredictionStart(cueBall);
+    this.shoot(cueBall, strokeVars);
+    ctx.impactV1.copy(cueBall.v);
+
+    // ---- 4. 模拟循环（最多 maxSteps 步 / maxTime 秒，或撞到东西就停）----
+    let travelled = 0;
+    let steps = 0;
+    while (
+      travelled < maxTime &&
+      ++steps < maxSteps &&
+      !ctx.impactOccured &&
+      cueBall.getMotion() > 1
+    ) {
+      this.solver.interrupt = false;
+      this.internalStep();
+      travelled += ctx.onStepped();
+      if (!ctx.impactOccured) ctx.impactV1.copy(cueBall.v);
+    }
+
+    // ---- 5. 恢复回调与物理状态 ----
+    this.onTouchPresolve = savedPresolve;
+    this.onPotted = savedPotted;
+    this.onCushionHit = savedCushion;
+    this.onFirstKiss = savedFirstKiss;
+    this.solver.reset(null);
+    ctx.onPredictionEnd();
+    this.restore();
+
+    return ctx;
   }
 
   /**
-   * 轨迹预测（最多 70 步 / maxTime 秒）。
+   * 预测器的求解回调：捕获母球的**首次非台面接触**并中断求解。
    *
-   * 来源：docs/06 §8.2（原文伪码）
-   *
-   * ⚠️ 实现时必须注意原版 `predict()` 伪码的一个**翻译瑕疵**（docs/06 §10.3 / docs/10 §10.3）：
-   *    原文用**同一个变量**保存与恢复 `touchPresolveHandler` / `outOfBoundsHandler`，
-   *    照抄会导致预测一次后永久禁用前处理与出界回调。
-   *    正确做法是**用不同变量**保存与恢复（见下方 TODO 注释）。
+   * 来源：docs/06 §5.5 `predictorCallback`，并补了一处原版没有的防护：
+   * 原版直接假设「`idi` 不是母球那就是 `bj`」，遇到与母球无关的接触会误解。
+   * 这里先判断接触是否真的涉及母球。
    */
-  predict(cueBall: BallBody, maxTime = getParams().predictor.maxTime): PredictionCtx {
-    void cueBall;
-    void maxTime;
-    throw new Error('World.predict 尚未实现（M2）');
+  private makePredictorCallback(cueBall: BallBody, ctx: PredictionCtx): SolveCallback {
+    return (contact: Contact): boolean => {
+      if (ctx.impactOccured) return false;
+
+      const involvesCue = contact.idi === cueBall.uid || contact.idj === cueBall.uid;
+      if (!involvesCue) return false;
+
+      // 台面接触不算「撞击」——否则预测线在起手第一步就会断掉
+      const other = contact.idi === cueBall.uid ? contact.bj : contact.bi;
+      if (!contact.isSS && (other as Partial<PolyBody>).ground) return false;
+
+      ctx.onImpact(contact.isSS ? (other as BallBody) : null);
+
+      // 停用其他球：预测只关心母球与目标球
+      for (const ball of this.balls) {
+        if (ball !== cueBall && ball !== other) this.inactivateBall(ball);
+      }
+      return true;
+    };
   }
 
+  // ------------------------------------------------------------ 存档
+
+  /** 序列化缓冲（复用，避免每杆分配） */
+  private readonly serialData: number[] = [];
+  private savedAccumulator = 0;
+
   /**
-   * 保存物理状态到内部缓冲。
+   * 保存物理状态。
    *
-   * 🔴 实现硬要求（docs/10 §5.3）：序列化必须**完全确定**。
-   *    原版 `ri.serialize` 里有 `t.push(-1 - Math.floor(10 * Math.random()))`，
-   *    用随机数填不可序列化对象的哨兵值——必须改成 `SERIALIZE_SENTINEL`（见 body/Body.ts）。
+   * 🔴 硬要求（docs/10 §5.3）：必须**完全确定**。
+   *    原版 `ri.serialize` 用随机数填不可序列化对象的哨兵，
+   *    本实现改为确定性标签，见 `Body.serialize`。
    */
   save(): void {
-    throw new Error('World.save 尚未实现（M2）');
+    if (!this.environmentReady) {
+      throw new Error('save() 必须在环境就绪后调用（先 reset()）');
+    }
+    const d = this.serialData;
+    d.length = 0;
+    d.push(this.evolution);
+    for (const ball of this.balls) ball.serialize(d);
+    this.savedAccumulator = this.accumulator;
   }
 
   /** 从缓冲还原物理状态（预测器与状态快照的基础） */
   restore(): void {
-    throw new Error('World.restore 尚未实现（M2）');
+    if (!this.environmentReady) {
+      throw new Error('restore() 必须在环境就绪后调用（先 reset()）');
+    }
+    const d = this.serialData;
+    let o = 0;
+    this.evolution = d[o++] ?? 0;
+    for (const ball of this.balls) {
+      o = ball.deserialize(d, o);
+      // 派生量按还原后的原始状态重算。
+      // ⚠️ 用 `refreshDerived()` 而不是 `updateVProps()`：后者会把微小速度
+      //    清成 0，破坏「逐位还原」这个硬要求。
+      ball.refreshDerived();
+      ball.updateVState();
+    }
+    this.accumulator = this.savedAccumulator;
+
+    // 状态回退后，旧的接触与岛不再成立
+    this.contactPool.beginStep();
+    this.islandManager.clear();
+  }
+
+  // ------------------------------------------------------------ 查询
+
+  /** 醒着的球数 */
+  countAwake(): number {
+    let n = 0;
+    for (const ball of this.balls) {
+      if (ball.active && !ball.asleep) n++;
+    }
+    return n;
+  }
+
+  /** 全部球是否都已停止（服务端用它判断「这一杆结束了」） */
+  get allAsleep(): boolean {
+    for (const ball of this.balls) {
+      if (ball.active && !ball.asleep) return false;
+    }
+    return true;
+  }
+
+  /** 把某个球放回台面并唤醒（摆球 / 重置母球用） */
+  placeBall(ball: BallBody, x: number, y: number, z: number): void {
+    ball.position.set(x, y, z);
+    ball.v.set(0, 0, 0);
+    ball.w.set(0, 0, 0);
+    ball.orientation.set(0, 0, 0);
+    ball.active = true;
+    ball.asleep = false;
+    ball.energy = 0;
+    ball.canSleep = true;
+    ball.penetration = 0;
+    ball.updateDerived();
+    ball.updateVProps();
+    ball.updateVState();
+  }
+
+  /** 仅供调试：某个物体引用是否仍是世界的一部分 */
+  contains(body: Body): boolean {
+    return this.balls.includes(body as BallBody);
   }
 }
 
-export { IslandManager, PendingStack, PredictionCtx, Solver };
-export type { PolyBody };
+export { CcdPlanner, Solver };

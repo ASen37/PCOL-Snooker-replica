@@ -56,6 +56,7 @@
  * - 客户端/测试：`import mesh from '...json'` 或 `fetch`
  */
 import { Vec3 } from '../math/Vec3.js';
+import { COLLISION_GROUP } from './constants.js';
 import { PolyBody, PolyGroup, setPolyFrictionAndRestitution, type Edge } from './body/PolyBody.js';
 
 /** JSON 中单个多边形的原始结构 */
@@ -98,6 +99,20 @@ export interface CollisionMeshJson {
 const MAX_POLY_VERTICES = 16;
 
 /**
+ * 组名 → 碰撞组编号。
+ *
+ * 来源：docs/06 §3.3 `const collisionGroups = { ground: 2, side: 4, tunnel: 8 }`
+ *
+ * ⚠️ 这个映射**必须正确**，否则预测器的掩码切换（12 = side|tunnel）会失效：
+ *    掩码按位与之后若滤不掉台面，瞄准预测线就会在球离台时被地面接住。
+ */
+const GROUP_COLLISION: Readonly<Record<string, number>> = {
+  ground: COLLISION_GROUP.ground,
+  side: COLLISION_GROUP.side,
+  tunnel: COLLISION_GROUP.tunnel,
+};
+
+/**
  * 把 JSON 解析为物理世界可用的碰撞体。
  *
  * @param json 已解析的碰撞网格对象
@@ -118,9 +133,16 @@ export function loadCollisionMesh(json: CollisionMeshJson, uidBase = 1000): Poly
       );
     }
 
+    const collisionGroup = GROUP_COLLISION[groupName];
+    if (collisionGroup === undefined) {
+      // 不静默忽略：未知组意味着物理世界会漏掉一类碰撞面
+      throw new Error(`未知的碰撞组名: "${groupName}"（期望 ground / side / tunnel）`);
+    }
+
     const group = new PolyGroup(groupName);
+    group.collisionGroup = collisionGroup;
     for (const rawPoly of raw.q) {
-      const poly = buildPolyBody(rawPoly, uid++, raw.p);
+      const poly = buildPolyBody(rawPoly, uid++, raw.p, collisionGroup);
       group.add(poly);
     }
     if (group.polys.length > 0) groups.push(group);
@@ -130,11 +152,31 @@ export function loadCollisionMesh(json: CollisionMeshJson, uidBase = 1000): Poly
 }
 
 /** 由原始多边形构造 PolyBody */
-function buildPolyBody(raw: RawPoly, uid: number, vertexPool: number[]): PolyBody {
+function buildPolyBody(
+  raw: RawPoly,
+  uid: number,
+  vertexPool: number[],
+  collisionGroup: number,
+): PolyBody {
   const poly = new PolyBody(uid);
-  poly.serializable = true;
-  poly.collisionGroup = 1;
+  poly.serializable = false; // 多面体是静态体，不参与状态序列化
+  poly.collisionGroup = collisionGroup;
+  /** 碰撞掩码为 0：多面体不主动检测，只作为球的被动碰撞对象 */
   poly.collisionMask = 0;
+
+  // ---- 静态体：逆质量与逆惯量必须为 0 ----
+  //
+  // 🔴 **这一步绝对不能省。** `Body` 的默认值是 `mass = 1 / invMass = 1`，
+  //    如果照默认值走，台面与库边就会**参与冲量分配**：
+  //    - 接触求解里 `denom = invMass_sum + ...` 会凭空变大，球获得的冲量少一半，
+  //      重力压不住 → 球会直接**穿过台面掉下去**
+  //    - 穿透分离会把台面本身往下推 → 球位自己漂移
+  //    这个 bug 在开发期真实发生过（表现为「静置的球缓慢下沉」与
+  //    「出杆后母球两帧内掉出台面」）。
+  poly.mass = 0;
+  poly.invMass = 0;
+  poly.invInertiaScalar = 0;
+  poly.invInertia.zero();
 
   // ---- 特征标记 → 布尔位 ----
   for (const tag of raw.f) {
@@ -155,11 +197,11 @@ function buildPolyBody(raw: RawPoly, uid: number, vertexPool: number[]): PolyBod
   poly.normal.set(raw.n[0] ?? 0, raw.n[1] ?? 0, raw.n[2] ?? 0).normalize();
 
   // ---- 顶点 ----
-  const verts = raw.i.map((idx) => new Vec3());
+  const verts = raw.i.map(() => new Vec3());
   for (let k = 0; k < raw.i.length; k++) {
     const idx = raw.i[k];
     if (idx === undefined) throw new Error(`多边形索引缺失（uid=${uid}）`);
-    verts[k]!.set(
+    verts[k].set(
       vertexPool[idx * 3] ?? 0,
       vertexPool[idx * 3 + 1] ?? 0,
       vertexPool[idx * 3 + 2] ?? 0,
@@ -186,7 +228,7 @@ function buildPolyBody(raw: RawPoly, uid: number, vertexPool: number[]): PolyBod
 
   // ---- 平面方程 ax + by + cz + d = 0 ----
   // 取第一个顶点代入：d = -(n · v0)
-  const v0 = verts[0]!;
+  const v0 = verts[0];
   poly.a = poly.normal.x;
   poly.b = poly.normal.y;
   poly.c = poly.normal.z;
@@ -230,8 +272,8 @@ function buildEdges(verts: Vec3[], normal: Readonly<Vec3>, center: Readonly<Vec3
   const n = verts.length;
 
   for (let k = 0; k < n; k++) {
-    const v0 = verts[k]!;
-    const v1 = verts[(k + 1) % n]!;
+    const v0 = verts[k];
+    const v1 = verts[(k + 1) % n];
 
     // 有向边
     const vab = new Vec3().subVectors(v1, v0);
@@ -338,8 +380,8 @@ export function validatePolyBody(p: PolyBody): string[] {
   }
 
   // 4. 绕序应为 CW（叉积与法线反向）
-  const e1 = new Vec3().subVectors(verts[1]!, verts[0]!);
-  const e2 = new Vec3().subVectors(verts[2]!, verts[0]!);
+  const e1 = new Vec3().subVectors(verts[1], verts[0]);
+  const e2 = new Vec3().subVectors(verts[2], verts[0]);
   const cross = new Vec3().crossVectors(e1, e2).normalize();
   if (cross.dot(p.normal) > 0) {
     problems.push(

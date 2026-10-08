@@ -50,6 +50,6 @@ export class Island {
 
   /** 遍历岛内接触（供求解器使用） */
   forEachContact(fn: (c: Contact) => void): void {
-    for (let i = 0; i < this.contacts.length; i++) fn(this.contacts[i]!);
+    for (let i = 0; i < this.contacts.length; i++) fn(this.contacts[i]);
   }
 }

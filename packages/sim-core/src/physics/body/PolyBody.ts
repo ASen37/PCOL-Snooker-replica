@@ -101,6 +101,14 @@ export class PolyGroup {
   readonly id: string;
   readonly polys: PolyBody[] = [];
 
+  /**
+   * 本组对应的碰撞组编号（docs/06 §3.3：ground=2 / side=4 / tunnel=8）。
+   *
+   * ⚠️ 球的 `collisionMask` 就是按这个编号做按位与过滤的，
+   *    预测器把掩码切成 12（= side|tunnel）来忽略台面。
+   */
+  collisionGroup = 0;
+
   constructor(id: string) {
     this.id = id;
   }

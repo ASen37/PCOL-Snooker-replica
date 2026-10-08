@@ -21,6 +21,10 @@ export default tseslint.config(
       'reverse/**',
       'analysis/**',
       'docs/**',
+      // 调参台的构建产物（`vite build --config vite.params.config.ts` 的输出）。
+      // 它是被打包过的 JS，既不属于任何 tsconfig 工程，也没有检查价值；
+      // 漏掉这一条会让 `pnpm lint` 因「文件不在任何 project 内」而整体解析失败。
+      'tools/.params-editor-out/**',
     ],
   },
 

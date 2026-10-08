@@ -36,6 +36,8 @@ export type ParamGroup =
   | 'ball'
   | 'friction'
   | 'solver'
+  | 'ccd'
+  | 'shot'
   | 'predictor'
   | 'sleep';
 
@@ -101,6 +103,35 @@ export interface SimParams {
     maxSteps: number;
   };
 
+  /**
+   * CCD（连续碰撞检测）参数。
+   *
+   * ⚠️ 这一组是本复刻的**新增件**，原版没有可调项——原版用 TOI 栈
+   *    在一步内反复切分时间轴（docs/06 §7.1），本实现改用保守推进 +
+   *    子步细分（见 `physics/ccd/CcdPlanner.ts` 的说明）。
+   */
+  ccd: {
+    /** 单个子步允许的最大位移，以**球半径**为单位（越小越不易穿透、越慢） */
+    maxTravelFraction: number;
+    /** 单步细分的硬上限（防止极端速度拖垮单帧物理） */
+    maxSubsteps: number;
+  };
+
+  /**
+   * 击球（`strokeVars` 重建）参数。
+   *
+   * ⚠️ 同样是本复刻的**新增件**：原版由 FPC 从鼠标位置直接算出尖头位置，
+   *    联机版只传语义参数（power / spin / aim），由服务端重建（docs/10 §7.3）。
+   */
+  shot: {
+    /**
+     * 最大塞杆时「杆头速度方向」相对瞄准线的偏角**正切值**。
+     *
+     * 0.5 ≈ 26.6°。它是旋转强度的总开关，也是唯一需要凭手感校准的击球参数。
+     */
+    spinMaxTangent: number;
+  };
+
   /** 轨迹预测器常量（docs/06 §1.5） */
   predictor: {
     maxSteps: number;
@@ -159,6 +190,17 @@ export const DEFAULT_PARAMS: Readonly<SimParams> = deepFreeze({
     /** 固定步长（秒），约 60 FPS */
     stepSize: 0.0167,
     maxSteps: 10,
+  },
+
+  // ---- CCD（本复刻新增，见 CcdPlanner 说明）----
+  ccd: {
+    maxTravelFraction: 0.5,
+    maxSubsteps: 16,
+  },
+
+  // ---- 击球（本复刻新增，见 shot.ts）----
+  shot: {
+    spinMaxTangent: 0.5,
   },
 
   // ---- 预测器（docs/06 §1.5）----
@@ -322,6 +364,34 @@ export const PARAM_META: Readonly<Record<string, ParamMeta>> = {
     min: 1, max: 40, step: 1,
     doc: 'docs/06 §1.4',
   },
+  'ccd.maxTravelFraction': {
+    group: 'ccd',
+    label: 'CCD 单子步位移上限（× 球半径）',
+    hint:
+      '单个子步内球最多移动多远（相对球半径）。0.5 表示「半步半径」。' +
+      '调大 → 子步更少、更快，但高速球可能穿过库边；调小 → 更稳但更慢。',
+    min: 0.05, max: 1, step: 0.05,
+    doc: 'docs/06 §7（本复刻的实现参数）',
+  },
+  'ccd.maxSubsteps': {
+    group: 'ccd',
+    label: 'CCD 单步最大子步数',
+    hint:
+      '单帧物理最多把一步切成几份。上限太低会让极端力度下的球穿透库边，' +
+      '太高会让单帧物理耗时飙升（表现为掉帧）。',
+    min: 1, max: 64, step: 1,
+    doc: 'docs/06 §7（本复刻的实现参数）',
+  },
+  'shot.spinMaxTangent': {
+    group: 'shot',
+    label: '塞杆最大偏角正切',
+    hint:
+      '杆头速度方向相对瞄准线的最大偏离（正切值，0.5 ≈ 26.6°）。' +
+      '它是旋转的总开关：调小球会「怎么打都不转」，调大球会「一碰就飞转」。' +
+      '⚠️ 本实现里它只影响旋转，不会让母球偏离瞄准线。',
+    min: 0, max: 1.2, step: 0.01,
+    doc: 'docs/10 §7.3（本复刻的击球参数化）',
+  },
   'predictor.maxSteps': {
     group: 'predictor',
     label: '预测最大步数',
@@ -352,6 +422,8 @@ export const GROUP_LABELS: Readonly<Record<ParamGroup, string>> = {
   ball: '球',
   friction: '摩擦与阻尼',
   solver: '求解器',
+  ccd: 'CCD 防穿透',
+  shot: '击球（塞杆）',
   predictor: '轨迹预测器',
   sleep: '休眠',
 };
@@ -362,7 +434,9 @@ export const GROUP_ORDER: readonly ParamGroup[] = [
   'friction',
   'restitution',
   'ball',
+  'shot',
   'solver',
+  'ccd',
   'predictor',
   'sleep',
 ];
@@ -388,6 +462,8 @@ function clone(p: Readonly<SimParams>): SimParams {
     restitution: { ...p.restitution },
     ball: { ...p.ball },
     solver: { ...p.solver },
+    ccd: { ...p.ccd },
+    shot: { ...p.shot },
     predictor: { ...p.predictor },
     sleep: { ...p.sleep },
   };
