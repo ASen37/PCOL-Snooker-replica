@@ -1,0 +1,21 @@
+[project]
+name = "pcol-tools"
+version = "0.0.0"
+description = "PCOL 复刻工程的 Python 辅助工具与端到端验证（不参与游戏运行）"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.uv]
+# 这是「脚本 + 工具」的集合，不是一个要构建发布的包。
+# 关掉打包，uv 只负责建环境与装依赖。
+package = false
+
+[[tool.uv.index]]
+url = "https://pypi.tuna.tsinghua.edu.cn/simple"
+default = true
+
+[dependency-groups]
+dev = [
+    "playwright>=1.63.0",
+]

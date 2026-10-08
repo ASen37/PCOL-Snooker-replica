@@ -9,14 +9,124 @@
       在线地址：http://www.heyzxz.me/pcol/
       本项目为个人学习与技术研究性质的复刻，原作品版权归原作者所有。
     -->
+    <style>
+      /*
+       * ⚠️ 原版的样式在 index.css（15 KB）里，包含整套菜单/HUD 主题。
+       *    这里只写 M1-1 必需的：全屏画布 + 一个加载/出错浮层。
+       *    HUD 与菜单留到 M4a（那时才有回合/比分可显示）。
+       */
+      * { box-sizing: border-box; }
+
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: #0b0d10;
+        font-family: system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+      }
+
+      #app {
+        position: relative;
+        width: 100%;
+        height: 100%;
+      }
+
+      #render-canvas {
+        display: block;
+        width: 100%;
+        height: 100%;
+        outline: none;
+        /* 原来写在 HTML 属性上的 touch-action 其实是 CSS，放这里才生效 */
+        touch-action: none;
+      }
+
+      /* 加载 / 出错浮层：把「黑屏」变成「有信息」 */
+      #boot-status {
+        position: absolute;
+        inset: 0;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 14px;
+        padding: 32px;
+        color: #cfd6dd;
+        text-align: center;
+        background: radial-gradient(circle at 50% 40%, #1a2028 0%, #0b0d10 70%);
+        transition: opacity 0.35s ease;
+        z-index: 10;
+      }
+
+      #boot-status.hidden {
+        opacity: 0;
+        pointer-events: none;
+      }
+
+      #boot-status .title {
+        font-size: 18px;
+        letter-spacing: 0.08em;
+        color: #8ea3b8;
+      }
+
+      #boot-status .detail {
+        max-width: 760px;
+        font-size: 13px;
+        line-height: 1.7;
+        color: #7c8794;
+        white-space: pre-wrap;
+        text-align: left;
+        font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      }
+
+      #boot-status.error .title {
+        color: #ff8b7a;
+      }
+
+      #boot-status.error .detail {
+        color: #d7a49b;
+      }
+
+      #boot-progress {
+        width: 220px;
+        height: 3px;
+        overflow: hidden;
+        background: #222a33;
+        border-radius: 2px;
+      }
+
+      #boot-progress > i {
+        display: block;
+        width: 0%;
+        height: 100%;
+        background: #4a9be8;
+        transition: width 0.2s ease;
+      }
+    </style>
   </head>
   <body>
     <div id="app">
-      <canvas id="render-canvas" touch-action="none"></canvas>
+      <canvas id="render-canvas"></canvas>
+
+      <div id="boot-status">
+        <div class="title">正在加载球桌场景…</div>
+        <div id="boot-progress"><i></i></div>
+        <div class="detail" id="boot-detail"></div>
+      </div>
+
       <div id="ui-layer"></div>
       <div id="hud"></div>
     </div>
 
+    <!--
+      🔴 BabylonJS 3.2.0 必须用**经典脚本**加载，不能 `import`：
+         它的 UMD 包装器读 `this.CANNON`，而 ES 模块里顶层 `this` 是 undefined。
+         详细原因与升级路径见 src/engine/babylon.ts 顶部的说明。
+         这一行必须在下面的 module 脚本之前（经典脚本先执行）。
+    -->
+    <script src="/vendor/babylon.js"></script>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

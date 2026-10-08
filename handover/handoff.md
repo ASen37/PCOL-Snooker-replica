@@ -372,3 +372,88 @@ M2 之后新增了三组可调项：`ccd.*`、`shot.spinMaxTangent`，以及原�
 2. `.babylon` 里的**裸名纹理路径**（`pillars-com.jpg`）在 Vite 的静态托管下能否正确解析。
 
 这两个假设一旦不成立，会连带影响 `docs/10` §4.3 的「用 3.2 起步」决策——所以**越早撞越好**。
+
+---
+
+# 附二：M1-1 进度（2026-10 更新）
+
+> 承接「附：工程进度」。M1-1 = **渲染最小可用**（球桌场景 + 自由视角），
+> 不做材质与光照（那是 M1-2）。
+
+## 15. 当前进度
+
+| 里程碑 | 状态 | 产出 |
+|---|---|---|
+| M0 环境 | ✅ | 4 包 monorepo |
+| M2 物理内核 | ✅ | 七步主循环 / 接触 / 求解 / CCD / 休眠 / 击球 / 预测器 / 存档，124 测试 |
+| **M1-1 渲染最小可用** | ✅ | **球桌房间可见 + 自由视角**，15 网格、7 贴图全部正常 |
+| M1-2 材质与光照 | ⬜ 下一步 | `Pcol*` 材质、30 探针、非标准 HDR、22 球、球杆 |
+| M3 / M4a / M4b / M4.5 | ⬜ | — |
+
+**提交历史**追加：
+
+| 提交 | 内容 |
+|---|---|
+| `d2eb568` | M2 完成：物理内核（主循环 / 接触检测 / 击球 / 预测器 / 存档） |
+| `6cfd732` | README 项目状态更新到 M2 |
+| *(本次)* | **M1-1 完成**：球桌场景 + 自由视角 + 渲染自检工具 |
+
+## 16. 🔴 M1-1 最重要的一条：Babylon 3.2 只能经典 `<script>` 加载
+
+**失败信息**：`Cannot read properties of undefined (reading 'CANNON')`
+
+3.2.0 只有 UMD 产物，包装器第一行读 `this.CANNON`，而 **ES 模块里顶层 `this` 是 `undefined`**
+（Vite 的 esbuild 预打包会把它包进严格模式函数）。**这不是配置问题，是根本性不兼容。**
+
+解法：`index.html` 里一行经典 `<script src="/vendor/babylon.js">`（3.2.0 本来的用法）。
+代价是放弃 tree-shaking（1.8 MB）；收益是**彻底绕掉 UMD/CJS 互操作风险**。
+
+- 运行时值：`engine/babylon.ts` 的 `BABYLON`（读全局）
+- 类型：同文件导出的 `BabylonNS`（`import type * as …`，编译后消失）
+- **升级到 7/8 时只改 `engine/babylon.ts` + 删掉 script 标签与 `/vendor/` 映射**
+
+详见 `docs/10` §16。
+
+## 17. 渲染自检工具（M1 起的标准动作）
+
+```bash
+pnpm dev                                        # 另开终端
+uv run python tools/smoke_render.py             # 开发服务器自检
+
+pnpm --filter @pcol/client build
+pnpm --filter @pcol/client preview --port 4173
+uv run python tools/smoke_render.py --url http://127.0.0.1:4173/   # 生产产物自检
+```
+
+检查 7 项（启动完成 / 画布尺寸 / **画面非纯色** / 无 404 / 无未捕获异常 / 控制台干净），
+并输出截图到 `tools/.smoke-out*/render-smoke.png`。
+
+- Python 依赖用 **uv** 管理（`pyproject.toml` + `uv.lock` 已入库）：
+  首次使用需 `uv sync`，浏览器用 `uv run playwright install chromium`
+- `--allow-ws-failure`（默认开）：M4b 之前没有房间服务，忽略 `/ws` 连接失败；
+  服务端就位后用 `--no-allow-ws-failure` 打开严格模式
+
+## 18. M1-1 新增的踩坑（务必看）
+
+1. **不要用 `drawImage(webglCanvas)` 判断有没有画面** —— WebGL 绘图缓冲在合成后就被清空了，
+   页面内回读**永远是黑的**（即使开了 `preserveDrawingBuffer`），会报出「渲染失败」的假警报。
+   **判定一律以 Playwright 的真实截图为准。** 开发期真的被这条误导过一次。
+2. **`.babylon.manifest` 会 404** —— Babylon 加载场景时顺带请求的（增量加载用），原版 CDN 上也没有。
+   已在 dev server 上直接回 `204`，避免它掩盖真正的资源问题。
+3. **`.babylon` 里的贴图是裸名相对路径**，Babylon 按「场景文件同目录」拼 URL。
+   本仓库按资产类别归档，所以 `/babylon/` 前缀必须**回退**到 `assets/texture/`
+   （构建产物则按运行时 URL 布局输出，服务端零逻辑）。
+4. **ESLint 会去扫 `.venv/`** —— 里面装着 Playwright 自带的 Node 驱动（上万个打包 JS），
+   会让 `pnpm lint` 因「文件不在任何 tsconfig 工程内」而整体解析失败。已加进 `eslint.config.js` 的 ignores。
+
+## 19. 下一步（M1-2 建议顺序）
+
+按「先易后难、每步都能自检」排：
+
+1. **22 个球 + 球杆**（程序化球体 + 已到手的 `StickAlpha`）——立刻能看到「球在桌上」
+2. **`Pcol*` 材质**（`PcolMaterialBase.ts` 已留好骨架）——台呢 4 通道 + 色调映射
+3. **光照探针**（30 探针球谐插值）
+4. **非标准 HDR 解码**（`hdrTools.ts` + `tools/decode_hdr.py` 已有参考实现）
+
+每一步之后都跑一次 `uv run python tools/smoke_render.py`，保证画面一直在。
+`docs/05` 是这一阶段的完整参考。

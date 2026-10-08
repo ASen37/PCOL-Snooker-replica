@@ -25,6 +25,11 @@ export default tseslint.config(
       // 它是被打包过的 JS，既不属于任何 tsconfig 工程，也没有检查价值；
       // 漏掉这一条会让 `pnpm lint` 因「文件不在任何 project 内」而整体解析失败。
       'tools/.params-editor-out/**',
+      // Python 侧的 uv 虚拟环境。里面装着 Playwright 自带的 Node 驱动
+      // （成千上万个打包过的 .js），既不该检查也解析不了。
+      '.venv/**',
+      'venv/**',
+      '**/.venv/**',
     ],
   },
 

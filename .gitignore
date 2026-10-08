@@ -29,6 +29,8 @@ packages/server/.traces/
 packages/client/.cache/
 # 调参页面的自检构建产物（本机开发工具，不进版本控制）
 tools/.params-editor-out/
+# 渲染冒烟自检的截图输出（tools/smoke_render.py 生成，可随时重跑）
+tools/.smoke-out*/
 # 服务端启动时加载的参数覆盖（本机调参结果；基线仍是代码里的 DEFAULT_PARAMS）
 params.json
 
@@ -41,6 +43,8 @@ venv/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+# ⚠️ 注意：pyproject.toml 与 uv.lock【必须】纳入版本控制
+#    （锁定 playwright 版本，保证端到端自检可复现）
 
 # ---------- 工具生成的衍生文件 ----------
 # tools/decode_hdr.py 导出的可视化预览（可用脚本随时重新生成）

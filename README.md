@@ -36,7 +36,8 @@
 | 工程骨架 | ✅ 完成（4 包 monorepo，M0） |
 | 物理参数抽离 + 调参台 | ✅ 完成（`sim-core/src/params.ts` + 独立调参页面） |
 | **物理内核实现** | ✅ **完成**（**M2**：主循环 / 接触检测 / 岛式求解 / CCD / 休眠 / 击球 / 预测器 / 存档，`typecheck` / `lint` / **124** 个测试全绿） |
-| 渲染实现 | ⬜ 未开始（M1，`Pcol*` 材质移植，见 `docs/05`） |
+| **渲染最小可用** | ✅ **完成**（**M1-1**：球桌场景 + 自由视角，**15 个网格**全部渲染正常，见下方「渲染自检」） |
+| 渲染材质与光照 | ⬜ 未开始（M1-2：`Pcol*` 材质、光照探针、非标准 HDR 解码、22 球、球杆） |
 | 规则 / AI / 联机 | ⬜ 未开始（M3 / M4b / M4.5） |
 
 **已通过的物理验收**（都不需要画面）：22 球位合法 · 静置 2 秒全部休眠且球位逐位不动 ·
@@ -145,7 +146,12 @@ web-game/                      ← 仓库根 = pnpm workspace 根
 │   ├── decode_hdr.py          HDR 解码器（唯一能打开那 4 张 .hdr 的脚本）
 │   ├── fetch_missing_assets.py  资源抓取（幂等，带 HEAD/GET 长度交叉校验）
 │   ├── verify_assets.py       资源校验（magic bytes + 实际像素尺寸）
-│   └── reconcile_assets.py    资产落位对账（验证与 docs/02 口径一致）
+│   ├── reconcile_assets.py    资产落位对账（验证与 docs/02 口径一致）
+│   ├── params-editor.html     物理参数调参台（独立页面，pnpm dev:params）
+│   └── smoke_render.py        ★ 渲染自检（Playwright，见「渲染自检」）
+│
+├── pyproject.toml             Python 侧依赖（uv 管理，目前只有 Playwright）
+├── uv.lock                    锁定 Python 依赖版本（保证自检可复现）
 │
 ├── handover/
 │   └── handoff.md             交接文档
@@ -173,6 +179,36 @@ pnpm dev:server       # 服务端（tsx watch，:7777）
 pnpm dev:params       # ★ 物理参数调参台（独立本机工具，:5174）
 pnpm build            # 构建全部包
 ```
+
+## 渲染自检（M1 起）
+
+M1 有两个**无法靠单元测试证明**的假设：
+BabylonJS 3.2.0（只有 UMD 产物）在 Vite 下能否工作、以及 `.babylon` 场景里的
+裸名贴图能否解析。这两件事只有真的在浏览器里跑一遍才能确认。
+
+```bash
+# 1. 另开一个终端起开发服务器
+pnpm dev
+
+# 2. 跑自检（Playwright 无头浏览器）
+uv run python tools/smoke_render.py
+```
+
+它会检查 7 项并给出截图（`tools/.smoke-out/render-smoke.png`）：
+启动是否完成、画布尺寸、**画面是否非纯色**（区分「渲染成功」与「黑屏」）、
+是否有 404 资源、是否有未捕获异常、控制台是否干净。
+
+验证**生产产物**同样可以跑（更能说明问题——它走的是哑静态服务器）：
+
+```bash
+pnpm --filter @pcol/client build
+pnpm --filter @pcol/client preview --port 4173
+uv run python tools/smoke_render.py --url http://127.0.0.1:4173/
+```
+
+> ⚠️ 自检的像素判定基于**真实截图**，不是 `drawImage(webglCanvas)`——
+> WebGL 的绘图缓冲在合成后就被清了，页面内回读会拿到全黑，
+> 那会报出「渲染失败」的**假警报**（开发期真的踩过）。详见脚本头部注释。
 
 ### VS Code 用户提示
 
