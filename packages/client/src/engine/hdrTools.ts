@@ -134,8 +134,18 @@ export function RGBE_ReadPixels_RLE(buffer: Uint8Array): {
   for (let row = 0; row < height; row++) {
     const { out, next } = readScanline(buffer, pos, width);
     pos = next;
-    // ⚠️ 原版行序是自下而上（RADIANCE 惯例），这里翻转成自上而下
-    const baseRow = height - 1 - row;
+    /*
+     * 🔴 行序：**不翻转**。
+     *
+     * RADIANCE 的 `-Y H +X W` 表示扫描线从**上**往下存，所以**第一条扫描线就是第 0 行**，
+     * 输出行号直接等于扫描线序号。
+     *
+     * ⚠️ 早期版本这里做了 `height - 1 - row`，会让整图上下颠倒。
+     *    对立方体条带图尤其致命：会把 6 个面**整体对调**（up↔down、left↔front、right↔back），
+     *    表现为天花板的灯被打到桌面方向、球体反射上下颠倒。
+     *    证据见 `hdrCube.ts` 文件头的「行序」一节与 `docs/12` §6 的面均值实测。
+     */
+    const baseRow = row;
     for (let x = 0; x < width; x++) {
       const r = out[x];
       const g = out[x + width];

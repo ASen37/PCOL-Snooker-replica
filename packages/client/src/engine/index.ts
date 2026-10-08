@@ -2,6 +2,7 @@ export * from './babylon.js';
 export * from './sceneLoader.js';
 export * from './PcolMaterialBase.js';
 export * from './hdrTools.js';
+export * from './hdrCube.js';
 
 /**
  * TODO(M1-2)：待移植的 Pcol* 类（每个一个文件）
