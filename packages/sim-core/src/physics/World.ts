@@ -10,6 +10,7 @@ import type { Contact } from './contact/Contact.js';
 import { ContactPool } from './contact/ContactPool.js';
 import { TipContact, type StrokeVars } from './contact/TipContact.js';
 import { closestPointOnPolygon } from './geometry.js';
+import { classifyOffTable, type BallOffTableKind } from './pocketGeometry.js';
 import { PredictionCtx } from './predictor/PredictionCtx.js';
 import { ShotLogRecorder, type ShotLogData } from './ShotLog.js';
 import { IslandManager } from './solver/IslandManager.js';
@@ -26,14 +27,24 @@ import { updateSleepEnergies } from './sleep.js';
  */
 const CONTACT_SLOP = 1e-9;
 
-/** 一次击球后的模拟结果（供规则判定与关键帧记录使用） */export interface SimulatorResult {
+/** 一次击球后的模拟结果（供规则判定与关键帧记录使用） */
+export interface SimulatorResult {
   /** 母球碰到的球数 */
   nKissed: number;
   /** 首个被母球击中的球的下标（-1 表示未击中任何球） */
   firstKissIndex: number;
-  /** 入袋球的下标列表 */
+  /**
+   * **落袋**球的下标列表（球从袋口掉下去）。
+   *
+   * ⚠️ M3-2a 起与 `outOfBoundsIndices` **互斥**（此前是同一份内容，见 `ShotLog.ts`）。
+   * 判据见 `physics/pocketGeometry.ts`。
+   */
   pottedIndices: number[];
-  /** 出界球的下标列表 */
+  /**
+   * **出界**球的下标列表（球被抬头打飞、越过库边落到台外，没有从袋口下去）。
+   *
+   * 与 `pottedIndices` 互斥；规则层据此判 `Foul.OFF_TABLE`。
+   */
   outOfBoundsIndices: number[];
 }
 
@@ -148,6 +159,18 @@ export class World {
     pottedIndices: [],
     outOfBoundsIndices: [],
   };
+
+  /**
+   * 每颗球**掉出台面时**的分类（下标同 `balls`）。
+   *
+   * - `null`：本杆还没有掉出台面
+   * - `'potted'`：从袋口掉下去
+   * - `'outOfBounds'`：飞出台面
+   *
+   * 规则层只需要球号/下标时看 `result` 即可；需要知道
+   * 「这颗球是不是落袋」时读这里（`result` 的两个列表本身已经互斥）。
+   */
+  private readonly ballOffTable: (BallOffTableKind | null)[] = [];
 
   /** 本杆被母球碰过的球下标（用于去重统计 `nKissed`） */
   private readonly kissedFlags = new Set<number>();
@@ -546,9 +569,27 @@ export class World {
     this.islandManager.buildIslands(pool.active);
   }
 
-  // ------------------------------------------------------------ 出界
+  // ------------------------------------------------------------ 出界 / 落袋
 
-  /** 第 7 步：出界检测（入袋即「掉到台面以下」） */
+  /**
+   * 第 7 步：判定球是否离开台面，并**分类**成落袋或出界。
+   *
+   * 唯一物理信号仍是「球心 `y < lowestBoundY`（= 台面高度 0.88）」
+   * （见 `lowestBoundY` 的说明：这是对原版的一处有意修正）。
+   * 但**分类**要另判——同样是「掉下去了」，从袋口下去是落袋，
+   * 被抬头打飞越过库边是出界（规则上要罚 `Foul.OFF_TABLE`）。
+   *
+   * 分类判据与依据见 `physics/pocketGeometry.ts`：
+   * 用**越台面那一刻**的 `(x, z)` 与 6 个袋口中心比对，距离 ≤ `POCKET_CAPTURE_RADIUS` 即落袋。
+   *
+   * ⚠️ 这段逻辑**只决定「往哪个数组里记」**：停用球的时机、`onPotted` 的抛出时机、
+   * 球的位置与速度都和分类无关，因此不改变任何物理量
+   * （M2 的「同状态跑两次球位逐位一致」不受影响）。
+   *
+   * ⚠️ `onPotted` 对**两种情形都会抛**（它是「球离开台面」的既有回调，名字是历史遗留）。
+   * 需要区分时读 `result.pottedIndices` / `result.outOfBoundsIndices`
+   * 或 `offTableKindOf(ball)`，不要靠这个回调的触发来判断「是不是进球」。
+   */
   private checkOutOfBounds(): void {
     const lowest = this.lowestBoundY;
     for (let i = 0; i < this.balls.length; i++) {
@@ -556,12 +597,16 @@ export class World {
       if (!ball.active) continue;
       if (ball.position.y >= lowest) continue;
 
+      // 分类必须在停用**之前**做 —— 位置就是「越过台面那一刻」的位置
+      const cls = classifyOffTable(ball.position.x, ball.position.z);
+      this.ballOffTable[i] = cls.kind;
+
       this.inactivateBall(ball);
-      this.result.pottedIndices.push(i);
-      this.result.outOfBoundsIndices.push(i);
-      // 击球日志：⚠️ 临时方案——物理当前只有「球心低于台面」这一个信号，
-      // 分不出「落袋」与「飞出台面」，所以两个列表同时记（见 ShotLog.ts 文件头）。
-      this.shotLogRecorder.noteBallOffTable(ball);
+      if (cls.kind === 'potted') this.result.pottedIndices.push(i);
+      else this.result.outOfBoundsIndices.push(i);
+
+      // 击球日志：落袋与出界是**两个不同的列表**（互斥），见 ShotLog.ts
+      this.shotLogRecorder.noteBallOffTable(ball, cls.kind);
       this.onPotted?.(ball);
     }
   }
@@ -608,7 +653,21 @@ export class World {
     this.result.firstKissIndex = -1;
     this.result.pottedIndices.length = 0;
     this.result.outOfBoundsIndices.length = 0;
+    this.ballOffTable.length = 0;
     this.kissedFlags.clear();
+  }
+
+  // ------------------------------------------------------------ 掉出台面的分类查询
+
+  /**
+   * 某颗球**上一次掉出台面**时的分类（`null` = 本杆还没掉出去）。
+   *
+   * `result.pottedIndices` / `outOfBoundsIndices` 已经互斥，一般直接用它们即可；
+   * 这个方法给「按球查」的场景（例如 HUD 显示「这颗球是进袋还是飞出去了」）。
+   */
+  offTableKindOf(ball: BallBody): BallOffTableKind | null {
+    const index = this.balls.indexOf(ball);
+    return index < 0 ? null : (this.ballOffTable[index] ?? null);
   }
 
   // ------------------------------------------------------------ 轨迹预测

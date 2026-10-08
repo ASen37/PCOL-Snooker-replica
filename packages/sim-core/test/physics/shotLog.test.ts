@@ -244,23 +244,26 @@ describe('贴球与推杆', () => {
   });
 });
 
-describe('落袋 / 出界（⚠️ 物理当下的临时合流，见 ShotLog.ts 文件头）', () => {
-  it('球心掉到台面以下 → potted 与 outOfBounds 同时记下该球号', () => {
+describe('落袋 / 出界（M3-2a 起互斥，判据见 physics/pocketGeometry.ts）', () => {
+  it('球心掉到台面以下且不在袋口 → 只记进 outOfBounds', () => {
     const world = createCueOnlyWorld(mesh, -1.2, 0);
     const cue = world.balls[0];
     world.beginShotLog();
 
-    // 直接放到台面以下（等价于「掉进袋里」）
+    // 直接放到台面正中央下方（离最近的袋口 1 m 以上）：这是「模型异常/飞出台面」一类，
+    // 不是从袋口掉下去的，所以按正式语义只记 outOfBounds
     world.placeBall(cue, 0, TABLE_Y - 0.05, 0);
     run(world, 1);
 
     const log = world.shotLog!;
     expect(cue.active).toBe(false);
-    expect(log.potted).toEqual([0]); // 母球落袋 → 记球号 0
-    expect(log.outOfBounds).toEqual([0]); // ⚠️ 同一个事件，暂时两边都记
+    expect(log.potted).toEqual([]);
+    expect(log.outOfBounds).toEqual([0]);
+    expect(world.result.pottedIndices).toEqual([]);
+    expect(world.result.outOfBoundsIndices).toEqual([0]);
   });
 
-  it('真实滚进中袋：现有判据确实会触发（落点在袋口附近）', () => {
+  it('真实滚进中袋：只记进 potted（落点在袋口正上方）', () => {
     // 正对 z = −1.005 的中袋直推
     const world = createCueOnlyWorld(mesh, 0, 0.5);
     const cue = world.balls[0];
@@ -275,16 +278,16 @@ describe('落袋 / 出界（⚠️ 物理当下的临时合流，见 ShotLog.ts 
     const log = world.shotLog!;
     expect(cue.active).toBe(false); // 掉出台面 → 停用
     expect(log.potted).toEqual([0]);
-    expect(log.outOfBounds).toEqual([0]); // ⚠️ 临时合流：进袋也被记成「出界」
+    expect(log.outOfBounds).toEqual([]);
 
-    // 落点在袋口正上方（离袋口中心 < 半个球位）——这正是正式方案要用的判据
+    // 落点在袋口正上方（离袋口中心 < 半个球位）——这正是分类判据的依据
     const nearest = Math.min(
       ...POCKETS.map((p) => Math.hypot(p.x - cue.position.x, p.z - cue.position.z)),
     );
     expect(nearest).toBeLessThan(0.1);
   });
 
-  it('⚠️ 真正的「飞出台面」也产出同一个信号（临时方案的已知缺陷）', () => {
+  it('真正的「飞出台面」只记进 outOfBounds', () => {
     // 抬头 0.6 rad 满力：白球越过库边飞出去
     const world = createCueOnlyWorld(mesh, -0.5, 0);
     const cue = world.balls[0];
@@ -299,6 +302,7 @@ describe('落袋 / 出界（⚠️ 物理当下的临时合流，见 ShotLog.ts 
     const log = world.shotLog!;
     expect(cue.active).toBe(false);
     expect(log.outOfBounds).toEqual([0]);
+    expect(log.potted).toEqual([]);
 
     // 落点在台面轮廓（±1.83）之外，离最近的袋口 1 m 以上 —— 明明不是进球
     expect(Math.abs(cue.position.x)).toBeGreaterThan(2.5);
@@ -306,8 +310,6 @@ describe('落袋 / 出界（⚠️ 物理当下的临时合流，见 ShotLog.ts 
       ...POCKETS.map((p) => Math.hypot(p.x - cue.position.x, p.z - cue.position.z)),
     );
     expect(nearest).toBeGreaterThan(1);
-    // ⚠️ 但它照样被记进了 potted：这就是 M3-2 必须先做「袋口 vs 台外」分类的原因
-    expect(log.potted).toEqual([0]);
   });
 });
 

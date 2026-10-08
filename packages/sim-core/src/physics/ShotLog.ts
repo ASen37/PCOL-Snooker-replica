@@ -22,22 +22,25 @@
  * 3. **开销要小。** 物理每步都会跑：日志对象**每杆只分配一次**，
  *    之后一律 `push` 到已有数组；不开日志时所有钩子都在第一行 `return`。
  *
- * ## ⚠️⚠️ 落袋判定的现状（必读，这一条是「如实上报」而不是「假装有」）
+ * ## 落袋与出界的区分（M3-2a 已落地，此前的临时方案已删除）
  *
- * **物理目前没有独立的落袋判定，也没有可靠的「袋口 vs 飞出台面」区分。**
- * 现状是 `World.checkOutOfBounds()` 的唯一判据：
+ * 物理只有**一个**「球掉下台面」的信号：球心 `position.y < world.lowestBoundY`
+ * （= 台面高度 0.88 m，见 `World.lowestBoundY` 的说明——这是对原版的一处有意修正）。
  *
- * > 球心 `position.y < world.lowestBoundY`（= 台面高度 0.88 m）→ 停用该球，
- * > 同时计入 `result.pottedIndices` **和** `result.outOfBoundsIndices`。
+ * 但「掉下去」有两种完全不同的规则含义，**必须分开**：
  *
- * 这条判据本身是**有意的、经过验证的**修正（见 `World.lowestBoundY` 的注释：
- * 原版用「最低碰撞面中心 y」= 袋道底面 0.6033，球会被袋道接住而永远不算入袋），
- * 它**足以判出「球掉下去了」**——这在台面上只可能是落袋或飞出台面两种情形。
- * 但它**分不出是哪一种**：`potted` 与 `outOfBounds` 现在永远是两个**内容相同**的列表。
+ * | 情形 | 规则含义 | 日志字段 |
+ * |---|---|---|
+ * | 球从袋口掉下去 | 落袋 | `potted` |
+ * | 球被抬头打飞、越过库边落到台外 | 出界（`Foul.OFF_TABLE`） | `outOfBounds` |
  *
- * 因此本模块按现状如实填写：**同一个事件同时写进 `potted` 与 `outOfBounds`**。
- * 这是**临时方案**，不是最终语义。M3-2 判 `Foul.OFF_TABLE` / `Foul.POTTING` 之前
- * 必须先补上分类，正式做法见本文件末尾「正式方案（M3-2 待办）」。
+ * 分类判据在 `physics/pocketGeometry.ts`：拿**球心越过台面那一刻**的 `(x, z)`
+ * 与 `data/playArea.ts` 的六个袋口中心比对，距离 ≤ `POCKET_CAPTURE_RADIUS`（0.22 m）
+ * 判落袋，否则判出界。阈值与依据（真进球 < 0.22、飞出台面 > 1.33，实测 200+ 样本）
+ * 一并写在那个文件里。
+ *
+ * 因此 `potted` 与 `outOfBounds` 从 M3-2a 起是**互斥**的两个列表
+ * （此前是同一份内容，那是临时方案）。
  *
  * ## 各字段的采集点与容差
  *
@@ -46,7 +49,7 @@
  * | `touchingAtStart` | `begin()`（= `shoot()` 时） | 球心距 ≤ `r1 + r2 + TOUCH_EPS`（插件同款容差 1e-5） |
  * | `firstHits` | `detectContacts()` 的球-球接触 | **同一子步内**同时撞上的球（只有接近中的接触才算，见 `CONTACT_APPROACH_EPS`） |
  * | `pushedTouching` | 同上 | 见 `noteCueContact()` 的判据 |
- * | `potted` / `outOfBounds` | `checkOutOfBounds()` | 见上面的现状说明 |
+ * | `potted` / `outOfBounds` | `checkOutOfBounds()` | 互斥，判据见上面的「落袋与出界的区分」 |
  * | `heightTrace` | `internalStep()` 每物理步 | 只采**白球**球心高度；`t` = 本杆开始后的秒数 |
  * | `cueBallHitAnything` | 同 `firstHits` | 白球是否撞上过任何球（空杆判定的直接输入） |
  *
@@ -62,6 +65,7 @@
  */
 import { TOUCH_EPS } from '../rules/masks.js';
 import type { BallBody } from './body/BallBody.js';
+import type { BallOffTableKind } from './pocketGeometry.js';
 
 /**
  * 球心高度采样点。
@@ -85,9 +89,9 @@ export interface HeightSample {
 export interface ShotLogData {
   /** 白球**首次球-球接触**撞上的球号（同一子步内同时撞上的会一起记进来） */
   firstHits: number[];
-  /** 落袋球号，按落袋顺序（母球落袋时含 `0`） */
+  /** **落袋**（从袋口掉下去）的球号，按落袋顺序（母球落袋时含 `0`） */
   potted: number[];
-  /** 飞出球台的球号，按停用顺序（⚠️ 现状与 `potted` 内容相同，见文件头说明） */
+  /** **飞出球台**（越过库边落到台外）的球号，按停用顺序。与 `potted` **互斥** */
   outOfBounds: number[];
   /** 球心高度采样（至少含白球；`heightTrace[0]` 是击球瞬间） */
   heightTrace: HeightSample[];
@@ -391,15 +395,18 @@ export class ShotLogRecorder {
   /**
    * 球离开台面（`World.checkOutOfBounds()` 里停用一颗球时调用）。
    *
-   * ⚠️ **临时方案**：现同时写进 `potted` 与 `outOfBounds`，因为物理当前只产出
-   *    「球心低于台面」这一个信号，分不出「落袋」与「飞出台面」。
-   *    正式方案见文件末尾。
+   * **正式语义（M3-2a 起）**：按 `kind` 写进 `potted` 或 `outOfBounds` 之一，
+   * 两者**互斥**。分类由 `physics/pocketGeometry.ts` 的 `classifyOffTable()` 给出
+   * （判据与实测依据见该文件头部）。
+   *
+   * @param ball 掉出台面的球
+   * @param kind `'potted'` = 从袋口掉下去；`'outOfBounds'` = 飞出台面
    */
-  noteBallOffTable(ball: BallBody): void {
+  noteBallOffTable(ball: BallBody, kind: BallOffTableKind): void {
     if (!this.recording) return;
     const log = this.log!;
-    log.potted.push(ball.number);
-    log.outOfBounds.push(ball.number);
+    if (kind === 'potted') log.potted.push(ball.number);
+    else log.outOfBounds.push(ball.number);
   }
 
   /**
@@ -419,34 +426,25 @@ export class ShotLogRecorder {
 
 /*
  * ---------------------------------------------------------------------------
- * 正式方案（M3-2 待办）：把「掉下台面」分类成「落袋」与「飞出台面」
+ * 已落地（M3-2a）：把「掉下台面」分类成「落袋」与「飞出台面」
  * ---------------------------------------------------------------------------
  *
- * 现状（临时）：`potted` == `outOfBounds`（都是「球心 y < 台面高度」）。
+ * 判据已实现在 `physics/pocketGeometry.ts`（`classifyOffTable()`），
+ * `World.checkOutOfBounds()` 用它决定「往哪个数组里记」，`noteBallOffTable()`
+ * 据此写 `potted` 或 `outOfBounds`（互斥）。验收见 `test/physics/offTable.test.ts`：
  *
- * 正式做法有两条路，可以叠加：
+ * - 中袋直推 → 只在 `potted`
+ * - 抬头满力飞出 → 只在 `outOfBounds`
+ * - 越台面点贴着袋口中心（< 0.03）与飞到台外（> 1.3）的判别余量
  *
- * 1. **袋口几何判定（推荐主判据）**
- *    球心越过台面那一刻，记下它的 (x, z)，与 `data/playArea.ts` 的 `POCKETS`
- *    六个袋口位置比对：
- *    - 落在某个袋口中心 `POCKET_MOUTH_RADIUS` 以内 → **落袋**（写 `potted`）
- *    - 在台面范围内但不在任何袋口内（例如从库边缺口掉下去）→ **出界**
- *    - 在台面轮廓之外 → 必然是从库边上方飞出去的 → **出界**
- *    袋口中心已在 `POCKETS` 里（4 个角袋 ±1.713/±0.897，2 个中袋 x=0/z=±1.005）。
- *
- * 2. **碰撞面特征（更贴原版、更稳）**
- *    碰撞网格里已经有 `pocket` 特征位（`meshLoader.ts` 的 `poly.pocket`，
- *    18 个袋口面）与 `tunnel` 组（5 个袋道面）。在
- *    `detectContacts()` 的球-面分支里，只要球与 `poly.pocket || poly.tunnel`
- *    的接触成立，就给这颗球打一个「已进袋道」的标记；等它掉到台面以下时，
- *    有标记 → 落袋，无标记 → 飞出台面。
- *    这条路不依赖任何新的几何常量，且与原版数据完全一致。
- *
- * 在此之前，规则层**不要**因为 `outOfBounds` 非空就判 `Foul.OFF_TABLE`：
- * 那会把「正常进球」判成「球离开球台」。M3-2 必须先落地上面任一条。
+ * ⚠️ 曾经考虑过的另一条路（**没有采用**，理由记录在此以免后人重走）：
+ * 用碰撞面的 `poly.pocket` / `tunnel` 特征位打「已进袋道」标记。
+ * 实测在 200+ 个真进球样本里**约有一半**全程没有碰到任何袋口面
+ * （球速快时一步跨过袋口，只有袋腔在球下方而球并未接触它），
+ * 所以那条路会漏判，不能作为主判据。
  *
  * ---------------------------------------------------------------------------
- * 另一条 M3-2 待办：`heightTrace` 的完整性
+ * M3-2 待办：`heightTrace` 的完整性
  * ---------------------------------------------------------------------------
  * 插件的 `evaluateJump(trace, ballsAtStart, contactEvents, radius)` 吃的是
  * **所有活动球的球心轨迹**（`trace[k].balls`）**加上接触事件的时间戳**，

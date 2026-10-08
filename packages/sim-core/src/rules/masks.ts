@@ -180,3 +180,15 @@ export function ballColorName(ballNumber: number): string {
  *    因此不构成循环引用）。两边必须同源，所以只在**这里**定义一次。
  */
 export const TOUCH_EPS = 1e-5;
+
+/**
+ * 球半径（米）——插件原文 `const RADIUS = 0.02625`（第 21 行）。
+ *
+ * ⚠️ 与 `params.ts` 的 `ball.radius` 是**同一个物理量**，但用途不同：
+ * - 物理内核用 `getParams().ball.radius`（可在调参页面改）
+ * - 规则层（本模块、`rules/ballView.ts` 的兜底值、`rules/geometry.ts`）用这个**插件口径常量**
+ *
+ * 两者默认值相同（0.02625，见 docs/07 §1.3）。规则层不读物理参数，
+ * 是为了「规则判罚只吃日志与球位，不吃活参数」（M3 的可复现性要求）。
+ */
+export const RADIUS = 0.02625;

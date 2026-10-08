@@ -331,7 +331,7 @@ describe('结果记录与事件', () => {
     expect(kissEvents).toBe(1);
   });
 
-  it('球心掉到台面以下即判入袋（出界机制）', () => {
+  it('球心掉到台面以下即判离开台面（出界机制）', () => {
     const world = createCueOnlyWorld(mesh, -1.2, 0);
     const cue = world.balls[0];
     let potted = 0;
@@ -339,13 +339,15 @@ describe('结果记录与事件', () => {
       potted++;
     };
 
-    // 直接放到台面以下（等价于「掉进袋里」）
+    // 直接放到台面正中央下方：不是从任何袋口掉下去的，
+    // 按 M3-2a 的正式语义算「飞出/异常离开台面」→ outOfBounds
     world.placeBall(cue, 0, TABLE_Y - 0.05, 0);
     run(world, 1);
 
     expect(cue.active).toBe(false);
     expect(potted).toBe(1);
-    expect(world.result.pottedIndices).toContain(0);
+    expect(world.result.outOfBoundsIndices).toContain(0);
+    expect(world.result.pottedIndices).not.toContain(0);
   });
 
   it('静置后没有任何球悬空或陷进台面（都在台面 + 半径的高度）', () => {
