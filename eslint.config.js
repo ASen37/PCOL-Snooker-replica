@@ -19,6 +19,11 @@ export default tseslint.config(
       '**/*.d.ts',
       'assets/**',
       'reverse/**',
+      // 第三方参考件（原样录入，见 reference/pcol-snooker-enhancements/NOTICE.md）。
+      // ⚠️ 教训：它是**别人的代码**，既不属于我们的任何 tsconfig 工程、也不该被我们的规则约束。
+      // 漏掉这一条会让 `pnpm lint` 因「文件不在任何 project 内」而整体报错——
+      // 录入参考件时忘了同步这里，lint 红了整整一轮才被发现。
+      'reference/**',
       'analysis/**',
       'docs/**',
       // 调参台的构建产物（`vite build --config vite.params.config.ts` 的输出）。
