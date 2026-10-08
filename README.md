@@ -165,6 +165,23 @@ pnpm dev:params       # ★ 物理参数调参台（独立本机工具，:5174�
 pnpm build            # 构建全部包
 ```
 
+### VS Code 用户提示
+
+仓库**不含** `.vscode/` 配置（单人项目，共享编辑器设置没有收益）。若要自动格式化，
+请**自行**本地创建 `.vscode/settings.json`（已被 `.gitignore` 忽略）：
+
+```json
+{
+  "editor.defaultFormatter": "esbenp.prettier-vscode",
+  "editor.formatOnSave": true
+}
+```
+
+> ⚠️ 注意：`.prettierignore` 只排除了 `reverse/` `assets/` `analysis/` `handover/`。
+> **`docs/` 下的 11 篇手写文档不在排除名单内**——如果打开 `formatOnSave`，
+> 保存文档时 Prettier 会按 100 列重排，把表格与紧凑排版打散、产生大量无意义 diff。
+> 只想格式化代码的话，建议改用按需触发（`Shift+Alt+F`）而不是保存即格式化。
+
 ## 物理参数调参台
 
 物理参数（重力、弹性、摩擦、求解器、预测器、休眠）全部抽离到

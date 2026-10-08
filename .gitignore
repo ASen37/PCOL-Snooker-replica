@@ -50,11 +50,11 @@ _hdr*.png
 *.part
 
 # ---------- 编辑器 / IDE ----------
-# 保留 .vscode/extensions.json（团队共享的扩展推荐），其余忽略
-.vscode/*
-!.vscode/extensions.json
-!.vscode/settings.json
-!.vscode/launch.json
+# VS Code 的工作区配置：不进版本库。
+# 理由：本项目是单人开发，共享这些配置没有收益；而 settings.json 里的
+# editor.formatOnSave 会覆盖别人的编辑器行为，自动重排未经 Prettier 的文档
+# （docs/ 下有 11 篇手写文档与大表格）。需要时各自本地建一份即可——已被忽略。
+.vscode/
 .idea/
 *.iml
 *.swp
