@@ -11,6 +11,7 @@ import { ContactPool } from './contact/ContactPool.js';
 import { TipContact, type StrokeVars } from './contact/TipContact.js';
 import { closestPointOnPolygon } from './geometry.js';
 import { PredictionCtx } from './predictor/PredictionCtx.js';
+import { ShotLogRecorder, type ShotLogData } from './ShotLog.js';
 import { IslandManager } from './solver/IslandManager.js';
 import { Solver, type SolveCallback } from './solver/Solver.js';
 import { updateSleepEnergies } from './sleep.js';
@@ -151,6 +152,45 @@ export class World {
   /** 本杆被母球碰过的球下标（用于去重统计 `nKissed`） */
   private readonly kissedFlags = new Set<number>();
 
+  // ------------------------------------------------------------ 击球事件日志
+  //
+  // ⚠️ 铁律（docs/07 §8.4、docs/10 §5.3）：**日志只记录，绝不参与物理计算**。
+  //    这里的所有钩子都发生在物理推进之旁：不改速度、不改位置、不改接触顺序，
+  //    不改任何分支的判定结果。`test/physics/shotLog.test.ts` 有一条不变量测试
+  //    专门验收「开日志 / 不开日志，同样的击球球位逐位一致」。
+
+  /** 击球事件记录器（跨杆复用；未在击球中时 `data === null`） */
+  private readonly shotLogRecorder = new ShotLogRecorder();
+
+  /**
+   * 本杆的击球事件日志；**未在击球中时为 `null`**。
+   *
+   * `shoot()` 会自动 `beginShotLog()`，所以「击球中」= 从出杆到调用 `endShotLog()`。
+   */
+  get shotLog(): ShotLogData | null {
+    return this.shotLogRecorder.data;
+  }
+
+  /**
+   * 开始记录本杆的击球事件（`shoot()` 内部会自动调用，一般不用手动调）。
+   *
+   * ⚠️ 每杆会**新建**一个日志对象：上一杆拿到的引用不会被这一杆改写，
+   *    服务端可以放心把它塞进广播/存档。
+   */
+  beginShotLog(): ShotLogData {
+    return this.shotLogRecorder.begin(this.cueBall, this.balls, this.evolution, this.stepSize);
+  }
+
+  /**
+   * 结束本杆的记录并交出日志（未在记录中时返回 `null`）。
+   *
+   * 约定：服务端在 `allAsleep`（这一杆打完了）时调用一次，把返回的日志交给规则层判罚。
+   * 不调用也不会出错，只是日志会继续接收后续步进的球心高度采样。
+   */
+  endShotLog(): ShotLogData | null {
+    return this.shotLogRecorder.end();
+  }
+
   // ------------------------------------------------------------ 事件回调
   //
   // ⚠️ 设计要点（docs/10 §7.2）：事件由**服务端**判定并写进关键帧，
@@ -285,13 +325,16 @@ export class World {
 
     if (n <= 1) {
       this.substep(dt);
-      return;
+    } else {
+      // CCD：把一步均分成 n 份，每份都跑完整管线。
+      // 只要单份内位移 < 球半径 × maxTravelFraction，就不可能漏检碰撞面。
+      const sub = dt / n;
+      for (let k = 0; k < n; k++) this.substep(sub);
     }
 
-    // CCD：把一步均分成 n 份，每份都跑完整管线。
-    // 只要单份内位移 < 球半径 × maxTravelFraction，就不可能漏检碰撞面。
-    const sub = dt / n;
-    for (let k = 0; k < n; k++) this.substep(sub);
+    // 击球日志：每物理步采一次白球球心高度（**纯记录**，放在整个步之后，
+    // 采样不改变任何物理量；未在记录中时这里是空调用）。
+    this.shotLogRecorder.sampleCueHeight(this.cueBall, this.evolution);
   }
 
   /**
@@ -400,6 +443,9 @@ export class World {
     const groups = this.meshBody;
     const cue = this.cueBall;
 
+    // 击球日志：贴着的球一旦分开，「初始相贴」状态即失效（纯记录）
+    this.shotLogRecorder.checkSeparations(cue);
+
     // ---- 1. 球-球 ----
     for (let i = 0; i < balls.length; i++) {
       const a = balls[i];
@@ -429,6 +475,12 @@ export class World {
         if (cue && (a === cue || b === cue)) {
           const other = a === cue ? b : a;
           const idx = balls.indexOf(other);
+
+          // 击球日志：每一对球-球接触都交给记录器（它自己按接近速度判「算不算撞上」）。
+          // ⚠️ 放在 M2 的 kissedFlags 去重**之外**：日志语义不应受去重影响
+          //    （相贴打离时本引擎会检出一次静止接触，去重会把它当成「已经碰过」）。
+          this.shotLogRecorder.noteCueContact(cue, other);
+
           if (!this.kissedFlags.has(idx)) {
             this.kissedFlags.add(idx);
             this.result.nKissed = this.kissedFlags.size;
@@ -442,6 +494,9 @@ export class World {
         this.onTouchPresolve?.(c);
       }
     }
+
+    // 击球日志：结算本次检测里「同时」碰到的球（纯记录）
+    this.shotLogRecorder.commitStepHits();
 
     // ---- 2. 球-面 ----
     for (let i = 0; i < balls.length; i++) {
@@ -476,7 +531,11 @@ export class World {
           c.resetRestingWithPeneCP(ball, poly, dist - ball.radius, this._closest);
 
           if (poly.ground) ball.onGround = true;
-          else this.onCushionHit?.(ball, poly);
+          else {
+            this.onCushionHit?.(ball, poly);
+            // 击球日志：白球吃到非台面接触 → 之后的推动不算「初始推杆」（纯记录）
+            this.shotLogRecorder.noteCueCushion(cue, ball);
+          }
 
           this.onTouchPresolve?.(c);
         }
@@ -500,6 +559,9 @@ export class World {
       this.inactivateBall(ball);
       this.result.pottedIndices.push(i);
       this.result.outOfBoundsIndices.push(i);
+      // 击球日志：⚠️ 临时方案——物理当前只有「球心低于台面」这一个信号，
+      // 分不出「落袋」与「飞出台面」，所以两个列表同时记（见 ShotLog.ts 文件头）。
+      this.shotLogRecorder.noteBallOffTable(ball);
       this.onPotted?.(ball);
     }
   }
@@ -532,6 +594,8 @@ export class World {
    */
   shoot(cueBall: BallBody, strokeVars: StrokeVars): void {
     this.clearResult();
+    // 击球日志：出杆即开新日志（在施加冲量之前，才能正确采到「击球前就相贴」的球）
+    this.beginShotLog();
     this.tipContact.resetTip(cueBall, strokeVars);
     this.solver.stepDt = this.stepSize;
     this.solver.solveContact(this.tipContact);
@@ -583,6 +647,9 @@ export class World {
     this.onPotted = null;
     this.onCushionHit = null;
     this.onFirstKiss = null;
+    // 击球日志同理挂起：预测期也会走 `shoot()` 与整个物理管线，
+    // 那些接触不是真实击球，绝不能写进（也不能冲掉）真实的那份日志。
+    this.shotLogRecorder.setSuspended(true);
     this.solver.reset(this.makePredictorCallback(cueBall, ctx));
 
     // ---- 3. 启动预测 ----
@@ -610,6 +677,7 @@ export class World {
     this.onPotted = savedPotted;
     this.onCushionHit = savedCushion;
     this.onFirstKiss = savedFirstKiss;
+    this.shotLogRecorder.setSuspended(false);
     this.solver.reset(null);
     ctx.onPredictionEnd();
     this.restore();

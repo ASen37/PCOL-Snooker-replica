@@ -51,5 +51,14 @@ export * from './rng.js';
 export * from './trace.js';
 export * from './shot.js';
 
+// ---- M3-1 新增（插件口径，docs/07 §8.2 决定判据以插件为准）----
+//
+// ⚠️ 这三个模块**没有**挂进 `physics/index.ts` / `rules/index.ts` 的 barrel：
+//    那两个文件不在本轮的允许改动清单里。功能上等价（包入口一样能取到），
+//    后续若要把它们并入各自的 barrel，只需把那两行搬过去即可。
+export * from './physics/ShotLog.js';
+export * from './rules/masks.js';
+export * from './rules/fouls.js';
+
 /** 内核版本标识，随协议协商一起上报 */
 export const SIM_CORE_VERSION = '0.0.0';

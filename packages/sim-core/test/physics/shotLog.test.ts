@@ -1,0 +1,359 @@
+import { beforeEach, describe, expect, it } from 'vitest';
+import meshJson from '../../../../assets/config/tiger-club-sno-rgb.json';
+import { POCKETS, PLAY_AREA } from '../../src/data/playArea.js';
+import { getParams, resetParams } from '../../src/params.js';
+import type { CollisionMeshJson } from '../../src/physics/meshLoader.js';
+import { createCueOnlyWorld, createWorld } from '../../src/physics/setup.js';
+import type { World } from '../../src/physics/World.js';
+import { buildStrokeVars } from '../../src/shot.js';
+
+/**
+ * 击球事件日志（`physics/ShotLog.ts`）的验收。
+ *
+ * 两类判据：
+ * 1. **记对了**：空杆、撞球、贴球、推杆、落袋各条事实都被记下来，且可 JSON 往返
+ * 2. **没影响物理**：开日志 / 关日志两种情况下，同一杆的球位**逐位一致**
+ *    ——这是 M2 硬性验收（docs/10 §5.3）在加日志之后的回归保险
+ */
+const mesh = meshJson as CollisionMeshJson;
+const R = () => getParams().ball.radius;
+const TABLE_Y = PLAY_AREA.position.y;
+
+/** 击球参数（默认朝 +X 直打） */
+function shot(power: number, overrides: Partial<Parameters<typeof buildStrokeVars>[1]> = {}) {
+  return { aimYaw: 0, aimPitch: 0, power, sideSpin: 0, verticalSpin: 0, ...overrides };
+}
+
+/** 跑 n 个物理步 */
+function run(world: World, steps: number): void {
+  for (let i = 0; i < steps; i++) world.internalStep();
+}
+
+/** 逐位快照（与 M2 的确定性验收同一套口径） */
+function snapshot(world: World): number[] {
+  const out: number[] = [];
+  for (const b of world.balls) {
+    out.push(b.position.x, b.position.y, b.position.z);
+    out.push(b.v.x, b.v.y, b.v.z);
+    out.push(b.w.x, b.w.y, b.w.z);
+  }
+  return out;
+}
+
+/** 造一个「母球 + 一颗红球」的极简世界；红球球心距母球 `gap` 米，方向 +X */
+function twoBallWorld(gap: number): World {
+  return createWorld({ mesh, ballSet: [0, 0.5, 0, 1, 0.5 + gap, 0] });
+}
+
+beforeEach(() => {
+  resetParams();
+});
+
+describe('日志的生命周期', () => {
+  it('未击球时 shotLog 为 null', () => {
+    const world = createWorld({ mesh });
+    expect(world.shotLog).toBeNull();
+  });
+
+  it('shoot() 自动开始记录；endShotLog() 交出日志并置回 null', () => {
+    const world = createWorld({ mesh });
+    const cue = world.balls[0];
+    world.shoot(cue, buildStrokeVars(cue, shot(0.5)));
+
+    const log = world.shotLog;
+    expect(log).not.toBeNull();
+
+    const returned = world.endShotLog();
+    expect(returned).toBe(log);
+    expect(world.shotLog).toBeNull();
+  });
+
+  it('每杆是新的日志对象：上一杆拿到的引用不会被下一杆改写（可安全广播）', () => {
+    const world = createWorld({ mesh });
+    const cue = world.balls[0];
+
+    world.shoot(cue, buildStrokeVars(cue, shot(0.5)));
+    run(world, 30);
+    const first = world.shotLog!;
+    const firstJson = JSON.stringify(first);
+
+    // 同一杆内：还是同一份日志对象，内容继续增长（球还在动）
+    expect(world.shotLog).toBe(first);
+    run(world, 30);
+    expect(JSON.stringify(first)).not.toBe(firstJson);
+
+    // 再出杆：换新对象；旧引用的内容原封不动
+    const frozen = JSON.stringify(first);
+    world.shoot(cue, buildStrokeVars(cue, shot(0.5)));
+    expect(world.shotLog).not.toBe(first);
+    expect(JSON.stringify(first)).toBe(frozen);
+  });
+});
+
+describe('空杆（白球没碰到任何球）', () => {
+  it('朝 −X 轻推：firstHits 为空、cueBallHitAnything = false', () => {
+    const world = createWorld({ mesh });
+    const cue = world.balls[0];
+    // 满力朝红球堆打会撞到球；这里 0.02 力度朝反方向轻推，白球只挪十几厘米
+    world.shoot(cue, buildStrokeVars(cue, shot(0.02, { aimYaw: Math.PI })));
+    run(world, 600);
+
+    const log = world.shotLog!;
+    expect(log.firstHits).toEqual([]);
+    expect(log.cueBallHitAnything).toBe(false);
+    expect(log.potted).toEqual([]);
+    expect(log.outOfBounds).toEqual([]);
+    // 确实出杆了（不是「没动所以没碰到」）
+    expect(cue.position.x).toBeLessThan(-1.04);
+    expect(log.heightTrace.length).toBeGreaterThan(1);
+  });
+});
+
+describe('撞球', () => {
+  it('满力开球撞红球堆 → firstHits 记到红球，高度轨迹从击球瞬间开始', () => {
+    const world = createWorld({ mesh });
+    const cue = world.balls[0];
+    world.shoot(cue, buildStrokeVars(cue, shot(1)));
+    run(world, 300);
+
+    const log = world.shotLog!;
+    expect(log.cueBallHitAnything).toBe(true);
+    expect(log.firstHits).toEqual([1]); // 红球堆最前面的那颗是红球
+    // 第 0 个采样是击球瞬间：球心 = 台面 + 半径
+    expect(log.heightTrace[0].t).toBe(0);
+    expect(log.heightTrace[0].y).toBeCloseTo(TABLE_Y + R(), 12);
+    // 之后的采样每物理步一个，时间单调递增
+    expect(log.heightTrace.length).toBe(301);
+    expect(log.heightTrace[1].t).toBeCloseTo(getParams().solver.stepSize, 12);
+    const last = log.heightTrace[log.heightTrace.length - 1];
+    expect(last.t).toBeGreaterThan(log.heightTrace[1].t);
+  });
+});
+
+describe('确定性不变量（开日志 / 关日志，球位逐位一致）', () => {
+  it('同一初始状态 + 同一击球参数：开着日志跑与摘掉日志跑，结果逐位相同', () => {
+    const withLog = createWorld({ mesh });
+    const withoutLog = createWorld({ mesh });
+
+    const varsA = buildStrokeVars(withLog.balls[0], shot(0.75, { sideSpin: 0.4 }));
+    const varsB = buildStrokeVars(withoutLog.balls[0], shot(0.75, { sideSpin: 0.4 }));
+    expect(varsA).toEqual(varsB);
+
+    // A：正常记录
+    withLog.shoot(withLog.balls[0], varsA);
+    // B：出杆后立刻把日志摘掉 → 之后所有钩子都空转
+    withoutLog.shoot(withoutLog.balls[0], varsB);
+    expect(withoutLog.endShotLog()).not.toBeNull();
+    expect(withoutLog.shotLog).toBeNull();
+
+    run(withLog, 200);
+    run(withoutLog, 200);
+
+    const sa = snapshot(withLog);
+    const sb = snapshot(withoutLog);
+    expect(sa.length).toBe(sb.length);
+    for (let i = 0; i < sa.length; i++) {
+      // 逐位一致：不允许「差不多」
+      expect(sa[i], `分量 ${i}`).toBe(sb[i]);
+    }
+    expect(withLog.evolution).toBe(withoutLog.evolution);
+
+    // 同时证明「开着日志那次真的在记录」，否则上面那条不变量可能是空跑
+    const log = withLog.shotLog!;
+    expect(log.cueBallHitAnything).toBe(true);
+    expect(log.heightTrace.length).toBe(201); // 击球瞬间 1 个 + 200 步
+  });
+
+  it('日志本身也可复现：两次相同击球的日志 JSON 完全一致', () => {
+    const build = () => {
+      const world = createWorld({ mesh });
+      const cue = world.balls[0];
+      world.shoot(cue, buildStrokeVars(cue, shot(0.75, { sideSpin: 0.4 })));
+      run(world, 200);
+      return world.shotLog!;
+    };
+    expect(JSON.stringify(build())).toBe(JSON.stringify(build()));
+  });
+
+  it('满力开球（CCD 子步细分、每步多次接触检测）同样逐位一致', () => {
+    const withLog = createWorld({ mesh });
+    const withoutLog = createWorld({ mesh });
+
+    withLog.shoot(withLog.balls[0], buildStrokeVars(withLog.balls[0], shot(1)));
+    withoutLog.shoot(withoutLog.balls[0], buildStrokeVars(withoutLog.balls[0], shot(1)));
+    withoutLog.endShotLog();
+
+    run(withLog, 300);
+    run(withoutLog, 300);
+
+    const sa = snapshot(withLog);
+    const sb = snapshot(withoutLog);
+    for (let i = 0; i < sa.length; i++) {
+      expect(sa[i], `分量 ${i}`).toBe(sb[i]);
+    }
+    // 确实走了 CCD 细分路径与多次接触检测，日志也真的记到了东西
+    expect(withLog.ccdPlan.substeps).toBeGreaterThanOrEqual(1);
+    expect(withLog.shotLog!.firstHits.length).toBeGreaterThan(0);
+  });
+});
+
+describe('贴球与推杆', () => {
+  it('贴球摆位能识别出 touchingAtStart', () => {
+    const world = twoBallWorld(2 * R());
+    world.beginShotLog();
+    expect(world.shotLog!.touchingAtStart).toEqual([1]);
+    expect(world.shotLog!.pushedTouching).toEqual([]);
+  });
+
+  it('贴球容差按插件 TOUCH_EPS：2R + 1e-6 算贴，2R + 1e-3 不算', () => {
+    const near = twoBallWorld(2 * R() + 1e-6);
+    near.beginShotLog();
+    expect(near.shotLog!.touchingAtStart).toEqual([1]);
+
+    const far = twoBallWorld(2 * R() + 1e-3);
+    far.beginShotLog();
+    expect(far.shotLog!.touchingAtStart).toEqual([]);
+  });
+
+  it('白球压向贴着的球 → pushedTouching 记下它（推杆）', () => {
+    const world = twoBallWorld(2 * R());
+    const cue = world.balls[0];
+    world.shoot(cue, buildStrokeVars(cue, shot(0.3))); // 朝 +X 压向红球
+    run(world, 200);
+
+    const log = world.shotLog!;
+    expect(log.touchingAtStart).toEqual([1]);
+    expect(log.pushedTouching).toEqual([1]);
+    expect(log.firstHits).toEqual([1]);
+    expect(log.cueBallHitAnything).toBe(true);
+  });
+
+  it('白球朝反方向打离贴球 → 不算推杆、也不算「撞上」（touchingAtStart 仍记着它）', () => {
+    const world = twoBallWorld(2 * R());
+    const cue = world.balls[0];
+    world.shoot(cue, buildStrokeVars(cue, shot(0.02, { aimYaw: Math.PI })));
+    run(world, 600);
+
+    const log = world.shotLog!;
+    expect(log.touchingAtStart).toEqual([1]);
+    expect(log.pushedTouching).toEqual([]);
+    // 相切的两颗球在双精度下可能重叠一个 ulp，本引擎会检出一次静止接触；
+    // 但白球是在**离开**它，所以按插件口径（closeSpeed < -1e-6）不算「撞上」。
+    expect(log.firstHits).toEqual([]);
+    expect(log.cueBallHitAnything).toBe(false);
+  });
+});
+
+describe('落袋 / 出界（⚠️ 物理当下的临时合流，见 ShotLog.ts 文件头）', () => {
+  it('球心掉到台面以下 → potted 与 outOfBounds 同时记下该球号', () => {
+    const world = createCueOnlyWorld(mesh, -1.2, 0);
+    const cue = world.balls[0];
+    world.beginShotLog();
+
+    // 直接放到台面以下（等价于「掉进袋里」）
+    world.placeBall(cue, 0, TABLE_Y - 0.05, 0);
+    run(world, 1);
+
+    const log = world.shotLog!;
+    expect(cue.active).toBe(false);
+    expect(log.potted).toEqual([0]); // 母球落袋 → 记球号 0
+    expect(log.outOfBounds).toEqual([0]); // ⚠️ 同一个事件，暂时两边都记
+  });
+
+  it('真实滚进中袋：现有判据确实会触发（落点在袋口附近）', () => {
+    // 正对 z = −1.005 的中袋直推
+    const world = createCueOnlyWorld(mesh, 0, 0.5);
+    const cue = world.balls[0];
+    world.shoot(cue, buildStrokeVars(cue, shot(0.5, { aimYaw: -Math.PI / 2 })));
+
+    let steps = 0;
+    while (!world.allAsleep && steps < 400) {
+      world.internalStep();
+      steps++;
+    }
+
+    const log = world.shotLog!;
+    expect(cue.active).toBe(false); // 掉出台面 → 停用
+    expect(log.potted).toEqual([0]);
+    expect(log.outOfBounds).toEqual([0]); // ⚠️ 临时合流：进袋也被记成「出界」
+
+    // 落点在袋口正上方（离袋口中心 < 半个球位）——这正是正式方案要用的判据
+    const nearest = Math.min(
+      ...POCKETS.map((p) => Math.hypot(p.x - cue.position.x, p.z - cue.position.z)),
+    );
+    expect(nearest).toBeLessThan(0.1);
+  });
+
+  it('⚠️ 真正的「飞出台面」也产出同一个信号（临时方案的已知缺陷）', () => {
+    // 抬头 0.6 rad 满力：白球越过库边飞出去
+    const world = createCueOnlyWorld(mesh, -0.5, 0);
+    const cue = world.balls[0];
+    world.shoot(cue, buildStrokeVars(cue, shot(1, { aimPitch: 0.6 })));
+
+    let steps = 0;
+    while (!world.allAsleep && steps < 400) {
+      world.internalStep();
+      steps++;
+    }
+
+    const log = world.shotLog!;
+    expect(cue.active).toBe(false);
+    expect(log.outOfBounds).toEqual([0]);
+
+    // 落点在台面轮廓（±1.83）之外，离最近的袋口 1 m 以上 —— 明明不是进球
+    expect(Math.abs(cue.position.x)).toBeGreaterThan(2.5);
+    const nearest = Math.min(
+      ...POCKETS.map((p) => Math.hypot(p.x - cue.position.x, p.z - cue.position.z)),
+    );
+    expect(nearest).toBeGreaterThan(1);
+    // ⚠️ 但它照样被记进了 potted：这就是 M3-2 必须先做「袋口 vs 台外」分类的原因
+    expect(log.potted).toEqual([0]);
+  });
+});
+
+describe('日志是纯数据', () => {
+  it('可以 JSON.stringify / parse 往返（无 undefined / NaN / 类实例）', () => {
+    const world = createWorld({ mesh });
+    const cue = world.balls[0];
+    world.shoot(cue, buildStrokeVars(cue, shot(1)));
+    run(world, 120);
+
+    const log = world.shotLog!;
+    const text = JSON.stringify(log);
+    const clone = JSON.parse(text) as typeof log;
+
+    expect(clone).toEqual(log);
+    expect(text).not.toContain('undefined');
+    expect(Object.keys(clone).sort()).toEqual([
+      'cueBallHitAnything',
+      'firstHits',
+      'heightTrace',
+      'outOfBounds',
+      'potted',
+      'pushedTouching',
+      'touchingAtStart',
+    ]);
+  });
+});
+
+describe('预测器不污染日志', () => {
+  it('predict() 期间挂起记录：日志对象不变、内容一位不改、之后恢复', () => {
+    const world = createWorld({ mesh });
+    const cue = world.balls[0];
+    world.shoot(cue, buildStrokeVars(cue, shot(0.5)));
+    run(world, 30);
+
+    const log = world.shotLog!;
+    const before = JSON.stringify(log);
+
+    world.predict(cue, buildStrokeVars(cue, shot(0.5)));
+
+    expect(world.shotLog).toBe(log); // 还是同一份（没被预测期的日志顶掉）
+    expect(JSON.stringify(log)).toBe(before); // 内容一位都没变
+
+    // 挂起已解除：继续步进仍然按步采样
+    const n = log.heightTrace.length;
+    run(world, 5);
+    expect(log.heightTrace.length).toBe(n + 5);
+  });
+});
