@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 游戏视图主类。
  *
  * 来源：docs/04 §3.3（`Tt` / GView）、docs/05 §6（渲染管线总览）
@@ -33,6 +33,7 @@ import { BABYLON, createEngine, vec3, type BabylonNS } from '../engine/babylon.j
 import { PcolLightProbeManager } from '../engine/index.js';
 import { loadScene, splitSceneUrl } from '../engine/sceneLoader.js';
 import { createBalls, type BallMeshSet } from './balls.js';
+import { createBallShadows, type BallShadowSet } from './ballShadows.js';
 import { beautifyScene, type BeautifyReport } from './sceneBeautify.js';
 import { applyTableMaterials, type TableMaterialReport } from './tableMaterials.js';
 import { loadStick, type StickHandle } from './stick.js';
@@ -80,6 +81,7 @@ export interface LaunchOptions {
  * | M1-2b | `Pcol*` 材质（台呢/木框/球） | ✅ 台呢 `PcolCarpetMaterial`、木框 PBR+HDR 环境反射已落地 |
  * | **M1-2c** | **光照探针（30 探针球谐插值）** | ✅ 管理器 + 球/杆接线 |
  * | **M1-2d** | **非标准 HDR 解码 + IBL** | ✅ 球与球杆用原版 `PcolDyIBLMaterial` |
+ * | **M1-2e** | **球在台呢上的假阴影（blob shadow）** | ✅ 22 块 `ball-shadow-*`，见 `view/ballShadows.ts` |
  */
 export class GView {
   private state: ViewStateValue = ViewState.NO_SCENE;
@@ -93,6 +95,13 @@ export class GView {
 
   /** 22 个球的网格（下标与物理世界的 `World.balls` 一一对应） */
   private balls: BallMeshSet | null = null;
+  /**
+   * 22 块球阴影（假接触阴影，`view/ballShadows.ts`）。
+   *
+   * ⚠️ 生命周期与球绑定：`dispose()` 里**紧跟球之前**释放
+   * （原版 `_disposeBallMesh` 就是「先 dispose 阴影，再 dispose 球」）。
+   */
+  private ballShadows: BallShadowSet | null = null;
   private stick: StickHandle | null = null;
   private tableFill: BabylonNS.HemisphericLight | null = null;
 
@@ -136,6 +145,17 @@ export class GView {
   /** 22 个球的网格（下标与物理世界一致；供 M4a 的关键帧播放更新位置） */
   get ballMeshes(): BabylonNS.Mesh[] {
     return this.balls?.meshes ?? [];
+  }
+
+  /**
+   * 22 块球阴影的网格（下标与 `ballMeshes` 一一对应）。
+   *
+   * **调试/自检用**：`tools/.smoke-out/_shadow_probe.py` 靠它读每块阴影的
+   * 世界坐标与 `visibility`，验证「阴影真的贴在球正下方、球进袋后 alpha=0」——
+   * 光看截图分不清「阴影没错位」还是「阴影碰巧在球下面」。
+   */
+  get ballShadowMeshes(): BabylonNS.Mesh[] {
+    return this.ballShadows?.meshes ?? [];
   }
 
   /** 球杆句柄 */
@@ -243,6 +263,16 @@ export class GView {
       // ---- 7. 22 个球（位置数据与物理内核共用同一份 BALL_SET）----
       this.balls = createBalls(this.scene, { lightProbeManager: this.lightProbes });
 
+      // ---- 7b. 22 块球阴影（原版 `_smartCreateBallMesh` 里与球一起建）----
+      //
+      // 逐字依据（`1.chunk.js` ≈41737）：
+      //   `let e = it.createPlane("shadow", !1, 2.6 * o.radius, 2.6 * o.radius, 0, 0, 0);
+      //    t.customizeShadow(e); this._tableView.addChildb(e, !1); o.shadow = e`
+      // 本工程用 standard 材质等价复刻同一混合结果，理由与误差见 `ballShadows.ts` 文件头。
+      //
+      // ⚠️ 必须在球之后（要拿球的初始 x/z 摆第一帧位置）。
+      this.ballShadows = createBallShadows(this.scene, { ballMeshes: this.balls.meshes });
+
       // ---- 8. 球杆 ----
       this.stick = await loadStick(this.scene, { lightProbeManager: this.lightProbes });
       this.aimStickAtOpeningPose();
@@ -255,6 +285,12 @@ export class GView {
 
       // ---- 9. 渲染循环 ----
       this.engine.runRenderLoop(() => {
+        // 阴影每帧跟随球（球的位置由关键帧播放/物理更新，任何时刻都可能变），
+        // 对应原版渲染循环里的 `syncBalls` 那一段（`1.chunk.js` ≈37628）：
+        //   `r.position.y < i ? n.shadow.alpha = 0
+        //                     : (n.shadow.alpha = n.shadow.displayAlpha,
+        //                        n.shadow.copyPositionXYZ(n.position.x, 0, n.position.z))`
+        this.ballShadows?.update();
         this.scene?.render();
       });
       window.addEventListener('resize', this.onResize);
@@ -383,6 +419,9 @@ export class GView {
     this.tableFill?.dispose();
     this.tableFill = null;
     this.stick?.dispose();
+    // 阴影先于球释放（原版 `_disposeBallMesh`：`t.shadow && (t.shadow.dispose(), t.shadow = null), t.dispose()`）
+    this.ballShadows?.dispose();
+    this.ballShadows = null;
     this.balls?.dispose();
     this.stick = null;
     this.balls = null;
