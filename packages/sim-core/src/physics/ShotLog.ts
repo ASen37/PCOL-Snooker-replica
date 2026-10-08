@@ -52,6 +52,9 @@
  * | `potted` / `outOfBounds` | `checkOutOfBounds()` | 互斥，判据见上面的「落袋与出界的区分」 |
  * | `heightTrace` | `internalStep()` 每物理步 | 只采**白球**球心高度；`t` = 本杆开始后的秒数 |
  * | `cueBallHitAnything` | 同 `firstHits` | 白球是否撞上过任何球（空杆判定的直接输入） |
+ * | `\*Indices`（M3-2b） | 与对应的球号通道**同一时刻** | **下标**口径（`i`），与球号数组同序同长 |
+ * | `contactEvents`（M3-2b） | `detectContacts()` | **白球参与**的球-球 / 库边接触，带下标与 `t` |
+ * | `airborneTrace`（M3-2b） | `sampleAirborne()` | **仅在腾空期**逐行深拷贝全球位置快照 |
  *
  * ## ⚠️ 给 M3-2 的两条使用提示
  *
@@ -79,6 +82,100 @@ export interface HeightSample {
 }
 
 /**
+ * 某一时刻**一颗球**的位置快照（M3-2b 新增）。
+ *
+ * 逐字对应插件 `sample()` 里 `balls: bs` 的元素（`extension.js` 第 1238 行），
+ * 即宿主 `balls(s.g)` 返回的 `{i, n, x, y, z, r, active}` 中我们真正用到的部分。
+ *
+ * ⚠️ 与 `ShotLogData.firstHits` 等**球号**通道不同，这里带 `i`（下标）：
+ *    15 颗红球的球号都是 1，只有下标才是唯一身份（`evaluateJump` 全靠它）。
+ */
+export interface AirborneBallSample {
+  /** 下标（球在 `World.balls` 里的位置，**唯一身份**） */
+  i: number;
+  /** 球号（0 白、1 红、2…7 彩） */
+  n: number;
+  /** 球心位置（米） */
+  x: number;
+  y: number;
+  z: number;
+  /** 该时刻是否还在台面上 */
+  active: boolean;
+}
+
+/**
+ * 腾空期的一个采样行（M3-2b 新增）。
+ *
+ * 逐字对应插件的 `shot.trace[k] = { t, x, y, z, balls }`（`extension.js` 第 1238 行）：
+ * `x/y/z` 是**白球**球心，`balls` 是这一时刻**所有球**的位置快照。
+ * 插件的 `sampleBall()`（@227）正是靠 `sample.balls.find(v => v.i === b.i)` 取别的球，
+ * 所以「一行带全部球」这个形状必须保留。
+ *
+ * ⚠️ `t` 的单位：本工程用**本杆开始后的秒数**（与 `HeightSample.t` 同源）；
+ *    插件用「采样序号」（`t = shot.trace.length`）。两者都只是**单调标尺**，
+ *    `evaluateJump` / `ballAt` 只用它比较大小与算插值比例，因此语义等价。
+ */
+export interface AirborneTraceRow {
+  /** 本杆开始后的秒数 */
+  t: number;
+  /** 白球球心（插件 `trace[k].x/y/z`） */
+  x: number;
+  y: number;
+  z: number;
+  /** 该时刻全部球的位置快照（插件 `trace[k].balls`） */
+  balls: AirborneBallSample[];
+}
+
+/** 接触事件的类型：球-球（`'ball'`）或白球-库边（`'cushion'`） */
+export type ShotContactKind = 'ball' | 'cushion';
+
+/**
+ * 一次接触事件（M3-2b 新增）。
+ *
+ * 逐字对应插件 `shot.contacts` 的元素（`extension.js` 第 1257 / 1284 行）：
+ * ```js
+ * shot.contacts.push({t:row.t,kind:'cushion',evolution:...,x:row.x,y:row.y,z:row.z});
+ * shot.contacts.push({t:row.t,ballIndex:obj.index,evolution:...,x:row.x,y:row.y,z:row.z,legal:...});
+ * ```
+ *
+ * ⚠️ 物理层**只记事实**：`kind` 与 `ballIndex`。插件的 `legal` 字段由**宿主**算
+ *    （它需要 `ballOn` / `nominatedColour` / `freeBallNominee` / `deemedHit` 这些规则信息，
+ *    见第 1280–1284 行），本工程同理——留给规则层用
+ *    `rules/jump.ts` 的 `annotateContactLegality()` 补，物理层不认识规则。
+ *    字段仍然保留在类型里，便于规则层原地写入或另建副本。
+ *
+ * ⚠️ `legal` 缺失时 `evaluateJump` 的语义：插件注释（第 266–268 行）
+ *    「`legal` is only needed for exception 20(c). Missing legal metadata is
+ *    treated conservatively」——即 `prior.legal !== false` 对 `undefined` 成立，
+ *    于是「先碰到球再返回」的例外照常生效。
+ */
+export interface ShotContactEvent {
+  /** 本杆开始后的秒数 */
+  t: number;
+  /** 事件类型 */
+  kind: ShotContactKind;
+  /** 被碰到的球**下标**（`kind === 'cushion'` 时为 `undefined`） */
+  ballIndex?: number;
+  /** 该次接触在规则上是否合法（**只**用于 `evaluateJump` 的例外 20(c)） */
+  legal?: boolean;
+}
+
+/**
+ * 记录库边接触时要用到的碰撞面特征（结构类型，避免物理记录器依赖 `PolyBody` 具体类）。
+ *
+ * 四个字段一一对应插件 `recordSolvedContact()` 里的过滤条件
+ * （`extension.js` 第 1252 行）：`contact.bj.end || contact.bj.tunnel` 与
+ * `Math.abs(normal.y) >= .7`（排除台面/袋口斜面）。`ground` 是插件那边
+ * 「台面接触不算撞击」的同一件事（`World.makePredictorCallback` 也这么用）。
+ */
+export interface PolyLike {
+  readonly ground: boolean;
+  readonly tunnel: boolean;
+  readonly end: boolean;
+  readonly normal: { readonly y: number };
+}
+
+/**
  * 一次击球的事件日志（纯数据，可 JSON 序列化）。
  *
  * ⚠️ 这里的球号（`number`）**不是**球的唯一标识：15 颗红球的球号都是 `1`。
@@ -99,6 +196,59 @@ export interface ShotLogData {
   touchingAtStart: number[];
   /** 上述贴着的球里，在击球瞬间被白球推走的球号（推杆判据） */
   pushedTouching: number[];
+
+  // ------------------------------------------------------------------
+  // M3-2b 新增：**下标**身份通道 + 接触事件 + 腾空轨迹
+  //
+  // ⚠️ 为什么要补下标：插件的 `adjudicate()` / `evaluateJump()` 内部一律用 `b.i`
+  //    （见 extension.js 第 328–334 行的自述「Indices identify firstHits
+  //    (simultaneous), potted, outOfBounds and nominee」）。15 颗红球的球号都是 1，
+  //    只靠球号无法区分「贴的是哪一颗红球」，M3-1 的文件头也把这条记为 M3-2 的待办。
+  //    下标在 `World.balls` 的顺序里是稳定的（`addBall` 只在 `reset()` 前调用），
+  //    所以「击球前下标」与「击球后下标」指向同一颗球。
+  //
+  // ⚠️ 这些平行数组与上面的球号数组**同序同长**，只是标识口径不同。
+  //    球号数组保持不变，是为了不破坏 M3-1 的既有语义与测试。
+  // ------------------------------------------------------------------
+
+  /** 与 `touchingAtStart` **同序**的球下标 */
+  touchingAtStartIndices: number[];
+  /** 与 `pushedTouching` **同序**的球下标 */
+  pushedTouchingIndices: number[];
+  /**
+   * 与 `firstHits` **同序**的球下标。
+   *
+   * ⚠️ 语义差别：`firstHits` 与它同时写入，但 `firstHits` 里 15 颗红球会退化成
+   *    重复的 `1`，而这里逐个保留「是哪一颗红球」。
+   */
+  firstHitsIndices: number[];
+  /** 与 `potted` **同序**的球下标 */
+  pottedIndices: number[];
+  /** 与 `outOfBounds` **同序**的球下标 */
+  outOfBoundsIndices: number[];
+  /**
+   * 接触事件序列（按发生顺序）。
+   *
+   * 供插件 `evaluateJump()` 的 `contactEvents` 参数使用（@271）：
+   * 它要判「白球腾空期间有没有碰到过球/库」，以及例外 20(a)/(b)/(c)。
+   */
+  contactEvents: ShotContactEvent[];
+  /**
+   * **腾空期**的轨迹采样（含全部球的位置快照）。
+   *
+   * 对应插件的 `shot.trace`（@1238）。本工程**只在有球腾空时记录**，
+   * 理由与内存控制见 `ShotLogRecorder.sampleAirborne()` 的说明。
+   * 没有球腾空的击球（例如直线推杆）里它通常是空数组。
+   */
+  airborneTrace: AirborneTraceRow[];
+  /**
+   * 腾空轨迹是否**溢出**（达到 `MAX_AIRBORNE_TRACE_ROWS` 后停止记录）。
+   *
+   * 对应插件的 `shot.overflow`（@1237：`if (t > 15000) { shot.overflow = true; return null; }`）：
+   * 插件的宿主在溢出时会请裁判人工确认是否跳球（@1398），本工程同语义
+   * ——规则层看到 `traceOverflow === true` 应把结果当作 `indeterminate`。
+   */
+  traceOverflow: boolean;
   /**
    * 白球是否**撞上**过任何球（空杆时是 `false`）。
    *
@@ -118,7 +268,36 @@ export function createShotLog(): ShotLogData {
     touchingAtStart: [],
     pushedTouching: [],
     cueBallHitAnything: false,
+    // ---- M3-2b ----
+    touchingAtStartIndices: [],
+    pushedTouchingIndices: [],
+    firstHitsIndices: [],
+    pottedIndices: [],
+    outOfBoundsIndices: [],
+    contactEvents: [],
+    airborneTrace: [],
+    traceOverflow: false,
   };
+}
+
+/**
+ * 腾空轨迹的最大行数（与插件 `if (t > 15000) … shot.overflow = true` 同量级）。
+ *
+ * 取 20000 而不是 15000：本工程的行**只在腾空期**产生，行数远小于插件的
+ * 「每物理步一行」；这个上限只是防病态情况（球卡在台上弹跳不停）把内存吃光。
+ * 一旦触顶就停止记录并置 `traceOverflow`，规则层据此保守处理。
+ */
+export const MAX_AIRBORNE_TRACE_ROWS = 20000;
+
+/**
+ * 「球算腾空」的判定容差（米）—— 逐字对应插件 `evaluateJump()` 里的
+ * `const eps = Math.max(1e-6, rc * 0.002)`（`extension.js` 第 274 行）。
+ *
+ * 台面上静止的球球心高度就是 `台面 + 半径`，浮点误差在 1e-15 量级；
+ * 取 5.25e-5（半径的 0.2%）是为了不把「求解器允许的微小穿透」误判成腾空。
+ */
+export function airborneEps(radius: number): number {
+  return Math.max(1e-6, radius * 0.002);
 }
 
 /**
@@ -222,8 +401,8 @@ export class ShotLogRecorder {
    */
   private readonly touchingInitial = new Set<BallBody>();
 
-  /** 本次碰撞检测里白球「撞上」的球号（复用数组，由 `commitStepHits()` 汇总进 `firstHits`） */
-  private readonly stepHits: number[] = [];
+  /** 本次碰撞检测里白球「撞上」的球（复用数组，由 `commitStepHits()` 汇总进 `firstHits`） */
+  private readonly stepHits: BallBody[] = [];
 
   /** 本杆开始时的演化代数，用于把采样换算成「本杆开始后的秒数」 */
   private startEvolution = 0;
@@ -231,6 +410,39 @@ export class ShotLogRecorder {
   private stepSize = 0;
   /** 是否挂起（预测期） */
   private suspended = false;
+
+  /**
+   * 本杆开始时的球组引用（`begin()` 时存一次）。
+   *
+   * 只用来把球对象换算成**下标**（`indexOf`），球组本身在 `reset()` 之后不再增删，
+   * 所以这个引用在整个记录期内都有效。用 O(n) 的 `indexOf` 而不是建 Map：
+   * 只有真正发生接触/贴球时才调用，n = 22，开销可忽略。
+   */
+  private balls: readonly BallBody[] = [];
+
+  // ------------------------------------------------------------ 腾空轨迹
+  //
+  // 记录策略：**只在有球腾空时**才逐行落盘（详见 `sampleAirborne()`）。
+  // 为了做到这一点，每步都要先算一份「当前时刻的全球快照」，但它是在
+  // **双缓冲**里原地改写的，不产生分配；只有真正落盘时才深拷贝一份。
+
+  /** 击球瞬间的白球球心高度（= 插件 `evaluateJump` 的 `groundY`） */
+  private groundY = Number.NaN;
+  /** 腾空判定容差（`airborneEps(球半径)`） */
+  private eps = 0;
+  /** 是否处于「腾空记录期」（从起跳到全部落地那一步为止） */
+  private tracing = false;
+  /** 双缓冲：`rowBalls[0]` / `rowBalls[1]`，`bufferIndex` 指向「当前步」的那一份 */
+  private readonly rowBalls: AirborneBallSample[][] = [[], []];
+  /** `rowBalls[i]` 对应的时刻（秒） */
+  private readonly rowTime = [0, 0];
+  /** `rowBalls[i]` 对应的白球球心 */
+  private readonly rowCue: { x: number; y: number; z: number }[] = [
+    { x: 0, y: 0, z: 0 },
+    { x: 0, y: 0, z: 0 },
+  ];
+  /** 当前步用哪一份缓冲（0 / 1） */
+  private bufferIndex = 0;
 
   /** 当前日志（未在击球中为 `null`） */
   get data(): ShotLogData | null {
@@ -240,6 +452,11 @@ export class ShotLogRecorder {
   /** 是否正在有效记录（既要有日志，又不能处于挂起状态） */
   private get recording(): boolean {
     return this.log !== null && !this.suspended;
+  }
+
+  /** 把演化代数换算成「本杆开始后的秒数」（与 `HeightSample.t` 同一标尺） */
+  private timeOf(evolution: number): number {
+    return (evolution - this.startEvolution) * this.stepSize;
   }
 
   /**
@@ -261,18 +478,38 @@ export class ShotLogRecorder {
 
     const log = createShotLog();
     this.log = log;
+    this.balls = balls;
     this.startEvolution = evolution;
     this.stepSize = stepSize;
     this.stepHits.length = 0;
     this.touchingInitial.clear();
+    this.tracing = false;
+    this.bufferIndex = 0;
+    this.rowBalls[0].length = 0;
+    this.rowBalls[1].length = 0;
 
     if (cueBall !== null) {
-      for (const b of findTouchingBalls(cueBall, balls)) {
+      const touched = findTouchingBalls(cueBall, balls);
+      for (const b of touched) {
         log.touchingAtStart.push(b.number);
+        log.touchingAtStartIndices.push(balls.indexOf(b));
         this.touchingInitial.add(b);
       }
       // 采样第 0 点 = 击球瞬间（规则层判跳球时要的 `groundY = cue.y` 就是它）
       log.heightTrace.push({ t: 0, y: cueBall.position.y });
+      // 腾空判定的地面参考系（插件 `evaluateJump` 第 275 行 `const groundY = cue.y`）
+      this.groundY = cueBall.position.y;
+      this.eps = airborneEps(cueBall.radius);
+      // 预填「击球瞬间」的全球快照到缓冲 0（**不落盘**）。
+      // 它是「起跳前的地面行」：`evaluateJump()` 用
+      // `while (start>0 && trace[start].y>groundY+eps) start--`（@306）往回找起跳点，
+      // 若第一行就是腾空行，它会一路退到 0 而把整段轨迹当成起始点。
+      // 只有真的发生腾空时这一行才会被写进 `airborneTrace`。
+      this.fillRow(0, balls, 0);
+      this.bufferIndex = 1;
+    } else {
+      this.groundY = Number.NaN;
+      this.eps = 0;
     }
     return log;
   }
@@ -283,6 +520,7 @@ export class ShotLogRecorder {
     this.log = null;
     this.touchingInitial.clear();
     this.stepHits.length = 0;
+    this.tracing = false;
     return log;
   }
 
@@ -321,9 +559,27 @@ export class ShotLogRecorder {
    * `for (const item of shot.touchWatches.values()) item.initial = false;`
    * ——「已经先吃到库了，之后再把贴着的球撞走就不算初始推杆」。
    */
-  noteCueCushion(cueBall: BallBody | null, ball: BallBody): void {
+  noteCueCushion(cueBall: BallBody | null, ball: BallBody, poly?: PolyLike, evolution = 0): void {
     if (!this.recording) return;
-    if (cueBall !== null && ball === cueBall) this.touchingInitial.clear();
+    if (cueBall === null || ball !== cueBall) return;
+
+    // ---- M3-1 行为：先吃到库 → 之后的推动不算「初始推杆」----
+    this.touchingInitial.clear();
+
+    // ---- M3-2b 新增：白球-库边接触事件（供 evaluateJump 的例外 20(c)）----
+    //
+    // 判据逐条对应插件 `recordSolvedContact()` 的非球-球分支（第 1250–1259 行）：
+    // - `if (!contact.isSS)`：只有**非**球-球接触才可能是库边事件；
+    // - `if (!q || contact.bj.end || contact.bj.tunnel || !normal || Math.abs(normal.y) >= .7) return;`
+    //   —— 白球必须参与、排除袋道末端（`end`）与袋道面（`tunnel`）、
+    //      排除法线近乎竖直的面（那是台面/袋口斜面，不是库边）。
+    // ⚠️ **已简化**：插件还要求「白球沿法线获得的速度 > 1e-7」（它读的是求解**之后**
+    //    的速度，本记录器在检测阶段没有这个量）。少这一条只会让库边事件**多**记，
+    //    而 20(c) 是**免责**例外，所以偏差方向是「偏袒击球方」，不会制造冤判。
+    if (poly === undefined) return;
+    if (poly.ground || poly.tunnel || poly.end) return;
+    if (Math.abs(poly.normal.y) >= 0.7) return;
+    this.log!.contactEvents.push({ t: this.timeOf(evolution), kind: 'cushion' });
   }
 
   /**
@@ -365,11 +621,49 @@ export class ShotLogRecorder {
     // 静止相贴/擦过不算「撞上」（见 CONTACT_APPROACH_EPS 的说明）
     if (approach <= CONTACT_APPROACH_EPS) return;
 
-    this.stepHits.push(other.number);
+    this.stepHits.push(other);
 
     if (this.touchingInitial.delete(other) && approach > PUSH_APPROACH_EPS) {
       this.log!.pushedTouching.push(other.number);
+      this.log!.pushedTouchingIndices.push(this.balls.indexOf(other));
     }
+  }
+
+  /**
+   * **任意一对**球的接触被检出（M3-2b 新增；`World.detectContacts()` 里每一对都会调用）。
+   *
+   * 只记事实：`{ t, kind:'ball', ballIndex }`，按下标（唯一身份）。
+   * 判定「算不算撞上」用的是与 `noteCueContact()` 同一条容差
+   * （插件的 `closeSpeed < -1e-6`，见 `CONTACT_APPROACH_EPS`），
+   * 因为插件记录接触事件时用的也是这条过滤（`extension.js` 第 1248 行）。
+   *
+   * ⚠️ 与 M3-1 的 `noteCueContact()` **互不影响**：后者写的是 `firstHits` /
+   *    `pushedTouching`（M2 基线口径 + 插件推杆口径），本方法写的是 M3-2b 的
+   *    接触事件序列。两者分开是为了不给 M3-1 的既有不变量测试增加风险。
+   *
+   * @param a 参与接触的一颗球
+   * @param b 参与接触的另一颗球
+   * @param evolution 当前演化代数（用来算事件的 `t`）
+   */
+  noteContact(a: BallBody, b: BallBody, evolution: number): void {
+    if (!this.recording) return;
+
+    // ⚠️ 插件的 `shot.contacts` **只记白球参与的接触**：
+    //    `const q = contact.bi.number===0 ? contact.bi : contact.isSS &&
+    //     contact.bj.number===0 ? contact.bj : null; … if (!q) {…; return;}`
+    //    （`extension.js` 第 1249–1269 行），球-球之间的碰撞（红球撞红球）不进事件序列。
+    //    这里照抄这条口径：既与插件等价，也避免日志被大堆彩球互撞灌满。
+    const other = a.number === 0 ? b : b.number === 0 ? a : null;
+    if (other === null) return;
+
+    // 与插件一致：只有**确实在靠近**的接触才算一次事件
+    if (closingSpeed(a, b) <= CONTACT_APPROACH_EPS) return;
+
+    this.log!.contactEvents.push({
+      t: this.timeOf(evolution),
+      kind: 'ball',
+      ballIndex: this.balls.indexOf(other),
+    });
   }
 
   /**
@@ -386,7 +680,10 @@ export class ShotLogRecorder {
 
     const log = this.log!;
     if (log.firstHits.length === 0) {
-      for (const n of this.stepHits) log.firstHits.push(n);
+      for (const b of this.stepHits) {
+        log.firstHits.push(b.number);
+        log.firstHitsIndices.push(this.balls.indexOf(b));
+      }
       log.cueBallHitAnything = true;
     }
     this.stepHits.length = 0;
@@ -405,8 +702,14 @@ export class ShotLogRecorder {
   noteBallOffTable(ball: BallBody, kind: BallOffTableKind): void {
     if (!this.recording) return;
     const log = this.log!;
-    if (kind === 'potted') log.potted.push(ball.number);
-    else log.outOfBounds.push(ball.number);
+    const index = this.balls.indexOf(ball);
+    if (kind === 'potted') {
+      log.potted.push(ball.number);
+      log.pottedIndices.push(index);
+    } else {
+      log.outOfBounds.push(ball.number);
+      log.outOfBoundsIndices.push(index);
+    }
   }
 
   /**
@@ -418,9 +721,147 @@ export class ShotLogRecorder {
   sampleCueHeight(cueBall: BallBody | null, evolution: number): void {
     if (!this.recording || cueBall === null) return;
     this.log!.heightTrace.push({
-      t: (evolution - this.startEvolution) * this.stepSize,
+      t: this.timeOf(evolution),
       y: cueBall.position.y,
     });
+  }
+
+  /**
+   * 采集一次「全球腾空轨迹」（M3-2b 新增；每物理步一次）。
+   *
+   * ## 记录什么、为什么这样记
+   *
+   * 插件的 `sample()`（`extension.js` 第 1233–1245 行）每物理步压一行
+   * `{t, x, y, z, balls: 全球的当前位置}`，最多 15000 行。22 颗球 × 每步一行
+   * 在本工程里意味着**每杆几十万个对象**（一杆几千步），服务端每局几十杆，
+   * 内存与 GC 都吃不消，而 `evaluateJump()` 真正会读的那些球位**只落在
+   * 白球腾空的时段**（`sweptOver` 判「从上方掠过」、`ballAt` 取落地时刻的位置）。
+   *
+   * 所以本实现只在**有球腾空**时落盘，并且：
+   *
+   * 1. 起跳那一步**先补一行起跳前的快照**——`evaluateJump()` 用
+   *    `while (start>0 && trace[start].y>groundY+eps) start--`（第 306 行）
+   *    往回找「起跳点」，找不到地面行就会把整段轨迹当成起始点；
+   * 2. 全部落地的**那一步也要落盘**——`land` 的定义是「白球 y 回到地面的第一个采样」
+   *    （第 307–308 行），少了这一行 `trace[land]` 就不存在；
+   * 3. 平时只维护一份**双缓冲**的当前快照（原地改写，零分配），
+   *    只有落盘时才深拷贝。
+   *
+   * 于是内存开销与「腾空时长」成正比：没有球明显腾空的击球
+   * （例如直线推杆）`airborneTrace` 通常**完全是空的**，一分钱不花；
+   * 只有撞库/撞击瞬间求解器带来的零点几毫米弹起才会落进寥寥几行
+   * （那也在插件同一套 `eps` 判据下算腾空，此处照抄）。
+   *
+   * ## ⚠️ 纯记录
+   *
+   * 本方法只读球位、只写日志，不改变任何物理量；不开日志时第一行就返回。
+   *
+   * @param balls 全部球
+   * @param evolution 当前演化代数
+   */
+  sampleAirborne(balls: readonly BallBody[], evolution: number): void {
+    if (!this.recording) return;
+    // 没有母球就没有「地面参考系」，判不了腾空（插件同样以 `cue.y` 为基准）
+    if (!Number.isFinite(this.groundY)) return;
+
+    const log = this.log!;
+    const t = this.timeOf(evolution);
+    const cur = this.bufferIndex;
+    const prev = 1 - cur;
+
+    // ---- 1. 原地填「当前步」快照（零分配：数组长度不够才补元素）----
+    this.fillRow(cur, balls, t);
+
+    // ---- 2. 当前这一步有没有球腾空（判据与插件第 286 行同一形状）----
+    let airborne = false;
+    for (const b of balls) {
+      if (b.active && b.position.y > this.groundY + this.eps) {
+        airborne = true;
+        break;
+      }
+    }
+
+    // ---- 3. 腾空状态机 ----
+    if (log.traceOverflow) {
+      // 已溢出：不再落盘（规则层会看到 `traceOverflow` 并按不确定处理）
+    } else if (this.tracing) {
+      this.appendRow(log, this.rowBalls[cur], this.rowCue[cur], t);
+      // 全部落地的那一步也要记（见方法说明第 2 条），之后收工
+      if (!airborne) this.tracing = false;
+    } else if (airborne) {
+      // 起跳：先补「上一步」的快照（它一定是地面行：上一步还没腾空）
+      this.appendRow(log, this.rowBalls[prev], this.rowCue[prev], this.rowTime[prev]);
+      this.appendRow(log, this.rowBalls[cur], this.rowCue[cur], t);
+      this.tracing = true;
+    }
+
+    // ---- 4. 交换双缓冲 ----
+    this.bufferIndex = prev;
+  }
+
+  /**
+   * 把当前球位原地写进第 `slot` 份缓冲（不分配新对象）。
+   *
+   * 缓冲里的 `AirborneBallSample` 是**复用**的：对象数固定为球数，
+   * 每步只改字段。落盘时由 `appendRow()` 深拷贝。
+   */
+  private fillRow(slot: number, balls: readonly BallBody[], t: number): void {
+    const row = this.rowBalls[slot];
+    if (row.length !== balls.length) {
+      row.length = 0;
+      for (let k = 0; k < balls.length; k++) {
+        row.push({ i: k, n: 0, x: 0, y: 0, z: 0, active: false });
+      }
+    }
+    const cuePos = this.rowCue[slot];
+    let cueSeen = false;
+    for (let k = 0; k < balls.length; k++) {
+      const b = balls[k];
+      const s = row[k];
+      s.i = k;
+      s.n = b.number;
+      s.x = b.position.x;
+      s.y = b.position.y;
+      s.z = b.position.z;
+      s.active = b.active;
+      if (b.number === 0) {
+        cuePos.x = b.position.x;
+        cuePos.y = b.position.y;
+        cuePos.z = b.position.z;
+        cueSeen = true;
+      }
+    }
+    if (!cueSeen) {
+      // 没有母球时给一个确定性的占位（`ballAt` 的白球行不会是 NaN）
+      cuePos.x = 0;
+      cuePos.y = Number.isFinite(this.groundY) ? this.groundY : 0;
+      cuePos.z = 0;
+    }
+    this.rowTime[slot] = t;
+  }
+
+  /**
+   * 把一份快照**深拷贝**进日志。
+   *
+   * 必须深拷贝：`rowBalls` 里的元素是双缓冲的复用对象，直接 push 引用会被
+   * 下一步原地改写（那样整段轨迹都会变成最后一步的球位）。
+   */
+  private appendRow(
+    log: ShotLogData,
+    src: readonly AirborneBallSample[],
+    cue: { x: number; y: number; z: number },
+    t: number,
+  ): void {
+    if (log.airborneTrace.length >= MAX_AIRBORNE_TRACE_ROWS) {
+      log.traceOverflow = true;
+      this.tracing = false;
+      return;
+    }
+    const balls: AirborneBallSample[] = [];
+    for (const s of src) {
+      balls.push({ i: s.i, n: s.n, x: s.x, y: s.y, z: s.z, active: s.active });
+    }
+    log.airborneTrace.push({ t, x: cue.x, y: cue.y, z: cue.z, balls });
   }
 }
 
@@ -444,14 +885,19 @@ export class ShotLogRecorder {
  * 所以那条路会漏判，不能作为主判据。
  *
  * ---------------------------------------------------------------------------
- * M3-2 待办：`heightTrace` 的完整性
+ * M3-2b 已落地：`heightTrace` 的完整性与接触事件序列
  * ---------------------------------------------------------------------------
  * 插件的 `evaluateJump(trace, ballsAtStart, contactEvents, radius)` 吃的是
  * **所有活动球的球心轨迹**（`trace[k].balls`）**加上接触事件的时间戳**，
- * 用来判断「有没有球从另一颗球上方飞过」以及几种例外情形。
- * 本日志目前只采**白球**的球心高度（主人的要求是「至少白球」），
- * 且不带接触事件的时间戳。要做**完整**的跳球判罚，M3-2 需要在此基础上补：
- *   - 所有「腾空球」（`y > 台面 + 半径 + eps`）的球心轨迹
- *   - 接触事件序列（`{ t, ballIndex, kind: 'ball' | 'cushion' }`）
- * 只判「白球自己飞出/跳起」的话，现有的 `heightTrace` 已经够用。
+ * 用来判断「有没有球从另一颗球上方飞过」以及三种例外情形。
+ *
+ * M3-1 只采白球球心高度、不带事件的缺陷已经补上：
+ *   - `airborneTrace`：腾空期的逐行快照（含每球的 `i/n/x/y/z/active`）
+ *   - `contactEvents`：`{ t, kind, ballIndex?, legal? }` 事件序列
+ *   - `traceOverflow`：轨迹溢出的显式标志（对应插件的 `shot.overflow`）
+ * 移植后的判定在 `rules/jump.ts`（`evaluateJump`）。
+ *
+ * ⚠️ 记忆点：**只有腾空期才有 `airborneTrace`**。规则层若需要「每一刻所有球在哪」，
+ *    那是本日志**不提供**的（代价太高，见 `sampleAirborne()` 的说明）；
+ *    `evaluateJump` 已经按「缺失即不确定」保守处理（插件第 312 行的分支）。
  */

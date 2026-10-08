@@ -64,5 +64,10 @@ export * from './rules/ballView.js';
 export * from './rules/geometry.js';
 export * from './rules/respot.js';
 
+// ---- M3-2b 新增（M3 的最后一轮：跳球判定 / 核心裁定 / 局状态机）----
+export * from './rules/jump.js';
+export * from './rules/adjudicate.js';
+export * from './rules/state.js';
+
 /** 内核版本标识，随协议协商一起上报 */
 export const SIM_CORE_VERSION = '0.0.0';

@@ -5,6 +5,8 @@ import { getParams, resetParams } from '../../src/params.js';
 import type { CollisionMeshJson } from '../../src/physics/meshLoader.js';
 import { createCueOnlyWorld, createWorld } from '../../src/physics/setup.js';
 import type { World } from '../../src/physics/World.js';
+import { adaptBalls } from '../../src/rules/ballView.js';
+import { evaluateJump } from '../../src/rules/jump.js';
 import { buildStrokeVars } from '../../src/shot.js';
 
 /**
@@ -327,14 +329,153 @@ describe('日志是纯数据', () => {
     expect(clone).toEqual(log);
     expect(text).not.toContain('undefined');
     expect(Object.keys(clone).sort()).toEqual([
+      // ⚠️ M3-2b 给日志加了 8 个字段（腾空轨迹 / 接触事件 / 下标平行通道），
+      //    这条断言必须跟着更新 —— 它的作用是「字段不会悄悄多出来或改名」，
+      //    不是「字段永远只有 7 个」。
+      'airborneTrace',
+      'contactEvents',
       'cueBallHitAnything',
       'firstHits',
+      'firstHitsIndices',
       'heightTrace',
       'outOfBounds',
+      'outOfBoundsIndices',
       'potted',
+      'pottedIndices',
       'pushedTouching',
+      'pushedTouchingIndices',
       'touchingAtStart',
+      'touchingAtStartIndices',
+      'traceOverflow',
     ]);
+  });
+});
+
+describe('腾空轨迹与接触事件（M3-2b 新增）', () => {
+  it('平推一颗球（不撞任何球）→ 几乎没有腾空行，且白球从未真正离台', () => {
+    // ⚠️ 用「只有母球」的世界直推：不会被任何球撞起来。
+    //    撞库的瞬间求解器会让球弹起零点几毫米（穿透容差量级），这在插件的
+    //    同一套 `eps = max(1e-6, r*0.002)` 判据下也算「腾空」——
+    //    所以这里断言的是「没有**显著**腾空」而不是「一行都没有」。
+    const world = createCueOnlyWorld(mesh, 0, 0);
+    const cue = world.balls[0];
+    world.shoot(cue, buildStrokeVars(cue, shot(0.5)));
+    run(world, 200);
+
+    const log = world.shotLog!;
+    expect(log.heightTrace.length).toBe(201); // 确实在记录（不是空跑）
+    const ground = TABLE_Y + R();
+    const maxY = log.airborneTrace.reduce((m, r) => (r.y > m ? r.y : m), ground);
+    expect(maxY).toBeLessThan(ground + 1e-3); // 从未真正离台
+    expect(log.airborneTrace.length).toBeLessThan(40); // 远少于 200 步
+    expect(log.traceOverflow).toBe(false);
+  });
+
+  it('抬头满力把白球打飞 → 逐行快照含**全部球**，首行是起跳前的地面行', () => {
+    const world = createWorld({ mesh });
+    const cue = world.balls[0];
+    world.shoot(cue, buildStrokeVars(cue, shot(1, { aimPitch: 0.6 })));
+    run(world, 150);
+
+    const log = world.shotLog!;
+    expect(log.airborneTrace.length).toBeGreaterThan(2);
+
+    const ground = TABLE_Y + R();
+    const first = log.airborneTrace[0];
+    // 「起跳前的地面行」：整行照抄当步所有球的位置（`evaluateJump` 靠它找起跳点）
+    expect(first.balls.length).toBe(world.balls.length);
+    expect(first.balls[0].n).toBe(0);
+    expect(first.balls[0].i).toBe(0);
+    expect(first.y).toBeGreaterThan(ground - 1e-3);
+    expect(first.y).toBeLessThan(ground + 1e-3);
+
+    // 后面真的有腾空行
+    const top = Math.max(...log.airborneTrace.map((r) => r.y));
+    expect(top).toBeGreaterThan(ground + 1e-3);
+
+    // 时间单调不减，且每行都有全部球的位置（`sampleBall` 靠这个找别的球）
+    for (let k = 1; k < log.airborneTrace.length; k++) {
+      expect(log.airborneTrace[k].t).toBeGreaterThanOrEqual(log.airborneTrace[k - 1].t);
+      expect(log.airborneTrace[k].balls.length).toBe(world.balls.length);
+    }
+  });
+
+  it('球-球接触事件带**下标**；下标通道与球号通道指向同一颗球', () => {
+    const world = createWorld({ mesh });
+    const cue = world.balls[0];
+    world.shoot(cue, buildStrokeVars(cue, shot(1)));
+    run(world, 300);
+
+    const log = world.shotLog!;
+    const ballEvents = log.contactEvents.filter((e) => e.kind === 'ball');
+    expect(ballEvents.length).toBeGreaterThan(0);
+
+    const first = ballEvents[0];
+    expect(first.ballIndex).toBe(log.firstHitsIndices[0]);
+    expect(world.balls[first.ballIndex!].number).toBe(log.firstHits[0]);
+    // 事件时间戳与高度采样同一标尺（秒）
+    expect(first.t).toBeGreaterThanOrEqual(0);
+  });
+
+  it('白球吃到库边 → 出现 cushion 事件（`evaluateJump` 的例外 20(c) 要用）', () => {
+    const world = createCueOnlyWorld(mesh, 0, 0);
+    const cue = world.balls[0];
+    world.shoot(cue, buildStrokeVars(cue, shot(1)));
+    run(world, 200);
+
+    const log = world.shotLog!;
+    const cushion = log.contactEvents.filter((e) => e.kind === 'cushion');
+    expect(cushion.length).toBeGreaterThan(0);
+    expect(cushion[0].ballIndex).toBeUndefined(); // 库边事件没有球下标
+  });
+
+  it('贴球打离：`touchingAtStartIndices` 与球号通道同序同长', () => {
+    const world = twoBallWorld(2 * R());
+    world.beginShotLog();
+    const log = world.shotLog!;
+    expect(log.touchingAtStart).toEqual([1]);
+    expect(log.touchingAtStartIndices).toEqual([1]);
+  });
+
+  it('腾空轨迹本身可复现：两次相同击球的日志 JSON 完全一致', () => {
+    const build = () => {
+      const world = createWorld({ mesh });
+      const cue = world.balls[0];
+      world.shoot(cue, buildStrokeVars(cue, shot(1, { aimPitch: 0.6 })));
+      run(world, 150);
+      return world.shotLog!;
+    };
+    const a = build();
+    const b = build();
+    expect(a.airborneTrace.length).toBeGreaterThan(0); // 真的采到了
+    expect(JSON.stringify(a)).toBe(JSON.stringify(b));
+  });
+
+  it('日志能**直接**喂进 `evaluateJump`（插件 @1397 的调用姿势，形状对接）', () => {
+    const world = createWorld({ mesh });
+    // 插件传的是 `shot.before.balls` —— 击球**前**的球位快照
+    const before = adaptBalls(world.balls);
+    const cue = world.balls[0];
+    world.shoot(cue, buildStrokeVars(cue, shot(1, { aimPitch: 0.6 })));
+    run(world, 150);
+
+    const log = world.shotLog!;
+    expect(log.airborneTrace.length).toBeGreaterThan(2);
+
+    // 逐字对应插件：
+    //   const jump = PCOLCore.evaluateJump(shot.trace, shot.before.balls,
+    //                                      shot.contacts, sim.ballRadius);
+    const jump = evaluateJump(log.airborneTrace, before, log.contactEvents, R());
+    expect(jump.reason).not.toBe('Insufficient trajectory.'); // 说明轨迹真的够用
+    expect(typeof jump.foul).toBe('boolean');
+    expect(Array.isArray(jump.offendingBalls)).toBe(true);
+    expect(Array.isArray(jump.details)).toBe(true);
+    // 结论串只能是插件那三种之一
+    expect([
+      'Illegal jump over an object ball.',
+      'Some airborne contact needs review.',
+      'No illegal jump found.',
+    ]).toContain(jump.reason);
   });
 });
 

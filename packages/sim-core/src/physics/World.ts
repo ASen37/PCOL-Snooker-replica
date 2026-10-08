@@ -1,7 +1,7 @@
 import { Vec3 } from '../math/Vec3.js';
 import { getParams } from '../params.js';
 import { BALL_COLLISION_MASK_ALL } from './constants.js';
-import type { BallBody} from './body/BallBody.js';
+import type { BallBody } from './body/BallBody.js';
 import { setBallFrictionAndRestitution, setBallMassProperties } from './body/BallBody.js';
 import type { Body } from './body/Body.js';
 import type { PolyBody, PolyGroup } from './body/PolyBody.js';
@@ -358,6 +358,9 @@ export class World {
     // 击球日志：每物理步采一次白球球心高度（**纯记录**，放在整个步之后，
     // 采样不改变任何物理量；未在记录中时这里是空调用）。
     this.shotLogRecorder.sampleCueHeight(this.cueBall, this.evolution);
+    // 击球日志（M3-2b）：同一时刻的**全球快照**。只有「有球腾空」时才会真正落盘，
+    // 平时只是在双缓冲里原地改写（零分配），见 `ShotLogRecorder.sampleAirborne()`。
+    this.shotLogRecorder.sampleAirborne(this.balls, this.evolution);
   }
 
   /**
@@ -514,6 +517,11 @@ export class World {
           }
         }
 
+        // 击球日志（M3-2b）：球-球接触事件。记录器内部**只保留白球参与**的那些
+        // （插件 `recordSolvedContact()` 第 1249–1269 行的口径），非母球的
+        // 球-球碰撞会被它自己过滤掉；所以这里可以对每一对放心调用。
+        this.shotLogRecorder.noteContact(a, b, this.evolution);
+
         this.onTouchPresolve?.(c);
       }
     }
@@ -556,8 +564,10 @@ export class World {
           if (poly.ground) ball.onGround = true;
           else {
             this.onCushionHit?.(ball, poly);
-            // 击球日志：白球吃到非台面接触 → 之后的推动不算「初始推杆」（纯记录）
-            this.shotLogRecorder.noteCueCushion(cue, ball);
+            // 击球日志：白球吃到非台面接触 → 之后的推动不算「初始推杆」（纯记录）；
+            // M3-2b 起同一次调用还会记一条库边接触事件（供 evaluateJump 的例外 20(c)，
+            // 记录器内部按 `ground/tunnel/end` 与法线倾角过滤，见 ShotLog.ts）。
+            this.shotLogRecorder.noteCueCushion(cue, ball, poly, this.evolution);
           }
 
           this.onTouchPresolve?.(c);
