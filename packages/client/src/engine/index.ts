@@ -18,3 +18,4 @@ export * from './hdrCube.js';
  * 参考 docs/05 §1（各类详解）。迁移策略见 PcolMaterialBase.ts 顶部注释。
  */
 export * from './PcolHdrCubeTexture.js';
+export * from './lightProbes.js';
