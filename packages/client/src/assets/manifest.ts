@@ -14,6 +14,7 @@ const TEXTURES = '/textures';
 const BABYLON = '/babylon';
 const SHADERS = '/shaders';
 const CONFIG = '/config';
+const HDR = '/hdr';
 
 /**
  * A 类资源 manifest。
@@ -53,6 +54,17 @@ export type ManifestKey = keyof typeof MANIFEST;
 /** 取 A 类资源 URL */
 export function textureUrl(key: ManifestKey): string {
   return `${TEXTURES}/${MANIFEST[key]}`;
+}
+
+/**
+ * 取 HDR 环境贴图 URL。
+ *
+ * ⚠️ HDR **不在** `/textures/` 下：原版把它们放在 CDN 的另一个目录，
+ *    本工程对应 `assets/hdr/`（`vite.config.ts` 的 `URL_PREFIXES` 映射 `/hdr/`）。
+ *    用 `textureUrl` 取 `.hdr` 会 404。
+ */
+export function hdrUrl(key: ManifestKey): string {
+  return `${HDR}/${MANIFEST[key]}`;
 }
 
 /** babylon 场景模型（A 类，但为 .babylon 文件） */

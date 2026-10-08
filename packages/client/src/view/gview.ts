@@ -33,11 +33,7 @@ import { BABYLON, createEngine, vec3, type BabylonNS } from '../engine/babylon.j
 import { loadScene, splitSceneUrl } from '../engine/sceneLoader.js';
 import { createBalls, type BallMeshSet } from './balls.js';
 import { addDynamicFillLight, beautifyScene, type BeautifyReport } from './sceneBeautify.js';
-import {
-  addFrameFallbackLight,
-  applyTableMaterials,
-  type TableMaterialReport,
-} from './tableMaterials.js';
+import { applyTableMaterials, type TableMaterialReport } from './tableMaterials.js';
 import { loadStick, type StickHandle } from './stick.js';
 
 /** 视图加载状态（docs/04 §4.2 的 `Ct` 状态机） */
@@ -204,7 +200,6 @@ export class GView {
         usePcolCarpetMaterial: usePcolCarpet,
         skipTextures,
       });
-      this.tableFill = addFrameFallbackLight(this.scene);
 
       // ---- 6. 22 个球（位置数据与物理内核共用同一份 BALL_SET）----
       this.balls = createBalls(this.scene);

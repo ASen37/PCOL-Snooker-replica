@@ -1,4 +1,4 @@
-/**
+﻿/**
  * 台面与木框材质。
  *
  * ## 状态
@@ -53,8 +53,8 @@
  * 四张贴图只做调制（见 `docs/11` §6）。所以 `diffuseColor` 必须传**线性空间**的值：
  * 着色器末尾自己做 `toGammaSpace`，这里**不能**再转一次。
  */
-import { textureUrl } from '../assets/manifest.js';
-import { BABYLON, color3, vec3, type BabylonNS } from '../engine/babylon.js';
+import { hdrUrl, textureUrl } from '../assets/manifest.js';
+import { BABYLON, color3, type BabylonNS } from '../engine/babylon.js';
 import { PcolCarpetMaterial } from '../engine/materials/PcolCarpetMaterial.js';
 
 /** 原版台呢基色（**线性空间**，不要 toGammaSpace） */
@@ -139,7 +139,7 @@ export interface TableMaterialReport {
   tableInner: boolean;
   /** 台呢实际走的是哪条路径 */
   carpetPath: 'pcol' | 'interim';
-  /** 木框是否挂上（过渡材质） */
+  /** 木框是否挂上（原版 PBR + HDR 环境反射） */
   frame: boolean;
   /** GameLight 是否被改成「只照台面」 */
   gameLightScoped: boolean;
@@ -192,7 +192,7 @@ export function applyTableMaterials(
   }
 
   // ---------------------------------------------------------------- 木框（过渡）
-  report.frame = applyInterimFrameMaterial(scene);
+  report.frame = createFrameMaterial(scene);
 
   return report;
 }
@@ -277,52 +277,73 @@ function createInterimCarpetMaterial(scene: BabylonNS.Scene): BabylonNS.Standard
 }
 
 /**
- * 木框的**过渡材质**。
+ * 木框材质：**原版实现**（`PBRMetallicRoughnessMaterial` + HDR 环境反射）。
  *
- * 原版木框是 `PcolDyIBLMaterial`（PBR + **HDR 环境反射**）。
- * 环境贴图 `frame-ref` 是非标准 RGBE，要等 `PcolHdrCubeTexture` 落地（M1-2b-2）。
+ * 原版配置（`1.chunk.js` ≈8623，逐字抄录）：
  *
- * 在那之前用标准材质 + `frame-diffuse`（uScale=vScale=4，与原版一致）。
- * ⚠️ 注意 `frame-diffuse` **本身就是近黑色的深木纹**——围栏偏暗是符合原版的，
- *    原版靠 HDR 环境反射给它的光泽，那部分现在还没有。
+ * ```js
+ * var p = new PBRMetallicRoughnessMaterial("FrameMat", scene);
+ * p.baseTexture = new Texture(manifest["frame-diffuse"], scene);
+ * p.metallic = 1;
+ * p.roughness = 0.8;
+ * p.metallicRoughnessTexture = new Texture(manifest["frame-roughness"], scene);
+ * p.baseTexture.uScale = p.baseTexture.vScale = 4;
+ * p.metallicRoughnessTexture.uScale = p.metallicRoughnessTexture.vScale = 4;
+ * p.disableLighting = true;                       // ★ 只靠环境贴图，不受场景灯光影响
+ * p.environmentTexture = new HDRCubeTexture(manifest["frame-ref"], scene, 256, false, false, false);
+ * p.occlusionTexture = new Texture(manifest["frame-light"], scene);
+ * p.normalTexture = new Texture(manifest["frame-normal-1024"], scene);
+ * p.invertNormalMapX = true;
+ * p.invertNormalMapY = true;
+ * scene.getNodeByName("Frame").material = p;
+ * ```
+ *
+ * ## 两个容易踩的点
+ *
+ * 1. **`disableLighting = true`**：木框完全不吃场景灯光，亮度**全部来自 HDR 环境**。
+ *    所以环境贴图没接上时它就是全黑（开发期拍出过「绿色台面 + 全黑围栏」）。
+ * 2. **`frame-ref` 是经纬全景图，不是立方体条带**（256×256，256/6 不是整数），
+ *    所以它走 Babylon **标准** `HDRCubeTexture`（内部做全景→立方体转换），
+ *    而**不是**后面给球用的 `PcolHdrCubeTexture`。
+ *    `generateHarmonics = false`：不算球谐系数（原版如此）。
  */
-function applyInterimFrameMaterial(scene: BabylonNS.Scene): boolean {
+function createFrameMaterial(scene: BabylonNS.Scene): boolean {
   const frame = scene.getNodeByName('Frame') as BabylonNS.AbstractMesh | null;
   if (!frame) return false;
 
-  const mat = new BABYLON.StandardMaterial('FrameMat-interim', scene);
+  const mat = new BABYLON.PBRMetallicRoughnessMaterial('FrameMat', scene);
+
   const base = new BABYLON.Texture(textureUrl('frame-diffuse'), scene);
   base.uScale = 4;
   base.vScale = 4;
-  mat.diffuseTexture = base;
-  mat.specularColor = color3(0.18, 0.16, 0.14);
-  mat.specularPower = 32;
-  mat.ambientColor = color3(0, 0, 0);
+  mat.baseTexture = base;
+
+  const metalRough = new BABYLON.Texture(textureUrl('frame-roughness'), scene);
+  metalRough.uScale = 4;
+  metalRough.vScale = 4;
+  mat.metallicRoughnessTexture = metalRough;
+
+  mat.metallic = 1;
+  mat.roughness = 0.8;
+  mat.disableLighting = true;
+
+  // HDRCubeTexture(url, scene, size, noMipmap, generateHarmonics, gammaSpace, ...)
+  mat.environmentTexture = new BABYLON.HDRCubeTexture(
+    hdrUrl('frame-ref'),
+    scene,
+    256,
+    false,
+    false,
+    false,
+  );
+
+  mat.occlusionTexture = new BABYLON.Texture(textureUrl('frame-light'), scene);
+
+  const normal = new BABYLON.Texture(textureUrl('frame-normal-1024'), scene);
+  mat.normalTexture = normal;
+  mat.invertNormalMapX = true;
+  mat.invertNormalMapY = true;
+
   frame.material = mat;
   return true;
-}
-
-/**
- * 给木框补一盏极弱的兜底光（**过渡用**）。
- *
- * 原版把 `GameLight` 限定成只照台呢，木框靠 `disableLighting = true` +
- * HDR 环境反射呈现。过渡版没有环境贴图，木框没人照就是纯黑
- * （开发期拍出过「绿色台面 + 全黑围栏」）。
- *
- * ⚠️ 台呢**不需要**这盏灯——它有自己的 ACES 色调映射，且由 `GameLight` 专供。
- *    等 M1-2b-2 接上 HDR 环境反射后，这个函数就可以删掉。
- */
-export function addFrameFallbackLight(
-  scene: BabylonNS.Scene,
-): BabylonNS.HemisphericLight | null {
-  const frame = scene.getNodeByName('Frame') as BabylonNS.AbstractMesh | null;
-  if (!frame) return null;
-
-  const fill = new BABYLON.HemisphericLight('pcol-frame-fill', vec3(0, 1, 0), scene);
-  fill.intensity = 0.85;
-  fill.diffuse = color3(1.0, 1.0, 1.0);
-  fill.groundColor = color3(0.12, 0.13, 0.16);
-  fill.specular = color3(0.05, 0.05, 0.05);
-  fill.includedOnlyMeshes = [frame];
-  return fill;
 }
