@@ -1,0 +1,21 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "./src",
+    "outDir": "./dist",
+
+    /*
+     * 服务端是 Node 环境：有 ES2022，但【没有 DOM】。
+     * 需要 WebSocket 类型时用 `ws` 包（docs/10 §2.2：
+     * Node 内置的全局 WebSocket 仍是 experimental，不用它）。
+     */
+    "lib": ["ES2022"],
+    "types": ["node"],
+
+    "composite": true,
+    "tsBuildInfoFile": "./dist/.tsbuildinfo"
+  },
+  "include": ["src/**/*.ts"],
+  "exclude": ["dist"],
+  "references": [{ "path": "../sim-core" }, { "path": "../protocol" }]
+}

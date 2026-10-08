@@ -35,7 +35,10 @@
 | 逆向分析 | ✅ 完成（文档 `docs/01`–`07`） |
 | 资产归集 | ✅ 完成（41/41，`assets/`） |
 | 架构决策 | ✅ 完成（文档 `docs/10`：CS 架构 + 局域网双人对战） |
-| 编码实现 | ⬜ 未开始（计划见 `docs/08` §4 与 `docs/10` §9） |
+| **工程骨架** | ✅ **完成**（4 包 monorepo，`typecheck` / `lint` / 31 个测试全绿） |
+| 物理内核实现 | ⬜ 未开始（M2，见 `docs/06` 完整常量表与算法） |
+| 渲染实现 | ⬜ 未开始（M1，`Pcol*` 材质移植，见 `docs/05`） |
+| 规则 / AI / 联机 | ⬜ 未开始（M3 / M4b / M4.5） |
 
 **目标形态**：把原版「纯前端单机」改造为 **CS 架构 + 局域网双人对战**。详见 [docs/10-CS架构与技术栈.md](docs/10-CS架构与技术栈.md)。
 
@@ -61,9 +64,35 @@
 ## 目录结构
 
 ```
-web-game/
+web-game/                      ← 仓库根 = pnpm workspace 根
 ├── README.md                  ← 本文件
-├── docs/                      ★ 项目文档（复刻第一版，从这里开始读）
+├── package.json               pnpm workspace 根（含 typecheck / test / lint 脚本）
+├── pnpm-workspace.yaml        工作区与构建脚本审批
+├── tsconfig.base.json         共享编译选项（strict）
+├── tsconfig.json              project references（4 个包）
+├── eslint.config.js           ★ 含「内核零渲染依赖」红线规则
+├── vitest.config.ts
+│
+├── packages/                  ★ 代码（4 个包）
+│   ├── sim-core/              物理内核 + 规则 + 数据（零渲染依赖，两端共用）
+│   │   ├── src/math/          Vec3 / Mat3 / EPSILON
+│   │   ├── src/physics/       body / contact / solver / ccd / predictor / World
+│   │   ├── src/rules/         犯规码 / 球号掩码 / SnookerRules（std-sno）
+│   │   ├── src/data/          球位 / 台面库边 / AI 难度
+│   │   ├── src/ai/            AIController（服务端侧）
+│   │   ├── src/rng.ts         ★ 新增件：种子化 PRNG（替代 15 处 Math.random）
+│   │   ├── src/trace.ts       ★ 新增件：关键帧（联机同步 + 回放格式）
+│   │   └── test/              31 个基线测试（常量 / 数学 / 随机）
+│   ├── protocol/              网络协议：消息定义 + 编解码（两端共用）
+│   ├── server/                Node 服务端：房间 / 权威模拟 / 广播 / LAN 发现
+│   └── client/                浏览器：BabylonJS 渲染 / FPC 相机 / 关键帧播放
+│       ├── src/engine/        Pcol* 材质、hdrTools（非标准 RGBE 解码）
+│       ├── src/view/          GView（纯渲染）、FPC（相机与回合解耦）
+│       ├── src/net/           WebSocket 客户端、TracePlayer
+│       ├── src/input/         击球输入（客户端唯一网络入口）
+│       └── src/assets/        资源 manifest（MD5 三方映射）
+│
+├── docs/                      ★ 项目文档（从这里开始读）
 │   ├── README.md              文档导航
 │   ├── 01-逆向发现摘要.md
 │   ├── 02-资产清单与映射.md
@@ -71,7 +100,7 @@ web-game/
 │   ├── 04-架构与运行时.md
 │   ├── 05-渲染方案.md
 │   ├── 06-物理引擎.md
-│   ├── 07-规则与AI.md
+│   ├── 07-规则与AI.md         §10 是原版未完成部分的改进方向
 │   ├── 08-复刻实施方案.md
 │   ├── 09-风险与待验证项.md
 │   └── 10-CS架构与技术栈.md    ★ 架构决策（CS 化 + 局域网双人对战）
@@ -96,9 +125,30 @@ web-game/
 │   ├── verify_assets.py       资源校验（magic bytes + 实际像素尺寸）
 │   └── reconcile_assets.py    资产落位对账（验证与 docs/02 口径一致）
 │
+├── handover/
+│   └── handoff.md             交接文档
+│
 └── analysis/
     ├── 原始技术分析.md         最初凭观察写的第一版技术分析（部分结论已被修订）
     └── hdr-preview/           4 张 HDR 的可视化预览（Reinhard 色调映射）
+```
+
+> **关于目录结构的一处偏离**：`docs/10` §1.3 原本设计的是 `pcol-cs/packages/...` 这种
+> **再嵌一层**的结构。实际实现改为**扁平布局**——`packages/` 直接放在仓库根。
+> 原因：`assets/`、`reverse/`、`docs/` 都已在仓库根，若再嵌一层，所有相对路径都要加深，
+> 而 `docs/02` 的三方映射与 `tools/*.py` 的校验都依赖现有目录口径。
+> **包名与内部结构完全按 `docs/10` 执行，只有外层目录位置不同。**
+
+## 开发命令
+
+```bash
+pnpm install          # 安装依赖（Node ≥ 22，pnpm ≥ 9）
+pnpm typecheck        # tsc -b（4 个包的引用式构建）
+pnpm test             # vitest（31 个基线测试）
+pnpm lint             # eslint（含内核依赖红线）
+pnpm dev              # Vite 开发服务器（客户端）
+pnpm dev:server       # 服务端（tsx watch）
+pnpm build            # 构建全部包
 ```
 
 ## 阅读顺序建议

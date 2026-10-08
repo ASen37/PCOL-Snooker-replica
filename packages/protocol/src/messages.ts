@@ -1,0 +1,63 @@
+/**
+ * 协议版本。
+ *
+ * ⚠️ 版本协商是必须的（docs/10 §7.1）：LAN 场景下两边版本不同是常见事故，
+ *    `JOIN` 与 `WELCOME` 都带此字段，不匹配直接拒绝。
+ */
+export const PROTOCOL_VERSION = 1;
+
+/** 默认监听端口（HTTP 与 WebSocket 复用同一端口，docs/10 §8.2） */
+export const DEFAULT_PORT = 7777;
+
+/**
+ * 消息操作码。
+ *
+ * ⚠️ 设计要点（docs/10 §7.1）：
+ *    - 本期只实现双人对战所需的消息（R2/R3：不做聊天、观战、房间列表）
+ *    - 但 `CHAT` / `SPECTATE` 以及 A1/A3/A4 规则改进项引入的决策节点
+ *      **先预留 opcode**，这样 M4.5 不必改协议
+ */
+export const Op = {
+  // ---- 服务端 → 客户端 ----
+  WELCOME: 'WELCOME',
+  ROOM_STATE: 'ROOM_STATE',
+  GAME_STATE: 'GAME_STATE',
+  SHOT_RESULT: 'SHOT_RESULT',
+  BALL_IN_HAND: 'BALL_IN_HAND',
+  ERROR: 'ERROR',
+
+  // ---- 客户端 → 服务端 ----
+  JOIN: 'JOIN',
+  SHOT: 'SHOT',
+  PLACE_BALL: 'PLACE_BALL',
+  PING: 'PING',
+
+  // ---- 预留：本期不实现，但先占 opcode ----
+  /** 聊天功能实现前不使用 */
+  CHAT: 'CHAT',
+  /** 观战功能实现前不使用 */
+  SPECTATE: 'SPECTATE',
+  /** A1 改进项：犯规后通知对手做选择 */
+  AWAIT_CHOICE: 'AWAIT_CHOICE',
+  /** A1 改进项：对手的选择（自己打 / 让犯规方再打） */
+  CHOOSE_OPTION: 'CHOOSE_OPTION',
+  /** A4 改进项：提示声明目标彩球颜色 */
+  AWAIT_NOMINATION: 'AWAIT_NOMINATION',
+  /** A4 改进项：声明的颜色 */
+  NOMINATE_COLOR: 'NOMINATE_COLOR',
+  /** A3 改进项：已授予自由球 */
+  FREE_BALL_GRANTED: 'FREE_BALL_GRANTED',
+} as const;
+
+export type OpValue = (typeof Op)[keyof typeof Op];
+
+/** 预留的操作码集合（便于服务端统一拒绝本期未实现的消息） */
+export const RESERVED_OPS: readonly OpValue[] = [
+  Op.CHAT,
+  Op.SPECTATE,
+  Op.AWAIT_CHOICE,
+  Op.CHOOSE_OPTION,
+  Op.AWAIT_NOMINATION,
+  Op.NOMINATE_COLOR,
+  Op.FREE_BALL_GRANTED,
+];

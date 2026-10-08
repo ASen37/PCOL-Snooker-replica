@@ -1,0 +1,21 @@
+{
+  "name": "@pcol/sim-core",
+  "version": "0.0.0",
+  "private": true,
+  "description": "PCOL 物理内核 + 规则 + 数据：零渲染依赖，服务端与客户端共用",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": ["dist"],
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc -b",
+    "clean": "tsc -b --clean"
+  }
+}

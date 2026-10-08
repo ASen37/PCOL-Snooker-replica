@@ -1,0 +1,19 @@
+# 逆向所得的资料：格式由原作者决定，不做格式化
+reverse/
+assets/
+analysis/
+
+# 构建产物与依赖
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+
+# 锁文件（由 pnpm 管理，格式化会破坏校验和）
+pnpm-lock.yaml
+
+# 工具导出的衍生图片
+_hdr*.png
+
+# 交接与文档中的大表格
+handover/

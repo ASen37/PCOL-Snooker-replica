@@ -1,0 +1,7 @@
+packages:
+  - 'packages/*'
+
+# esbuild 需要运行 postinstall 下载平台二进制（Vite / Vitest 依赖它）。
+# pnpm 11 起该配置从 package.json 的 "pnpm" 字段移到了本文件。
+allowBuilds:
+  esbuild: true

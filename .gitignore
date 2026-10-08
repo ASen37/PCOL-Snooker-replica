@@ -15,6 +15,18 @@ out/
 .eslintcache
 .pnpm-store/
 coverage/
+.vitest/
+
+# 测试目录里绝不应出现编译产物（tsc 误编译 test/ 时会产生这些）
+packages/*/test/**/*.js
+packages/*/test/**/*.d.ts
+packages/*/test/**/*.map
+
+# ---------- 本复刻工程特有的中间产物 ----------
+# 服务端抓下的对局 Trace（关键帧）落盘目录
+packages/server/.traces/
+# 客户端本地构建缓存
+packages/client/.cache/
 
 # ---------- Python ----------
 __pycache__/

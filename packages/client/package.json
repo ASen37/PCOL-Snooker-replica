@@ -1,0 +1,21 @@
+{
+  "name": "@pcol/client",
+  "version": "0.0.0",
+  "private": true,
+  "description": "PCOL 复刻工程客户端：BabylonJS 渲染 + FPC 相机 + 关键帧播放",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc -b"
+  },
+  "dependencies": {
+    "@pcol/protocol": "workspace:*",
+    "@pcol/sim-core": "workspace:*",
+    "babylonjs": "^3.2.0"
+  },
+  "devDependencies": {
+    "vite": "^6.0.0"
+  }
+}

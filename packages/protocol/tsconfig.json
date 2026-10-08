@@ -1,0 +1,20 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "./src",
+    "outDir": "./dist",
+
+    /*
+     * 协议包是**同构**的：Node 与浏览器都要用。
+     * 因此 lib 不含 DOM（不用 window/document），
+     * 但也不能用 Node 专有 API。纯数据与纯函数。
+     */
+    "lib": ["ES2022"],
+    "types": [],
+
+    "composite": true,
+    "tsBuildInfoFile": "./dist/.tsbuildinfo"
+  },
+  "include": ["src/**/*.ts"],
+  "exclude": ["dist"]
+}

@@ -1,0 +1,57 @@
+import { EPSILON } from '../../math/eps.js';
+import { Vec3 } from '../../math/Vec3.js';
+import type { BallBody } from '../body/BallBody.js';
+import type { PolyBody } from '../body/PolyBody.js';
+import { Contact } from './Contact.js';
+
+/**
+ * 球-面接触（Sphere-Poly）。
+ *
+ * 来源：docs/06 §4.4
+ */
+export class SPContact extends Contact {
+  override isSS = false;
+
+  /** 接触点相对面法线的缓存（避免每步重算） */
+  readonly faceNormal = new Vec3();
+
+  /**
+   * 用穿透深度与接触点初始化。
+   *
+   * 原文对应 `resetRestingWithPeneCP(penetration, contactPoint)`：
+   * ```js
+   * this._penetration = penetration > -EPSILON ? 0 : penetration;
+   * this.contactPoint.copy(contactPoint);
+   * // 法线从接触点指向球心
+   * this._normal.subVectors(this.bi.position, this.contactPoint);
+   * let d = this._normal.length();
+   * if (d < EPSILON) this._normal.copy(this.bj.normal);
+   * else this._normal.scale(1 / d);
+   * ```
+   *
+   * ⚠️ 注意：`_normal` 是「接触点 → 球心」，而 `bj.normal` 是「面的外法线」，
+   * 两者方向**一致**（都背离台面指向球）。
+   */
+  resetRestingWithPeneCP(ball: BallBody, poly: PolyBody, penetration: number, contactPoint: Vec3): void {
+    this.bi = ball;
+    this.bj = poly;
+    this.idi = ball.uid;
+    this.idj = poly.uid;
+
+    this._penetration = penetration > -EPSILON ? 0 : penetration;
+    this.contactPoint.copy(contactPoint);
+
+    this._normal.subVectors(ball.position, this.contactPoint);
+    const d = this._normal.length();
+    if (d < EPSILON) this._normal.copy(poly.normal);
+    else this._normal.scale(1 / d);
+
+    this.faceNormal.copy(poly.normal);
+    this.updateForceArm();
+  }
+
+  override updateForceArm(): void {
+    this._armLenI = this.bi.radius;
+    this._armI.scaleVector(-this._armLenI, this._normal);
+  }
+}

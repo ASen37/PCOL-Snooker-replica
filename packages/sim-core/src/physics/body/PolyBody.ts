@@ -1,0 +1,109 @@
+import { Vec3 } from '../../math/Vec3.js';
+import { RESTITUTION, GLOBAL } from '../constants.js';
+import { Body } from './Body.js';
+
+/** 碰撞面的边（库边多边形的一条边） */
+export interface Edge {
+  /** 边的两个端点 */
+  v0: Vec3;
+  v1: Vec3;
+  /** 边所在直线在水平面上的法线 */
+  vab: Vec3;
+}
+
+/**
+ * 多面体刚体：库边 / 台面 / 袋口 / 袋道。
+ *
+ * 来源：docs/06 §3.2、docs/03（碰撞网格 JSON 结构）
+ *
+ * 碰撞几何来自 `assets/config/tiger-club-sno-rgb.json`（12 KB），
+ * 分三组：ground（台面 1 面）、side（库边 60 面）、tunnel（袋道 5 面）。
+ * 这些是**平面多边形**，不是网格三角形——所以碰撞检测是「球心到平面距离」，
+ * 而不是逐三角形求交（docs/09 §3.3）。
+ */
+export class PolyBody extends Body {
+  /** 是否台面 */
+  ground = false;
+  /** 是否软库边 */
+  sidesoft = false;
+  /** 是否硬库边 */
+  sidehard = false;
+  /** 是否袋口 */
+  pocket = false;
+  /** 是否袋道 */
+  tunnel = false;
+  /** 是否袋道末端 */
+  end = false;
+
+  /** 面法线 */
+  normal = new Vec3();
+  /** 边列表 */
+  edges: Edge[] = [];
+  /** 各边的法线 */
+  edgeXNormals: Vec3[] = [];
+
+  /** 面中心 */
+  centerPosition = new Vec3();
+
+  /** 平面方程 ax + by + cz + d = 0 的系数 */
+  a = 0;
+  b = 0;
+  c = 0;
+  d = 0;
+
+  /** 包围球中心（快速排斥用） */
+  bCenter: Vec3 | null = null;
+  /** 包围球半径 */
+  bR = 0;
+  /** 包围球半径平方 */
+  bRSq = 0;
+
+  /** 纹理坐标（8 个值 = 4 个顶点） */
+  uv: number[] = [];
+
+  /** AABB 尺寸（懒计算） */
+  size: Vec3 | null = null;
+
+  override updateDerived(): void {
+    /* 多面体是静态体，无需更新 */
+  }
+
+  /** 点到平面的有符号距离（docs/06 §9.2 使用） */
+  distanceFromPointToPlane(p: Readonly<Vec3>): number {
+    return this.a * p.x + this.b * p.y + this.c * p.z + this.d;
+  }
+}
+
+/**
+ * 按特征标记分配弹性系数与摩擦。
+ *
+ * 来源：docs/06 §3.2 `setPolyFrictionAndRestitution`（原文抄录）
+ */
+export function setPolyFrictionAndRestitution(poly: PolyBody, friction = GLOBAL.frictionP): void {
+  poly.friction = friction;
+  if (poly.ground) poly.restitution = RESTITUTION.ground;
+  else if (poly.sidehard) poly.restitution = RESTITUTION.sidehard;
+  else if (poly.sidesoft) poly.restitution = RESTITUTION.sidesoft;
+  else if (poly.tunnel) poly.restitution = RESTITUTION.tunnel;
+  else if (poly.pocket) poly.restitution = RESTITUTION.pocket;
+  else poly.restitution = RESTITUTION.default;
+}
+
+/**
+ * 多面体组：按碰撞组聚合碰撞面，并统一分配摩擦/弹性。
+ *
+ * 来源：docs/06 §10（MeshBody 的 PolyGroup 结构）
+ */
+export class PolyGroup {
+  readonly id: string;
+  readonly polys: PolyBody[] = [];
+
+  constructor(id: string) {
+    this.id = id;
+  }
+
+  add(poly: PolyBody): void {
+    this.polys.push(poly);
+    setPolyFrictionAndRestitution(poly);
+  }
+}

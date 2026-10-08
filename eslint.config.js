@@ -1,0 +1,108 @@
+import js from '@eslint/js';
+import tseslint from 'typescript-eslint';
+
+/**
+ * ESLint 扁平配置。
+ *
+ * ⚠️ 这里最重要的一条是**内核依赖红线**（docs/10 §1.3、§12）：
+ *    `@pcol/sim-core` 必须保持零渲染依赖，否则「物理内核可纯搬运」
+ *    这一最大可行性优势会悄悄消失。
+ *
+ * tsconfig 的 `lib`（不含 DOM）只能挡住 `window`／`document` 这类**全局**用法，
+ * 挡不住 `import ... from 'babylonjs'`。所以红线要用 lint 再兜一层。
+ */
+export default tseslint.config(
+  {
+    ignores: [
+      '**/dist/**',
+      '**/node_modules/**',
+      '**/*.d.ts',
+      'assets/**',
+      'reverse/**',
+      'analysis/**',
+      'docs/**',
+    ],
+  },
+
+  js.configs.recommended,
+  ...tseslint.configs.recommendedTypeChecked,
+
+  {
+    languageOptions: {
+      parserOptions: {
+        /*
+         * 用一个专门的 tsconfig 提供类型信息：它同时覆盖 src、test 与根配置文件，
+         * 避免 "file was not found by the project service" 这类解析错误。
+         * 构建用的 tsconfig 不适合（composite 项目有 rootDir 约束，且不含测试）。
+         */
+        project: ['./tsconfig.eslint.json'],
+        tsconfigRootDir: import.meta.dirname,
+      },
+    },
+    rules: {
+      '@typescript-eslint/consistent-type-imports': ['error', { prefer: 'type-imports' }],
+      '@typescript-eslint/no-unused-vars': [
+        'error',
+        { argsIgnorePattern: '^_', varsIgnorePattern: '^_' },
+      ],
+      // 物理内核对数组下标访问很频繁，non-null 断言是可接受的约定
+      '@typescript-eslint/no-non-null-assertion': 'off',
+      'no-console': 'off',
+    },
+  },
+
+  // ---------------------------------------------------------------- 内核红线
+  {
+    files: ['packages/sim-core/src/**/*.ts'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          patterns: [
+            {
+              group: ['babylonjs', 'babylonjs/*', '@babylonjs/*'],
+              message:
+                'sim-core 必须零渲染依赖（docs/10 §1.3）。渲染相关代码请放 packages/client。',
+            },
+            {
+              group: ['@pcol/client', '@pcol/server', '@pcol/client/*', '@pcol/server/*'],
+              message: 'sim-core 不得反向依赖上层包（docs/10 §1.2 的架构依赖方向）。',
+            },
+            {
+              group: ['node:*', 'fs', 'path', 'http', 'ws'],
+              message: 'sim-core 必须同构（服务端与浏览器都能跑），不得依赖 Node 专有模块。',
+            },
+          ],
+        },
+      ],
+      // 🔴 确定性硬要求（docs/10 §5.3）：内核不得直接使用 Math.random。
+      //    原版有 15 处，集中破坏可回放性。必须走 src/rng.ts 的种子化 RNG。
+      'no-restricted-properties': [
+        'error',
+        {
+          object: 'Math',
+          property: 'random',
+          message:
+            '内核禁止直接使用 Math.random（docs/10 §5.3）：请用 src/rng.ts 的种子化 Rng，否则该杆不可回放。',
+        },
+      ],
+    },
+  },
+
+  // ---------------------------------------------------------------- 测试文件放宽
+  {
+    files: ['**/*.test.ts', '**/*.spec.ts', 'packages/*/test/**/*.ts'],
+    rules: {
+      '@typescript-eslint/no-unsafe-assignment': 'off',
+      '@typescript-eslint/no-unsafe-member-access': 'off',
+    },
+  },
+
+  // ---------------------------------------------------------------- 构建脚本放宽
+  {
+    files: ['**/*.config.ts', '**/*.config.js'],
+    rules: {
+      '@typescript-eslint/no-unsafe-assignment': 'off',
+    },
+  },
+);
