@@ -122,6 +122,25 @@ READ_FAILURE = """
 }
 """
 
+#: 通过调试句柄读取「渲染装配的事实」。
+#:
+#: 这几项光看截图判断不了（比如「材质 pass 有没有真的跑到木框上」），
+#: 而它们恰恰是最容易在重构中静默失效的地方——所以做成自动断言。
+READ_FACTS = """
+() => {
+  const h = globalThis.__pcol;
+  if (!h || !h.view) return null;
+  const v = h.view;
+  return {
+    meshCount: v.meshNames.length,
+    ballCount: v.ballMeshes.length,
+    hasStick: v.stickHandle ? v.stickHandle.mesh !== null : false,
+    beautify: v.beautifyReport,
+    table: v.tableMaterialReport,
+  };
+}
+"""
+
 
 def _check(ok: bool, label: str, detail: str = "") -> bool:
     mark = "✅" if ok else "❌"
@@ -147,6 +166,12 @@ def main() -> int:
         ),
     )
     parser.add_argument("--json", action="store_true", help="只输出 JSON（供脚本消费）")
+    parser.add_argument(
+        "--closeup",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="额外拍一张球堆特写（需要页面暴露 __pcol 调试句柄，仅开发态有）",
+    )
     args = parser.parse_args()
 
     out_dir = Path(args.out)
@@ -215,6 +240,7 @@ def main() -> int:
         page.wait_for_timeout(1500)
 
         failure_box = page.evaluate(READ_FAILURE)
+        facts = page.evaluate(READ_FACTS)
 
         # ---- 截图（判定依据）----
         shot_bytes: bytes | None = None
@@ -231,6 +257,23 @@ def main() -> int:
             )
         else:
             probe = {"error": "screenshot-failed"}
+
+        # ---- 特写截图：把相机移到球堆附近，便于人眼核对球的颜色与球杆姿态 ----
+        closeup_path = out_dir / "render-smoke-closeup.png"
+        closeup_ok = False
+        if args.closeup:
+            try:
+                moved = page.evaluate(
+                    "() => { const h = globalThis.__pcol;"
+                    " if (!h || !h.view) return false;"
+                    " h.view.focusOnBalls(); return true; }"
+                )
+                if moved:
+                    page.wait_for_timeout(600)  # 等几帧，让新机位渲染完
+                    page.locator("#render-canvas").screenshot(path=str(closeup_path))
+                    closeup_ok = True
+            except PWError as exc:
+                print(f"⚠️ 特写截图失败：{exc}")
 
         browser.close()
 
@@ -271,6 +314,29 @@ def main() -> int:
     if failure_box:
         record(False, "页面显示的启动错误", f"{failure_box.get('title')}")
 
+    # ---- 渲染装配的事实（只有开发态能读到）----
+    if facts is None:
+        record(True, "渲染装配事实检查（跳过：生产构建不暴露调试句柄）")
+    else:
+        record(
+            int(facts.get("ballCount", 0)) == 22,
+            "22 个球全部创建",
+            f"实际 {facts.get('ballCount')}",
+        )
+        record(bool(facts.get("hasStick")), "球杆模型已加载")
+        table = facts.get("table") or {}
+        record(
+            bool(table.get("tableInner")) and bool(table.get("frame")) and bool(table.get("gameLightScoped")),
+            "台面 / 木框材质与 GameLight 改造均已生效",
+            f"table={table}",
+        )
+        beautify = facts.get("beautify") or {}
+        record(
+            int(beautify.get("materialsDisabled", 0)) > 0,
+            "场景美化 pass 已关闭烘焙材质的运行时光照",
+            f"处理了 {beautify.get('materialsDisabled')} 个材质",
+        )
+
     # `/ws` 连接失败在 M4b 之前是**预期结果**（没有房间服务）——
     # 它既不是渲染问题也不是资源问题，不该掩盖真正的错误。
     WEBSOCKET_NOISE = ("/ws", "WebSocket connection")
@@ -298,7 +364,9 @@ def main() -> int:
                 {
                     "url": args.url,
                     "screenshot": str(shot),
+                    "closeupScreenshot": str(closeup_path) if closeup_ok else None,
                     "probe": probe,
+                    "facts": facts,
                     "pageFailure": failure_box,
                     "httpErrors": http_errors,
                     "pageErrors": page_errors,
@@ -314,6 +382,11 @@ def main() -> int:
     else:
         print("-" * 68)
         print(f"截图：{shot}")
+        if args.closeup:
+            if closeup_ok:
+                print(f"特写：{closeup_path}")
+            else:
+                print("特写：未生成（页面没有暴露 __pcol 调试句柄，属正常——只有开发态才有）")
         info = [m for m in console_msgs if m["type"] == "info"]
         for m in info[:6]:
             print(f"  · {m['text'][:200]}")

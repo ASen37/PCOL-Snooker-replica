@@ -1,4 +1,4 @@
-﻿/**
+/**
  * BabylonJS 的**唯一引入点**。
  *
  * ## 🔴 为什么走经典 `<script>` 而不是 `import`
@@ -120,4 +120,16 @@ export function createEngine(canvas: HTMLCanvasElement): BabylonNamespace.Engine
 /** 构造 `Vector3`（避免业务代码里到处 `new BABYLON.Vector3`） */
 export function vec3(x: number, y: number, z: number): BabylonNamespace.Vector3 {
   return new BABYLON.Vector3(x, y, z);
+}
+
+/**
+ * 构造 `Color3`。
+ *
+ * ⚠️ `Color3` 与 `Vector3` 数值上长得一样但**类型不通用**：
+ *    `material.diffuseColor` / `specularColor` / `ambientColor` 只接受 `Color3`，
+ *    而 `mesh.position` / `rotation` / `scaling` 只接受 `Vector3`。
+ *    分开两个 helper，免得混用后编译期才发现。
+ */
+export function color3(r: number, g: number, b: number): BabylonNamespace.Color3 {
+  return new BABYLON.Color3(r, g, b);
 }

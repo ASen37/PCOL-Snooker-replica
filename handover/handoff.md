@@ -457,3 +457,85 @@ uv run python tools/smoke_render.py --url http://127.0.0.1:4173/   # 生产产�
 
 每一步之后都跑一次 `uv run python tools/smoke_render.py`，保证画面一直在。
 `docs/05` 是这一阶段的完整参考。
+
+---
+
+# 附三：M1-2a 进度（2026-10 更新）
+
+> M1-2a = **22 个球 + 球杆 + 台面材质**。自定义着色器与 IBL 属于 M1-2b/d。
+
+## 20. 当前进度
+
+| 里程碑 | 状态 | 产出 |
+|---|---|---|
+| M0 环境 | ✅ | 4 包 monorepo |
+| M2 物理内核 | ✅ | 124 个测试 |
+| M1-1 渲染最小可用 | ✅ | 球桌房间 + 自由视角 |
+| **M1-2a 球 / 球杆 / 台面** | ✅ | **22 球 + 球杆 + 台呢绿 + 木框**，渲染自检 11 项全通过（dev 与生产产物） |
+| M1-2b `Pcol*` 材质 | ⬜ 下一步 | `PcolCarpetMaterial` / `PcolDyIBLMaterial` 自定义着色器 |
+| M1-2c 光照探针 | ⬜ | 30 探针球谐插值 |
+| M1-2d 非标准 HDR + IBL | ⬜ | `hdrTools` |
+
+**提交历史**追加：`d2eb568`(M2) → `6cfd732`(README) → `573ed35`(M1-1) → *(本次 M1-2a)*
+
+## 21. 🔴 M1-2a 最重要的发现：台面在场景文件里**没有材质**
+
+| mesh | 材质 |
+|---|---|
+| `TableInner`（台呢） | **（无）** → 运行时挂 `PcolCarpetMaterial` |
+| `Frame`（木框） | **（无）** → 运行时挂 `PcolDyIBLMaterial` |
+| `TableBot`（台身） | `Material.001`（`diffuse=[0,0,0]` 空占位） |
+
+所以 M1-1 看到的「白得发亮的台面」**不是过曝，是材质缺失**（用的 defaultMaterial）。
+
+**台呢的原始数值**（`1.chunk.js` ≈7960，已逐字抄进 `view/tableMaterials.ts`）：
+`diffuseColor = Color3(0.008, 0.07, 0.015)`（台呢绿）、`carpet-tiled` ×30 level 0.8、
+`toneMappingMode = 3`（ACES）。
+
+**另一个反直觉点**：`GameLight` 不是房间环境光，原版把它改造成
+**只照台呢的专用灯**（`includedOnlyMeshes=[TableInner]`、强度 20 → 60、角度 175°）。
+房间完全靠烘焙贴图自发光呈现。
+
+## 22. M1-2a 新增的踩坑
+
+1. **对「没有贴图的材质」设 `disableLighting` 会让物体全黑**。
+   原版能无脑全关，是因为它随后会给台面/木框换成 Pcol 材质；
+   本工程在 M1-2b 之前那两块还是 defaultMaterial，关了光照就全黑。
+   → 规则：只对**带烘焙贴图**的材质关光照。
+2. **`GameLight.intensity = 60` 不能直接照搬到标准材质**：
+   60 是喂给带 ACES 色调映射的 `PcolCarpetMaterial` 的；标准材质的光照项被硬夹到 1，
+   60 倍会**直接饱和成纯白**。过渡版用 1.6，M1-2b 要改回 60。
+3. **按原版把 `GameLight` 限定成只照台呢之后，木框没人照了**（原版靠 HDR 环境反射）。
+   过渡期把木框也纳入那盏弱兜底光。
+4. **`frame-diffuse` 本身是近黑色的深木纹**，所以围栏偏暗是**对的**，不要去「修亮」它。
+5. **自检的取景也有坑**：正对母球后方会把相机放进球杆里（拍出过「只有一根黑杆」的图）；
+   半径太小则母球与球杆出画。现在 `focusOnBalls()` 按「整张台都在画面内」取景。
+
+## 23. 自检工具升级
+
+`tools/smoke_render.py` 现在有 **11 项判据**，并且新增 4 条**自动断言**
+（靠开发态暴露的 `globalThis.__pcol` 调试句柄读取）：
+
+- 22 个球全部创建
+- 球杆模型已加载
+- 台面 / 木框材质与 `GameLight` 改造**均已生效**
+- 场景美化 pass 处理了材质数 > 0
+
+> 「材质 pass 有没有真的跑到木框上」这种事**光看截图判断不了**，
+> 所以必须做成断言。生产构建不暴露调试句柄，这几项会自动跳过。
+
+另：`--closeup`（默认开）会多拍一张**整张球台的特写** `render-smoke-closeup.png`，
+用于人眼核对球色与球杆姿态。
+
+## 24. 下一步（M1-2b 建议）
+
+1. **`PcolCarpetMaterial`**（`PcolMaterialBase.ts` 已留骨架）
+   - 4 通道：`diffuseBaseTexture` / `diffuseOverlayTexture` / `chaoticTexture`（法线扰动）/ `lightmapTexture`（R/G/B 三分量）
+   - 3 种色调映射模式（默认 3 = ACES）
+   - 落地后 `GameLight.intensity` **改回 60**
+   - GLSL 原文在 `reverse/bundles/0.chunk.js`（`PcolCarpetMaterial` 的着色器字符串）
+2. **`PcolDyIBLMaterial`**（球 + 球杆 + 木框）—— 依赖 `PcolHdrCubeTexture`，即 M1-2d
+3. **`PcolLightProbeManager`**（30 探针，配置已在 `docs/05` §1.3 与 bundle 里）
+4. **非标准 HDR 解码**（`tools/decode_hdr.py` 是可用的参考实现）
+
+每步之后跑 `uv run python tools/smoke_render.py`，保证画面一直在、断言不掉。

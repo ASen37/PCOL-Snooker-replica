@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 游戏视图主类。
  *
  * 来源：docs/04 §3.3（`Tt` / GView）、docs/05 §6（渲染管线总览）
@@ -31,6 +31,14 @@ import { CAMERA, PLAY_AREA } from '@pcol/sim-core';
 import { MAIN_SCENE_URL } from '../assets/manifest.js';
 import { BABYLON, createEngine, vec3, type BabylonNS } from '../engine/babylon.js';
 import { loadScene, splitSceneUrl } from '../engine/sceneLoader.js';
+import { createBalls, type BallMeshSet } from './balls.js';
+import { addDynamicFillLight, beautifyScene, type BeautifyReport } from './sceneBeautify.js';
+import {
+  addTableAmbientFill,
+  applyInterimTableMaterials,
+  type TableMaterialReport,
+} from './tableMaterials.js';
+import { loadStick, type StickHandle } from './stick.js';
 
 /** 视图加载状态（docs/04 §4.2 的 `Ct` 状态机） */
 export const ViewState = {
@@ -66,15 +74,15 @@ export interface LaunchOptions {
 /**
  * 游戏视图。
  *
- * ## M1-1 的范围（有意收窄）
+ * ## 分步推进（每步都能用 `tools/smoke_render.py` 自检）
  *
- * 本阶段**只做**「能看见球桌房间 + 能转视角」，用于撞掉两个未实测的假设：
- *
- * 1. `babylonjs@3.2.0`（**UMD only**）在 Vite 下能否正常加载
- * 2. `.babylon` 场景里的**裸名贴图**（`ground-com.jpg`）能否解析到
- *
- * **不做**：`Pcol*` 材质、光照探针、HDR 解码、22 个球、球杆、桌面贴花。
- * 那些是 M1-2，且都以「场景能加载」为前提。
+ * | 步骤 | 内容 | 状态 |
+ * |---|---|---|
+ * | M1-1 | 球桌场景 + 自由视角 | ✅ |
+ * | **M1-2a** | **22 个球 + 球杆** | ✅ |
+ * | M1-2b | `Pcol*` 材质（台呢/木框/球） | ⬜ |
+ * | M1-2c | 光照探针（30 探针球谐插值） | ⬜ |
+ * | M1-2d | 非标准 HDR 解码 + IBL | ⬜ |
  */
 export class GView {
   private state: ViewStateValue = ViewState.NO_SCENE;
@@ -85,6 +93,17 @@ export class GView {
   private engine: BabylonNS.Engine | null = null;
   private scene: BabylonNS.Scene | null = null;
   private camera: BabylonNS.ArcRotateCamera | null = null;
+
+  /** 22 个球的网格（下标与物理世界的 `World.balls` 一一对应） */
+  private balls: BallMeshSet | null = null;
+  private stick: StickHandle | null = null;
+  private fillLight: BabylonNS.HemisphericLight | null = null;
+  private tableFill: BabylonNS.HemisphericLight | null = null;
+
+  /** 场景美化 pass 的结果（自检/调试用） */
+  private beautify: BeautifyReport | null = null;
+  /** 台面/木框过渡材质的结果 */
+  private tableMaterials: TableMaterialReport | null = null;
 
   /** 绑定一次，便于 `dispose()` 摘掉 */
   private readonly onResize = (): void => {
@@ -103,23 +122,45 @@ export class GView {
     return this.playback;
   }
 
-  /** 场景里的网格名（调试/自检用，M1-2 会用来定位 Ground / TableInner 等） */
+  /** 场景里的网格名（调试/自检用） */
   get meshNames(): string[] {
     return this.scene?.meshes.map((m) => m.name) ?? [];
+  }
+
+  /** 22 个球的网格（下标与物理世界一致；供 M4a 的关键帧播放更新位置） */
+  get ballMeshes(): BabylonNS.Mesh[] {
+    return this.balls?.meshes ?? [];
+  }
+
+  /** 球杆句柄 */
+  get stickHandle(): StickHandle | null {
+    return this.stick;
+  }
+
+  /** 台面/木框过渡材质的结果 */
+  get tableMaterialReport(): TableMaterialReport | null {
+    return this.tableMaterials;
+  }
+
+  /** 场景美化 pass 的结果 */
+  get beautifyReport(): BeautifyReport | null {
+    return this.beautify;
   }
 
   /**
    * 启动流程（docs/04 §2 第 4 步）。
    *
-   * ⚠️ 与原版的差异：联机版**不**在本地建物理世界，只加载场景与材质。
+   * ⚠️ 与原版的差异：联机版**不**在本地建物理世界，只加载场景、球与球杆。
    *
    * 步骤：
    * 1. 创建 Engine（canvas）
    * 2. 加载主场景（`MAIN_SCENE_URL`）
    * 3. **自建相机**——实测场景文件里 0 个相机，原版也是运行时代码建的（docs/05 §4）
-   * 4. 状态 → READY
+   * 4. 程序化生成 22 个球（`view/balls.ts`）
+   * 5. 加载球杆模型（`view/stick.ts`）
+   * 6. 状态 → READY
    *
-   * ⚠️ TODO(M1-2)：构建 `Pcol*` 材质、光照探针、程序化生成 22 个球体、加载球杆模型
+   * ⚠️ TODO(M1-2b/c/d)：`Pcol*` 材质、光照探针、非标准 HDR 解码
    */
   async launch(options: LaunchOptions = {}): Promise<void> {
     this.state = ViewState.LOADING;
@@ -131,13 +172,12 @@ export class GView {
 
       // ---- 2. 场景 ----
       this.scene = await loadScene(this.engine, splitSceneUrl(MAIN_SCENE_URL), {
-        onProgress: (r) => options.onProgress?.(0.1 + r * 0.8),
+        onProgress: (r) => options.onProgress?.(0.1 + r * 0.6),
       });
 
-      // 场景自带的灯光是 Blender 导出的普通光源；原版材质是烘焙贴图，
-      // 真正要移植的是 Pcol* 材质（docs/05）。M1-1 先给一点环境光，
-      // 保证「即使贴图全失败也能看出几何轮廓」——黑屏与「没贴图的球桌」
-      // 是两种完全不同的可诊断状态。
+      // 场景自带的灯光是 Blender 导出的普通光源（`GameLight` 是一盏宽角聚光灯）。
+      // ⚠️ 它稍后会被 `applyInterimTableMaterials` **改成只照台面的专用灯**——
+      //    这是原版的做法，房间本身靠烘焙贴图自发光呈现。
       if (this.scene.lights.length === 0) {
         const hemi = new BABYLON.HemisphericLight('pcol-fallback', vec3(0, 1, 0), this.scene);
         hemi.intensity = 0.8;
@@ -145,8 +185,31 @@ export class GView {
 
       // ---- 3. 相机（场景里没有，必须自建）----
       this.camera = this.createOrbitCamera(this.scene);
+      options.onProgress?.(0.7);
 
-      // ---- 4. 渲染循环 ----
+      // ---- 4. 场景美化（关闭烘焙材质的运行时光照、地面 lightmap、袋口）----
+      this.beautify = beautifyScene(this.scene);
+
+      // ---- 5. 台面与木框的过渡材质 + GameLight 改造成专用台面灯 ----
+      //     原版是运行时挂 PcolCarpetMaterial / PcolDyIBLMaterial，
+      //     过渡实现用的是**同一批原版数值**，见 tableMaterials.ts
+      this.tableMaterials = applyInterimTableMaterials(this.scene);
+      this.tableFill = addTableAmbientFill(this.scene);
+
+      // ---- 6. 22 个球（位置数据与物理内核共用同一份 BALL_SET）----
+      this.balls = createBalls(this.scene);
+
+      // ---- 7. 球杆 ----
+      this.stick = await loadStick(this.scene);
+      this.aimStickAtOpeningPose();
+
+      // ---- 8. 动态物体的补光（原版用 IBL，见 addDynamicFillLight 的说明）----
+      const dynamicMeshes: BabylonNS.AbstractMesh[] = [...this.balls.meshes];
+      if (this.stick.mesh) dynamicMeshes.push(this.stick.mesh);
+      this.fillLight = addDynamicFillLight(this.scene, dynamicMeshes);
+      options.onProgress?.(0.9);
+
+      // ---- 9. 渲染循环 ----
       this.engine.runRenderLoop(() => {
         this.scene?.render();
       });
@@ -159,6 +222,57 @@ export class GView {
       this.dispose();
       throw err;
     }
+  }
+
+  /**
+   * 把球杆摆到开球前的姿态。
+   *
+   * 开球时母球朝 +X（红球堆方向）。真实出杆前球杆是**贴着母球后方**的，
+   * 这里就摆成那个「准备好但还没出杆」的样子——M4a 接管瞄准后，
+   * `aimAt()` 会跟着鼠标实时更新。
+   */
+  private aimStickAtOpeningPose(): void {
+    const cue = this.balls?.meshes[0];
+    if (!cue || !this.stick) return;
+
+    const aimDir = vec3(1, 0, 0);
+    this.stick.aimAt(cue.position, aimDir);
+  }
+
+  /**
+   * 移动观察相机（**调试/自检专用**）。
+   *
+   * 存在的理由：`tools/smoke_render.py` 需要在**同一个页面**里从不同距离取景
+   * （远景看整体、特写看球的颜色与球杆姿态）。没有这个入口，
+   * 自检就只能靠「整个画面有没有变黑」这一个粗判据，看不清细节对不对。
+   *
+   * @param target 注视点
+   * @param radius 相机到注视点的距离
+   * @param alpha 水平角（弧度）
+   * @param beta 垂直角（弧度）
+   */
+  setCameraPose(target: BabylonNS.Vector3, radius: number, alpha?: number, beta?: number): void {
+    const cam = this.camera;
+    if (!cam) return;
+    cam.setTarget(target);
+    cam.radius = radius;
+    if (alpha !== undefined) cam.alpha = alpha;
+    if (beta !== undefined) cam.beta = beta;
+  }
+
+  /**
+   * 把相机对准整张球台（自检特写用）。
+   *
+   * ⚠️ 两个都踩过的坑：
+   * 1. **不要正对母球后方**——那里正是球杆占的位置，相机会钻进杆身里
+   *    （拍出过一张「只有一根黑杆」的特写）；
+   * 2. **不要用太小的半径**——半径小了只看得到半张台，母球与球杆会出画。
+   *    这里按「整张台 + 母球 + 红球堆都在画面内」取景。
+   */
+  focusOnBalls(radius = 2.7): void {
+    const target = vec3(PLAY_AREA.position.x, PLAY_AREA.position.y + 0.05, PLAY_AREA.position.z);
+    // 从球台一角斜俯视，一帧里同时看到母球、彩球、红球堆与整根球杆
+    this.setCameraPose(target, radius, Math.PI * 1.25, Math.PI / 3.2);
   }
 
   /**
@@ -220,6 +334,17 @@ export class GView {
   dispose(): void {
     window.removeEventListener('resize', this.onResize);
     this.engine?.stopRenderLoop();
+
+    // 先释放自己造的东西，再释放场景（场景 dispose 会连带清掉挂在它上面的网格）
+    this.fillLight?.dispose();
+    this.fillLight = null;
+    this.tableFill?.dispose();
+    this.tableFill = null;
+    this.stick?.dispose();
+    this.balls?.dispose();
+    this.stick = null;
+    this.balls = null;
+
     this.scene?.dispose();
     this.engine?.dispose();
     this.scene = null;

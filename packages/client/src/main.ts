@@ -145,7 +145,25 @@ async function main(): Promise<void> {
 
   // TODO(M1-2)：Pcol* 材质 + 光照探针 + 22 个球体 + 球杆模型
   // TODO(M4a)：FPC 相机接管（view/fpc.ts 已留好接口）
-  console.info('[pcol] 客户端已启动。', { view });
+
+  /*
+   * 调试句柄。
+   *
+   * `tools/smoke_render.py` 靠它把相机移到特写位置——否则自检只能判断
+   * 「画面有没有变黑」，看不清球的颜色、球杆姿态这类细节对不对。
+   * 只在开发态挂出来，生产构建里不会污染全局。
+   */
+  if (import.meta.env.DEV) {
+    (globalThis as { __pcol?: unknown }).__pcol = { view };
+  }
+
+  console.info('[pcol] 客户端已启动。', {
+    view,
+    ballCount: view.ballMeshes.length,
+    // 材质处理的结果——自检时会打印出来，便于核对哪一步没生效
+    beautify: view.beautifyReport,
+    table: view.tableMaterialReport,
+  });
 }
 
 void main();
