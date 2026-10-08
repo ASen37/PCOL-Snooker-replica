@@ -194,9 +194,8 @@ export class GView {
       //     原版是运行时挂 PcolCarpetMaterial / PcolDyIBLMaterial，
       //     过渡实现用的是**同一批原版数值**，见 tableMaterials.ts
       // 台呢默认走「过渡材质」（观感已知正确）；加 ?carpet=pcol 打开原版自研着色器
-      const usePcolCarpet =
-        import.meta.env.DEV &&
-        new URLSearchParams(location.search).get('carpet') === 'pcol';
+      // 默认走原版着色器；?carpet=interim 切到过渡材质做对比
+      const usePcolCarpet = new URLSearchParams(location.search).get('carpet') !== 'interim';
       const skipTextures = (new URLSearchParams(location.search).get('skip') ?? '')
         .split(',')
         .map((s) => s.trim())

@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 台面与木框材质。
  *
  * ## 状态
@@ -101,7 +101,7 @@ export const OVERLAY_TEXTURE_ENABLED = false;
  * 标准材质则是线性的——同一个 intensity 在两条路径上得到的亮度不同。
  * 两个值都是对着原版基准截图（	ools/.reference/）标定出来的。
  */
-export const PCOL_TABLE_LIGHT_INTENSITY = 5.2;
+export const PCOL_TABLE_LIGHT_INTENSITY = 60;
 
 export interface TableMaterialOptions {
   /**
@@ -159,7 +159,7 @@ export function applyTableMaterials(
 ): TableMaterialReport {
   const report: TableMaterialReport = {
     tableInner: false,
-    carpetPath: options.usePcolCarpetMaterial ? 'pcol' : 'interim',
+    carpetPath: options.usePcolCarpetMaterial === false ? 'interim' : 'pcol',
     frame: false,
     gameLightScoped: false,
     gameLightIntensity: 0,
@@ -169,9 +169,10 @@ export function applyTableMaterials(
 
   // ---------------------------------------------------------------- 台呢
   if (tableInner) {
-    tableInner.material = options.usePcolCarpetMaterial
-      ? createPcolCarpetMaterial(scene, options.skipTextures ?? [])
-      : createInterimCarpetMaterial(scene);
+    tableInner.material =
+      options.usePcolCarpetMaterial === false
+        ? createInterimCarpetMaterial(scene)
+        : createPcolCarpetMaterial(scene, options.skipTextures ?? []);
     report.tableInner = true;
   }
 
@@ -182,9 +183,8 @@ export function applyTableMaterials(
   if (gameLight && tableInner) {
     gameLight.includedOnlyMeshes = [tableInner];
     gameLight.diffuse = color3(1, 1, 1);
-    gameLight.intensity = options.usePcolCarpetMaterial
-      ? PCOL_TABLE_LIGHT_INTENSITY
-      : TABLE_LIGHT_INTENSITY;
+    gameLight.intensity =
+      options.usePcolCarpetMaterial === false ? TABLE_LIGHT_INTENSITY : PCOL_TABLE_LIGHT_INTENSITY;
     gameLight.angle = (175 / 180) * Math.PI;
     gameLight.position.y = 3.6;
     report.gameLightScoped = true;
