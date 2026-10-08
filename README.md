@@ -30,14 +30,18 @@
 
 | 阶段 | 状态 |
 |---|---|
-| 逆向分析 | ✅ 完成（文档 `docs/01`–`07`） |
+| 逆向分析 | ✅ 完成（文档 `docs/01`–`07`；M2 期间又从 bundle 补核出 10 条事实，见 `docs/06` §11） |
 | 资产归集 | ✅ 完成（41/41，`assets/`） |
 | 架构决策 | ✅ 完成（文档 `docs/10`：CS 架构 + 局域网双人对战） |
-| **工程骨架** | ✅ **完成**（4 包 monorepo，`typecheck` / `lint` / 49 个测试全绿） |
-| **物理参数抽离 + 调参台** | ✅ **完成**（`sim-core/src/params.ts` + 独立调参页面） |
-| 物理内核实现 | ⬜ 未开始（M2，见 `docs/06` 完整常量表与算法） |
+| 工程骨架 | ✅ 完成（4 包 monorepo，M0） |
+| 物理参数抽离 + 调参台 | ✅ 完成（`sim-core/src/params.ts` + 独立调参页面） |
+| **物理内核实现** | ✅ **完成**（**M2**：主循环 / 接触检测 / 岛式求解 / CCD / 休眠 / 击球 / 预测器 / 存档，`typecheck` / `lint` / **124** 个测试全绿） |
 | 渲染实现 | ⬜ 未开始（M1，`Pcol*` 材质移植，见 `docs/05`） |
 | 规则 / AI / 联机 | ⬜ 未开始（M3 / M4b / M4.5） |
+
+**已通过的物理验收**（都不需要画面）：22 球位合法 · 静置 2 秒全部休眠且球位逐位不动 ·
+轻推能停 · 满力（9.62 m/s）不穿库边 · **同初始状态 + 同击球参数跑两次逐位一致** ·
+`save()`/`restore()` 逐位还原 · `predict()` 不改变世界状态。
 
 **目标形态**：把原版「纯前端单机」改造为 **CS 架构 + 局域网双人对战**。详见 [docs/10-CS架构与技术栈.md](docs/10-CS架构与技术栈.md)。
 
@@ -89,13 +93,18 @@ web-game/                      ← 仓库根 = pnpm workspace 根
 ├── packages/                  ★ 代码（4 个包）
 │   ├── sim-core/              物理内核 + 规则 + 数据（零渲染依赖，两端共用）
 │   │   ├── src/math/          Vec3 / Mat3 / EPSILON
-│   │   ├── src/physics/       body / contact / solver / ccd / predictor / World
+│   │   ├── src/physics/       body / contact / solver / ccd / predictor / World / setup
+│   │   │   ├── geometry.ts    凸多边形最近点（堵掉「幽灵接触」）
+│   │   │   ├── sleep.ts       休眠能量阈值（原版是动态计算的 NaN）
+│   │   │   ├── ccd/           TOI 数学 + 保守推进规划器（替代原版 TOI 栈）
+│   │   │   └── meshLoader.ts  碰撞网格 JSON → 66 个静态多面体
 │   │   ├── src/rules/         犯规码 / 球号掩码 / SnookerRules（std-sno）
-│   │   ├── src/data/          球位 / 台面库边 / AI 难度
+│   │   ├── src/data/          球位 / 台面库边 / AI 难度 / 球杆规格
 │   │   ├── src/ai/            AIController（服务端侧）
+│   │   ├── src/shot.ts        ★ 新增件：语义击球参数 → strokeVars（服务端重建）
 │   │   ├── src/rng.ts         ★ 新增件：种子化 PRNG（替代 15 处 Math.random）
 │   │   ├── src/trace.ts       ★ 新增件：关键帧（联机同步 + 回放格式）
-│   │   └── test/              31 个基线测试（常量 / 数学 / 随机）
+│   │   └── test/              124 个测试（常量 / 数学 / 随机 / 网格 / 几何 / CCD / 世界）
 │   ├── protocol/              网络协议：消息定义 + 编解码（两端共用）
 │   ├── server/                Node 服务端：房间 / 权威模拟 / 广播 / LAN 发现
 │   └── client/                浏览器：BabylonJS 渲染 / FPC 相机 / 关键帧播放
@@ -157,7 +166,7 @@ web-game/                      ← 仓库根 = pnpm workspace 根
 ```bash
 pnpm install          # 安装依赖（Node ≥ 22，pnpm ≥ 9）
 pnpm typecheck        # tsc -b（4 个包的引用式构建）
-pnpm test             # vitest（49 个基线测试）
+pnpm test             # vitest（124 个测试，含物理确定性与验收判据）
 pnpm lint             # eslint（含内核依赖红线）
 pnpm dev              # Vite 开发服务器（游戏客户端，:5173）
 pnpm dev:server       # 服务端（tsx watch，:7777）
@@ -184,7 +193,7 @@ pnpm build            # 构建全部包
 
 ## 物理参数调参台
 
-物理参数（重力、弹性、摩擦、求解器、预测器、休眠）全部抽离到
+物理参数（重力、弹性、摩擦、求解器、CCD、击球塞杆、预测器、休眠）全部抽离到
 `packages/sim-core/src/params.ts`，并配有一个**独立的本机调试页面**：
 
 ```bash
@@ -196,10 +205,11 @@ pnpm dev:params
 - 改参数**立刻**在页面内的简化沙盒里看到效果（撞墙回弹、停下时间、下沉弧线）
 - 支持导出 / 复制 / 导入 JSON，`localStorage` 自动保存
 - 标注了哪些参数是**刻意偏离真实值**的（重力 `-19`、球-球弹性 `0.985` 等）
+- M2 新增两组可调项：`ccd.*`（防穿透子步细分）与 `shot.spinMaxTangent`（**旋转强度的总开关**）
 
-> ⚠️ 页面里的沙盒是**简化模型**（1 球 + 4 面墙），只用于让参数改动可见，
-> **不能替代手感评估**——那要等 M2 物理实现完成后在游戏里做。
-> 设计说明见 [docs/10 §14](docs/10-CS架构与技术栈.md)。
+> ⚠️ 页面里的沙盒是**简化模型**（1 球 + 4 面墙），只用于让参数改动可见。
+> M2 已完成，但**手感评估仍要等 M1 渲染出来之后**在真实球桌上做——
+> 沙盒里看不出走位与塞杆效果。设计说明见 [docs/10 §14](docs/10-CS架构与技术栈.md)。
 
 ## 阅读顺序建议
 
