@@ -28,11 +28,12 @@
  * ```
  */
 import { CAMERA, PLAY_AREA } from '@pcol/sim-core';
-import { MAIN_SCENE_URL } from '../assets/manifest.js';
+import { hdrUrl, MAIN_SCENE_URL } from '../assets/manifest.js';
 import { BABYLON, createEngine, vec3, type BabylonNS } from '../engine/babylon.js';
+import { PcolLightProbeManager } from '../engine/index.js';
 import { loadScene, splitSceneUrl } from '../engine/sceneLoader.js';
 import { createBalls, type BallMeshSet } from './balls.js';
-import { addDynamicFillLight, beautifyScene, type BeautifyReport } from './sceneBeautify.js';
+import { beautifyScene, type BeautifyReport } from './sceneBeautify.js';
 import { applyTableMaterials, type TableMaterialReport } from './tableMaterials.js';
 import { loadStick, type StickHandle } from './stick.js';
 
@@ -76,9 +77,9 @@ export interface LaunchOptions {
  * |---|---|---|
  * | M1-1 | 球桌场景 + 自由视角 | ✅ |
  * | **M1-2a** | **22 个球 + 球杆** | ✅ |
- * | M1-2b | `Pcol*` 材质（台呢/木框/球） | ⬜ |
- * | M1-2c | 光照探针（30 探针球谐插值） | ⬜ |
- * | M1-2d | 非标准 HDR 解码 + IBL | ⬜ |
+ * | M1-2b | `Pcol*` 材质（台呢/木框/球） | ✅ 台呢 `PcolCarpetMaterial`、木框 PBR+HDR 环境反射已落地 |
+ * | **M1-2c** | **光照探针（30 探针球谐插值）** | ✅ 管理器 + 球/杆接线 |
+ * | **M1-2d** | **非标准 HDR 解码 + IBL** | ✅ 球与球杆用原版 `PcolDyIBLMaterial` |
  */
 export class GView {
   private state: ViewStateValue = ViewState.NO_SCENE;
@@ -93,8 +94,17 @@ export class GView {
   /** 22 个球的网格（下标与物理世界的 `World.balls` 一一对应） */
   private balls: BallMeshSet | null = null;
   private stick: StickHandle | null = null;
-  private fillLight: BabylonNS.HemisphericLight | null = null;
   private tableFill: BabylonNS.HemisphericLight | null = null;
+
+  /**
+   * 光照探针管理器（球与球杆的 IBL 光源，**必须先于这些材质创建**）。
+   *
+   * 原版 `createLightProbeManager(scene)`（`1.chunk.js` ≈9241）：
+   * `new PcolLightProbeManager(scene, manifest["ball-ref-g8.rad"],
+   * [manifest["com-irrd0"], manifest["com-irrd1"]])`——
+   * 配置对象用管理器的默认值 `TCS_GRID`，不传。
+   */
+  private lightProbes: PcolLightProbeManager | null = null;
 
   /** 场景美化 pass 的结果（自检/调试用） */
   private beautify: BeautifyReport | null = null;
@@ -144,6 +154,17 @@ export class GView {
   }
 
   /**
+   * 光照探针管理器（**调试/自检用**）。
+   *
+   * `isReady()` 为 false 时球与球杆的材质都不就绪 → 它们**整个不渲染**。
+   * 所以「球消失了」的第一件事就是看这里（其次看控制台的
+   * `[pcol] PcolHdrCubeTexture 加载失败：…`）。
+   */
+  get lightProbeManager(): PcolLightProbeManager | null {
+    return this.lightProbes;
+  }
+
+  /**
    * 启动流程（docs/04 §2 第 4 步）。
    *
    * ⚠️ 与原版的差异：联机版**不**在本地建物理世界，只加载场景、球与球杆。
@@ -152,11 +173,12 @@ export class GView {
    * 1. 创建 Engine（canvas）
    * 2. 加载主场景（`MAIN_SCENE_URL`）
    * 3. **自建相机**——实测场景文件里 0 个相机，原版也是运行时代码建的（docs/05 §4）
-   * 4. 程序化生成 22 个球（`view/balls.ts`）
-   * 5. 加载球杆模型（`view/stick.ts`）
-   * 6. 状态 → READY
-   *
-   * ⚠️ TODO(M1-2b/c/d)：`Pcol*` 材质、光照探针、非标准 HDR 解码
+   * 4. 场景美化（`beautifyScene`）
+   * 5. 台面 / 木框材质
+   * 6. **光照探针管理器**（`PcolLightProbeManager`）——必须早于球/杆材质
+   * 7. 程序化生成 22 个球（`view/balls.ts`）
+   * 8. 加载球杆模型（`view/stick.ts`）
+   * 9. 状态 → READY
    */
   async launch(options: LaunchOptions = {}): Promise<void> {
     this.state = ViewState.LOADING;
@@ -172,7 +194,7 @@ export class GView {
       });
 
       // 场景自带的灯光是 Blender 导出的普通光源（`GameLight` 是一盏宽角聚光灯）。
-      // ⚠️ 它稍后会被 `applyInterimTableMaterials` **改成只照台面的专用灯**——
+      // ⚠️ 它稍后会被 `applyTableMaterials` **改成只照台面的专用灯**——
       //    这是原版的做法，房间本身靠烘焙贴图自发光呈现。
       if (this.scene.lights.length === 0) {
         const hemi = new BABYLON.HemisphericLight('pcol-fallback', vec3(0, 1, 0), this.scene);
@@ -186,10 +208,9 @@ export class GView {
       // ---- 4. 场景美化（关闭烘焙材质的运行时光照、地面 lightmap、袋口）----
       this.beautify = beautifyScene(this.scene);
 
-      // ---- 5. 台面与木框的过渡材质 + GameLight 改造成专用台面灯 ----
+      // ---- 5. 台面与木框的材质 + GameLight 改造成专用台面灯 ----
       //     原版是运行时挂 PcolCarpetMaterial / PcolDyIBLMaterial，
       //     过渡实现用的是**同一批原版数值**，见 tableMaterials.ts
-      // 台呢默认走「过渡材质」（观感已知正确）；加 ?carpet=pcol 打开原版自研着色器
       // 默认走原版着色器；?carpet=interim 切到过渡材质做对比
       const usePcolCarpet = new URLSearchParams(location.search).get('carpet') !== 'interim';
       const skipTextures = (new URLSearchParams(location.search).get('skip') ?? '')
@@ -201,17 +222,35 @@ export class GView {
         skipTextures,
       });
 
-      // ---- 6. 22 个球（位置数据与物理内核共用同一份 BALL_SET）----
-      this.balls = createBalls(this.scene);
+      // ---- 6. 光照探针管理器（球与球杆的 IBL 光源）----
+      //
+      // 🔴 **必须在建球 / 建球杆材质之前**：两种材质在构造函数里就持有管理器引用，
+      //    之后靠它在 `isReadyForSubMesh` 里轮询贴图加载进度。
+      //
+      // 参数逐字对应原版 `createLightProbeManager`（`1.chunk.js` ≈9241）：
+      // radiance = `ball-ref-g8.rad`，irradiance = `[com-irrd0, com-irrd1]`（两层各一个文件）；
+      // 配置对象不传——管理器默认就是 `lightProbes.TCS_GRID`。
+      //
+      // ⚠️ 30 张探针立方体贴图 + 1 张 radiance 是**异步 + 惰性重试**加载的
+      //    （`PcolHdrCubeTexture.isReady()` 每次调用都会重试），
+      //    就绪之前球/杆材质的 `isReady()` 一直是 false → **不渲染**（不是变黑）。
+      //    若控制台出现 `[pcol] PcolHdrCubeTexture 加载失败：…`，球杆会是「消失」而不是「变暗」。
+      this.lightProbes = new PcolLightProbeManager(this.scene, hdrUrl('ball-ref-g8.rad'), [
+        hdrUrl('com-irrd0'),
+        hdrUrl('com-irrd1'),
+      ]);
 
-      // ---- 7. 球杆 ----
-      this.stick = await loadStick(this.scene);
+      // ---- 7. 22 个球（位置数据与物理内核共用同一份 BALL_SET）----
+      this.balls = createBalls(this.scene, { lightProbeManager: this.lightProbes });
+
+      // ---- 8. 球杆 ----
+      this.stick = await loadStick(this.scene, { lightProbeManager: this.lightProbes });
       this.aimStickAtOpeningPose();
 
-      // ---- 8. 动态物体的补光（原版用 IBL，见 addDynamicFillLight 的说明）----
-      const dynamicMeshes: BabylonNS.AbstractMesh[] = [...this.balls.meshes];
-      if (this.stick.mesh) dynamicMeshes.push(this.stick.mesh);
-      this.fillLight = addDynamicFillLight(this.scene, dynamicMeshes);
+      // 注：M1-2d 之前这里挂过一盏 `addDynamicFillLight` 半球补光（球/杆当时用
+      // StandardMaterial，只吃场景灯光）。现在两者都换成 `PcolDyIBLMaterial`——
+      // 那个材质**不吃任何场景光源**（defines 里没有 LIGHT 系列、着色器也不引用
+      // `vLightData*`），所以补光已经是空转，已移除；球/杆的光照全部来自 IBL 探针。
       options.onProgress?.(0.9);
 
       // ---- 9. 渲染循环 ----
@@ -341,14 +380,16 @@ export class GView {
     this.engine?.stopRenderLoop();
 
     // 先释放自己造的东西，再释放场景（场景 dispose 会连带清掉挂在它上面的网格）
-    this.fillLight?.dispose();
-    this.fillLight = null;
     this.tableFill?.dispose();
     this.tableFill = null;
     this.stick?.dispose();
     this.balls?.dispose();
     this.stick = null;
     this.balls = null;
+    // 🔴 探针管理器持有 31 张 raw cube texture，必须显式释放；
+    //    放在球/杆之后：材质内部在下一次绑定时不再去碰它（`dispose()` 已把引用置 null）。
+    this.lightProbes?.dispose();
+    this.lightProbes = null;
 
     this.scene?.dispose();
     this.engine?.dispose();

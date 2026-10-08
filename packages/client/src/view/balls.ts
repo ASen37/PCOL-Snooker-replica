@@ -28,17 +28,38 @@
  * | 6 粉 | `[0.535055, 0.077231, 0.102762]` | 粉 |
  * | 7 黑 | `[0, 0, 0]` | 黑 |
  *
- * ⚠️ 这些是**线性空间的反射率**（原版材质是 PBR + IBL）。直接当成 sRGB 用会明显偏暗，
- *    所以这里做一次 `linear → sRGB` 转换再交给 `StandardMaterial.diffuseColor`。
+ * 🔴 这些是**线性空间的反射率**，直接喂给 `PcolDyIBLMaterial.diffuseColor`
+ *    （着色器末尾自己 `toGammaSpace`）。**不要再转一次 sRGB**。
  *
- * ## ⚠️ M1-2 第一步的范围
+ * ## 材质：原版 `PcolDyIBLMaterial`（2026-10 接线）
  *
- * 这一步只做**几何 + 纯色外观**，让「球出现在桌上」这个最直观的反馈先到位。
- * 原版的 `PcolDyIBLMaterial`（IBL + AO + 程序化数字贴图）属于后续步骤，
- * 依赖非标准 HDR 解码（`hdrTools`），见 docs/05 §1.2 / §3.1。
+ * 原版 `createBallMaterial(t, e, i, s)`（`1.chunk.js` ≈9175，逐字抄录）：
+ *
+ * ```js
+ * let n = new PcolDyIBLMaterial("ballMat" + t, e, s);
+ * n.reflectivityColor = new Color3(.04, .04, .04);
+ * n.roughness = .1;
+ * n.aoTexture = i.ballAO;                  // 共享贴图，只建一张
+ * n.toneMappingMode = 2;
+ * n.setLodFallOff(1.5, 3, 5, 2);
+ * n.diffuseColor = new Color3(r[0], r[1], r[2]);   // ballColors[t]
+ * n.freeze();
+ * ```
+ *
+ * ⚠️ **材质按「球号」共用**（8 份），不是每颗球一份——原版 `_getBallMaterial(t)`
+ *    就是按球号缓存的（`this._ballMaterials[t]`），名字也确实是 `ballMat<球号>`。
+ *    15 颗红球共用同一份 `ballMat1`。
+ *
+ * ⚠️ 需要 **WebGL2**：球体材质同时用到 `iradSampler0..7`（8）+ `radSampler` + `aoSampler`
+ *    + `environmentBrdfSampler` = **11 个采样器**（见 `PcolDyIBLMaterial` 文件头）。
+ *
+ * 降级路径：不给 `lightProbeManager` 时退回旧的纯色 `StandardMaterial`
+ * （只用于排查「IBL 贴图没就绪 → 球整个不画」这类问题，正常启动不走）。
  */
 import { BALL_SET, parseBallSet, PLAY_AREA } from '@pcol/sim-core';
+import { textureUrl } from '../assets/manifest.js';
 import { BABYLON, color3, vec3, type BabylonNS } from '../engine/babylon.js';
+import { PcolDyIBLMaterial, type PcolLightProbeManager } from '../engine/index.js';
 
 /** 球色表：原版 `ballColors`（**线性空间**），逐字抄录 */
 export const BALL_COLORS_LINEAR: Readonly<Record<number, readonly [number, number, number]>> = {
@@ -78,10 +99,75 @@ export function linearToSrgb(c: number): number {
   return c <= 0.0031308 ? c * 12.92 : 1.055 * Math.pow(c, 1 / 2.4) - 0.055;
 }
 
-/** 取某个球号的显示空间颜色 */
+/** 取某个球号的显示空间颜色（**只给降级路径与调试用**；IBL 路径要线性值） */
 export function ballDisplayColor(number: number): [number, number, number] {
   const lin = BALL_COLORS_LINEAR[number] ?? [0.5, 0.5, 0.5];
   return [linearToSrgb(lin[0]), linearToSrgb(lin[1]), linearToSrgb(lin[2])];
+}
+
+/**
+ * 球共享的贴图（≈ 原版 `sharedTextures`，由 `addSharedTextures` 建一次）。
+ *
+ * 原版：
+ * ```js
+ * t.ballAO = new <自定义贴图类>("ballAO", manifest["ball-ao-new"])
+ * ```
+ * 本工程没有那个自定义类（它是原版给 AO 做的专门封装），用普通 `Texture` 即可。
+ */
+export interface BallSharedTextures {
+  /** 球体环境光遮蔽贴图，名字沿用原版的 `ballAO`；**所有球共用这一张** */
+  readonly ballAO: BabylonNS.BaseTexture;
+}
+
+/**
+ * 建球共享贴图（原版 `addSharedTextures`）。**整个场景只调用一次**，
+ * 由 `createBalls` 内部持有并在 `dispose()` 时释放。
+ */
+export function createBallSharedTextures(scene: BabylonNS.Scene): BallSharedTextures {
+  const ballAO = new BABYLON.Texture(textureUrl('ball-ao-new'), scene);
+  ballAO.name = 'ballAO';
+  return { ballAO };
+}
+
+/**
+ * 建一个球的材质（原版 `createBallMaterial`，参数顺序与之一致：
+ * `(球号, scene, 共享贴图, 光照探针管理器)`）。
+ *
+ * ⚠️ `diffuseColor` 传的是**线性空间**的 `BALL_COLORS_LINEAR`，不要再 `toGammaSpace`——
+ *    着色器最后自己转（见文件头）。
+ */
+export function createBallMaterial(
+  number: number,
+  scene: BabylonNS.Scene,
+  shared: BallSharedTextures,
+  lightProbeManager: PcolLightProbeManager,
+): PcolDyIBLMaterial {
+  const material = new PcolDyIBLMaterial(`ballMat${number}`, scene, lightProbeManager);
+  material.reflectivityColor = color3(0.04, 0.04, 0.04);
+  material.roughness = 0.1;
+  material.aoTexture = shared.ballAO;
+  material.toneMappingMode = 2;
+  material.setLodFallOff(1.5, 3, 5, 2);
+
+  const rgb = BALL_COLORS_LINEAR[number] ?? [0.5, 0.5, 0.5];
+  material.diffuseColor = color3(rgb[0], rgb[1], rgb[2]);
+  material.freeze();
+  return material;
+}
+
+/** 降级材质：没有光照探针管理器时用的纯色标准材质（M1-2a 的旧外观） */
+function createFallbackBallMaterial(
+  number: number,
+  scene: BabylonNS.Scene,
+): BabylonNS.StandardMaterial {
+  const [r, g, b] = ballDisplayColor(number);
+  const material = new BABYLON.StandardMaterial(`ball-mat-${number}`, scene);
+  material.diffuseColor = color3(r, g, b);
+  // 球是抛光树脂：高光紧、颜色偏白
+  material.specularColor = color3(0.9, 0.9, 0.9);
+  material.specularPower = 64;
+  material.ambientColor = color3(0, 0, 0);
+  return material;
 }
 
 export interface BallMeshSet {
@@ -99,6 +185,15 @@ export interface CreateBallsOptions {
   tableY?: number;
   /** 调试：打印每个球的落位 */
   onBallCreated?: (index: number, number_: number, mesh: BabylonNS.Mesh) => void;
+  /**
+   * 光照探针管理器（球与球杆的 IBL 光源）。
+   *
+   * 给了 → 按原版建 `PcolDyIBLMaterial`（PBR + IBL + AO + 色调映射，**需要 WebGL2**）；
+   * 省略/`null` → 退回旧的纯色 `StandardMaterial`。
+   *
+   * ⚠️ 必须在**建球之前**创建好管理器（材质构造时就持有它的引用）。
+   */
+  lightProbeManager?: PcolLightProbeManager | null;
 }
 
 /**
@@ -116,25 +211,26 @@ export function createBalls(
   const tableY = options.tableY ?? PLAY_AREA.position.y;
   const diameter = 2 * radius;
 
+  const lightProbeManager = options.lightProbeManager ?? null;
+  // 原版 `addSharedTextures`：AO 只有一张，所有球共用
+  const shared = lightProbeManager ? createBallSharedTextures(scene) : null;
+
   const meshes: BabylonNS.Mesh[] = [];
   const byNumber = new Map<number, BabylonNS.Mesh>();
-  const materials = new Map<number, BabylonNS.StandardMaterial>();
+  const materials = new Map<number, BabylonNS.Material>();
 
   const placements = parseBallSet(BALL_SET);
 
   for (let i = 0; i < placements.length; i++) {
     const pl = placements[i];
 
-    // 同号的球共用同一个材质（15 个红球只建一份材质）
+    // 同号的球共用同一个材质（15 个红球只建一份——原版 `_getBallMaterial` 同样按球号缓存）
     let material = materials.get(pl.number);
     if (!material) {
-      const [r, g, b] = ballDisplayColor(pl.number);
-      material = new BABYLON.StandardMaterial(`ball-mat-${pl.number}`, scene);
-      material.diffuseColor = color3(r, g, b);
-      // 球是抛光树脂：高光紧、颜色偏白
-      material.specularColor = color3(0.9, 0.9, 0.9);
-      material.specularPower = 64;
-      material.ambientColor = color3(0, 0, 0);
+      material =
+        shared && lightProbeManager
+          ? createBallMaterial(pl.number, scene, shared, lightProbeManager)
+          : createFallbackBallMaterial(pl.number, scene);
       materials.set(pl.number, material);
     }
 
@@ -160,7 +256,10 @@ export function createBalls(
     byNumber,
     dispose(): void {
       for (const m of meshes) m.dispose();
+      // ⚠️ 材质 dispose 默认**不**释放纹理（`forceDisposeTextures` 未传），
+      //    所以共用 AO 贴图必须在这里显式释放一次。
       for (const m of materials.values()) m.dispose();
+      shared?.ballAO.dispose();
       meshes.length = 0;
       materials.clear();
       byNumber.clear();

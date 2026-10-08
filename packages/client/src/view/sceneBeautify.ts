@@ -121,19 +121,28 @@ export function beautifyScene(scene: BabylonNS.Scene): BeautifyReport {
 /**
  * 给**运行时创建的动态物体**（球、球杆）加一盏补光。
  *
- * ## 为什么需要它
+ * ## 🔴 现状：M1-2d 之后**没有调用点了**
+ *
+ * 球与球杆在 M1-2d 已改用原版的 `PcolDyIBLMaterial`（IBL 探针光照），
+ * 那个材质**不吃任何场景光源**，所以这盏补光对它们已经完全没有作用——
+ * `view/gview.ts` 里对它的调用已删除。函数本体保留，用于：
+ *
+ * - WebGL1 / 探针贴图加载失败时的**降级观察**（临时挂上能让画面至少可看）；
+ * - 对照实验：把球/杆换回 `StandardMaterial` 时仍然需要它（见 `balls.ts`
+ *   的 `createFallbackBallMaterial`）。
+ *
+ * ## 它当时解决什么问题
  *
  * 场景里唯一照亮动态物体的是 `GameLight`（正上方的宽角聚光灯）。
  * 只靠它，球被照到的一面很亮、背面**纯黑**——实测每个球都像被切成两半。
  * 真实情况里球是被整个房间的环境光包围的。
  *
  * 原版用 **IBL**（`ball-ref-g8.rad` + `ball-ao-new`）解决这件事，
- * 而那需要非标准 HDR 解码（M1-2d）。在那之前，用一盏
- * **限制在动态物体上的半球光**做等效替代——半球光的「天空色 + 地面色」
- * 正好近似一个均匀环境。
+ * 在那之前用一盏**限制在动态物体上的半球光**做等效替代——半球光的
+ * 「天空色 + 地面色」正好近似一个均匀环境。
  *
  * ⚠️ 必须用 `includedOnlyMeshes` 把范围限死：否则它会连场景一起照亮，
- *    把上一步刚调好的烘焙外观again 冲掉。
+ *    把上一步刚调好的烘焙外观冲掉。
  */
 export function addDynamicFillLight(
   scene: BabylonNS.Scene,
