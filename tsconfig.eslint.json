@@ -4,14 +4,30 @@
     "noEmit": true,
     "composite": false,
     "lib": ["ES2022", "DOM", "DOM.Iterable"],
-    "types": ["node"],
-    "allowJs": true
+    "types": ["node", "vite/client"],
+    "allowJs": true,
+
+    "baseUrl": ".",
+    /*
+     * 让 ESLint 的类型服务直接解析到源码。
+     * 包的 package.json 指向 dist/（那是构建产物，.gitignore 里），
+     * 未构建时 lint 会退化成 "error typed value"。
+     */
+    "paths": {
+      "@pcol/sim-core": ["./packages/sim-core/src/index.ts"],
+      "@pcol/protocol": ["./packages/protocol/src/index.ts"]
+    }
   },
   "include": [
     "packages/*/src/**/*.ts",
     "packages/*/test/**/*.ts",
+    "tools/*.ts",
     "**/*.config.ts",
     "eslint.config.js"
   ],
-  "exclude": ["**/node_modules/**", "**/dist/**"]
+  "exclude": [
+    "**/node_modules/**",
+    "**/dist/**",
+    "tools/.params-editor-out/**"
+  ]
 }

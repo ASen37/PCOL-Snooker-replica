@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>PCOL 物理参数调参台</title>
+    <link rel="stylesheet" href="./params-editor.css" />
+  </head>
+  <body>
+    <!--
+      独立的调参页面：不进游戏 URI、不进游戏构建产物，只在本机启动。
+      启动：pnpm dev:params   →  http://127.0.0.1:5174/params-editor.html
+
+      参数源是 @pcol/sim-core 的活参数（getParams/setParam），
+      导出的 params.default.json 就是交给服务端加载的那份。
+    -->
+    <header class="topbar">
+      <div class="title">
+        <h1>PCOL 物理参数调参台</h1>
+        <span class="sub">独立本机调试工具 · 不进游戏页面</span>
+      </div>
+
+      <div class="toolbar">
+        <span id="dirty-count" class="chip">全部为原版默认值</span>
+        <button id="btn-launch" class="primary">发射</button>
+        <button id="btn-default">恢复默认</button>
+        <button id="btn-export">导出 JSON</button>
+        <button id="btn-copy">复制 JSON</button>
+        <button id="btn-import">导入 JSON</button>
+        <button id="btn-clear-storage" class="ghost">清除本机保存</button>
+        <input id="file" type="file" accept="application/json,.json" hidden />
+      </div>
+    </header>
+
+    <main>
+      <aside class="panel" id="params"></aside>
+
+      <section class="preview">
+        <div class="preview-head">
+          <h2>实时预览</h2>
+          <span id="stats" class="stats"></span>
+        </div>
+
+        <canvas id="preview"></canvas>
+
+        <p class="note">
+          <strong>⚠️ 这是简化沙盒，不是游戏物理引擎。</strong>
+          它用真实的固定步长与参数推进一个「圆球 + 四面墙」的模型，
+          目的是让参数改动<strong>立刻可见</strong>。完整引擎（岛式接触求解、CCD、22 球）
+          在 <code>packages/sim-core</code>，目前仍是骨架（M2 未开工）。
+        </p>
+        <p class="note">
+          <strong>想验证哪几个参数：</strong>
+          <code>restitution.sidehard</code> 改小 → 撞墙后立刻没劲；
+          <code>frictionS</code> 改大 → 球很快停；
+          <code>gravity.y</code> 改小 → 下落变慢、弧线变平；
+          <code>solver.stepSize</code> 改大 → 精度下降、可能穿透。
+        </p>
+      </section>
+    </main>
+
+    <div id="toast" class="toast"></div>
+
+    <script type="module" src="./params-editor.ts"></script>
+  </body>
+</html>

@@ -1,0 +1,13 @@
+{
+  "extends": "../tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "composite": false,
+
+    /* 调参页面跑在浏览器里，且用 Vite 的开发服务器 */
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "types": ["node", "vite/client"]
+  },
+  "include": ["params-editor.ts", "params-demo.ts", "params-editor.vite.config.ts"],
+  "exclude": [".params-editor-out"]
+}

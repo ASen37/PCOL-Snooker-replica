@@ -27,6 +27,10 @@ packages/*/test/**/*.map
 packages/server/.traces/
 # 客户端本地构建缓存
 packages/client/.cache/
+# 调参页面的自检构建产物（本机开发工具，不进版本控制）
+tools/.params-editor-out/
+# 服务端启动时加载的参数覆盖（本机调参结果；基线仍是代码里的 DEFAULT_PARAMS）
+params.json
 
 # ---------- Python ----------
 __pycache__/

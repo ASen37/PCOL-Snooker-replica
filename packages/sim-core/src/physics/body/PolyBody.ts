@@ -1,5 +1,5 @@
 import { Vec3 } from '../../math/Vec3.js';
-import { RESTITUTION, GLOBAL } from '../constants.js';
+import { getParams } from '../../params.js';
 import { Body } from './Body.js';
 
 /** 碰撞面的边（库边多边形的一条边） */
@@ -77,16 +77,19 @@ export class PolyBody extends Body {
 /**
  * 按特征标记分配弹性系数与摩擦。
  *
- * 来源：docs/06 §3.2 `setPolyFrictionAndRestitution`（原文抄录）
+ * 来源：docs/06 §3.2 `setPolyFrictionAndRestitution`（原文逻辑）
+ *
+ * ⚠️ 读的是**活参数** `getParams()`，因此调参页面改弹性系数后立即生效。
  */
-export function setPolyFrictionAndRestitution(poly: PolyBody, friction = GLOBAL.frictionP): void {
-  poly.friction = friction;
-  if (poly.ground) poly.restitution = RESTITUTION.ground;
-  else if (poly.sidehard) poly.restitution = RESTITUTION.sidehard;
-  else if (poly.sidesoft) poly.restitution = RESTITUTION.sidesoft;
-  else if (poly.tunnel) poly.restitution = RESTITUTION.tunnel;
-  else if (poly.pocket) poly.restitution = RESTITUTION.pocket;
-  else poly.restitution = RESTITUTION.default;
+export function setPolyFrictionAndRestitution(poly: PolyBody, friction?: number): void {
+  const p = getParams();
+  poly.friction = friction ?? p.frictionP;
+  if (poly.ground) poly.restitution = p.restitution.ground;
+  else if (poly.sidehard) poly.restitution = p.restitution.sidehard;
+  else if (poly.sidesoft) poly.restitution = p.restitution.sidesoft;
+  else if (poly.tunnel) poly.restitution = p.restitution.tunnel;
+  else if (poly.pocket) poly.restitution = p.restitution.pocket;
+  else poly.restitution = p.restitution.default;
 }
 
 /**

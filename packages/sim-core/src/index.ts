@@ -46,6 +46,7 @@ export * from './physics/index.js';
 export * from './rules/index.js';
 export * from './data/index.js';
 export * from './ai/AIController.js';
+export * from './params.js';
 export * from './rng.js';
 export * from './trace.js';
 

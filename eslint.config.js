@@ -103,6 +103,14 @@ export default tseslint.config(
     files: ['**/*.config.ts', '**/*.config.js'],
     rules: {
       '@typescript-eslint/no-unsafe-assignment': 'off',
+      /*
+       * node:url 的 fileURLToPath 在 typescript-eslint 的 project 服务下
+       * 类型解析不稳定（报 "could not be resolved"），但它是 Vite 配置里
+       * 推导路径的标准做法，且必须是绝对路径。这里对配置文件放行，
+       * 业务代码（packages/**）不受影响。
+       */
+      '@typescript-eslint/no-unsafe-call': 'off',
+      '@typescript-eslint/no-unsafe-argument': 'off',
     },
   },
 );

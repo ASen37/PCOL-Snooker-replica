@@ -1,8 +1,8 @@
 import type { Vec3 } from '../math/Vec3.js';
+import { getParams } from '../params.js';
 import type { BallBody } from './body/BallBody.js';
 import type { PolyBody, PolyGroup } from './body/PolyBody.js';
 import { PendingStack } from './ccd/PendingStack.js';
-import { GLOBAL, PREDICTOR, SOLVER } from './constants.js';
 import { PredictionCtx } from './predictor/PredictionCtx.js';
 import { IslandManager } from './solver/IslandManager.js';
 import { Solver } from './solver/Solver.js';
@@ -56,7 +56,15 @@ export class World {
   private readonly pendingStack = new PendingStack();
   readonly predictionCtx = new PredictionCtx();
 
-  readonly stepSize = SOLVER.stepSize;
+  /**
+   * 固定步长（秒）。
+   *
+   * ⚠️ 用 getter 而不是字段：调参页面可以在运行时改动步长，
+   *    字段会在构造时定格，getter 才能反映「活参数」。
+   */
+  get stepSize(): number {
+    return getParams().solver.stepSize;
+  }
   private accumulator = 0;
 
   /** 上一次步进中「球被唤醒」的次数（调参用，见 docs/08 §2.4 的调试面板指标） */
@@ -70,10 +78,11 @@ export class World {
   /** 物理世界主循环；返回本帧执行的子步数 */
   step(deltaTime: number): number {
     this.accumulator += deltaTime;
+    const { stepSize, maxSteps } = getParams().solver;
     let nSteps = 0;
-    while (this.accumulator >= this.stepSize && nSteps < SOLVER.maxSteps) {
+    while (this.accumulator >= stepSize && nSteps < maxSteps) {
       this.internalStep();
-      this.accumulator -= this.stepSize;
+      this.accumulator -= stepSize;
       nSteps++;
     }
     return nSteps;
@@ -98,7 +107,8 @@ export class World {
   /** 第 1 步：积分速度（重力 + 阻尼 + 摩擦） */
   private integrateVelocity(): void {
     const dt = this.stepSize;
-    const g = GLOBAL.gravity;
+    const g = getParams().gravity;
+    const airDamping = getParams().airAngularDamping;
     for (const ball of this.balls) {
       if (ball.isSleeping) continue;
 
@@ -108,7 +118,7 @@ export class World {
       ball.v.z += g.z * dt;
 
       // 空气阻尼
-      ball.w.scale(GLOBAL.airAngularDamping);
+      ball.w.scale(airDamping);
 
       // 地面摩擦（滚动阻力）
       if (ball.onGround) {
@@ -189,7 +199,7 @@ export class World {
    *    照抄会导致预测一次后永久禁用前处理与出界回调。
    *    正确做法是**用不同变量**保存与恢复（见下方 TODO 注释）。
    */
-  predict(cueBall: BallBody, maxTime = PREDICTOR.maxTime): PredictionCtx {
+  predict(cueBall: BallBody, maxTime = getParams().predictor.maxTime): PredictionCtx {
     void cueBall;
     void maxTime;
     throw new Error('World.predict 尚未实现（M2）');

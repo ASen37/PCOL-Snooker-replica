@@ -88,6 +88,12 @@ export default defineConfig({
   root: fileURLToPath(new URL('.', import.meta.url)),
   publicDir: false,
 
+  /*
+   * ⚠️ 调参页面（tools/params-editor.html）刻意**不**放在这个 Vite 服务下：
+   *    它是独立的本机调试工具，不进游戏 URI、不进游戏构建产物（docs/10 §10.1 O6）。
+   *    它由 packages/client/vite.params.config.ts 单独启动（pnpm dev:params）。
+   */
+
   server: {
     port: 5173,
     fs: {

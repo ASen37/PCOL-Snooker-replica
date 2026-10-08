@@ -11,6 +11,7 @@
   "scripts": {
     "dev": "pnpm --filter @pcol/client dev",
     "dev:server": "pnpm --filter @pcol/server dev",
+    "dev:params": "pnpm --filter @pcol/client exec vite --config vite.params.config.ts",
     "build": "pnpm -r build",
     "typecheck": "tsc -b --pretty",
     "typecheck:clean": "tsc -b --clean",
