@@ -19,3 +19,7 @@ export * from './hdrCube.js';
  */
 export * from './PcolHdrCubeTexture.js';
 export * from './lightProbes.js';
+export * from './probeGrid.js';
+export * from './PcolLightProbeManager.js';
+export * from './materials/PcolDyIBLMaterial.js';
+export * from './shaders/pcolDyIBL.js';
