@@ -59,7 +59,11 @@
 import { BALL_SET, parseBallSet, PLAY_AREA } from '@pcol/sim-core';
 import { textureUrl } from '../assets/manifest.js';
 import { BABYLON, color3, vec3, type BabylonNS } from '../engine/babylon.js';
-import { PcolDyIBLMaterial, type PcolLightProbeManager } from '../engine/index.js';
+import {
+  PcolDyIBLMaterial,
+  PcolHdrCubeTexture,
+  type PcolLightProbeManager,
+} from '../engine/index.js';
 
 /** 球色表：原版 `ballColors`（**线性空间**），逐字抄录 */
 export const BALL_COLORS_LINEAR: Readonly<Record<number, readonly [number, number, number]>> = {
@@ -110,9 +114,18 @@ export function ballDisplayColor(number: number): [number, number, number] {
  *
  * 原版：
  * ```js
- * t.ballAO = new <自定义贴图类>("ballAO", manifest["ball-ao-new"])
+ * t.ballAO = new U(scene, "ballAO", manifest["ball-ao-new"]);   // U = PcolHdrCubeTexture
  * ```
- * 本工程没有那个自定义类（它是原版给 AO 做的专门封装），用普通 `Texture` 即可。
+ *
+ * 🔴 **它必须是立方体贴图，不能是普通 2D 贴图**（这里踩过坑）：
+ * `bccbcdf0859ab8fd3ba7f7adac09c284.png` 是一张 **128×768 的「立方体条带图」**
+ * （6 个 128×128 的面竖直堆叠），不是一张普通的球面 UV 贴图。
+ * 当初用 `new BABYLON.Texture(...)` 建，着色器就走了 2D 分支
+ * （`toLinearSpace(texture2D(aoSampler, vAoUV).rgb).r`），而球面 UV 的 `v ∈ [0,1]`
+ * 会横跨全部 6 块 → **球面上出现 6 条横向明暗条带**（母球最明显；原版没有）。
+ * 换成 `PcolHdrCubeTexture`（`isCube = true`）后，`PcolDyIBLMaterial` 自动置
+ * `AODIRECTUV = 10`，改走 `textureCube(aoSampler, normalW).r`，条带消失。
+ * 详见 `engine/PcolHdrCubeTexture.ts` 的文件头。
  */
 export interface BallSharedTextures {
   /** 球体环境光遮蔽贴图，名字沿用原版的 `ballAO`；**所有球共用这一张** */
@@ -122,10 +135,12 @@ export interface BallSharedTextures {
 /**
  * 建球共享贴图（原版 `addSharedTextures`）。**整个场景只调用一次**，
  * 由 `createBalls` 内部持有并在 `dispose()` 时释放。
+ *
+ * ⚠️ `PcolHdrCubeTexture` 按 URL 缓存解码结果，所以即使被误调用多次也不会重复解码；
+ *    但**语义上仍只建一张**（原版如此），别在每颗球里各建一份。
  */
 export function createBallSharedTextures(scene: BabylonNS.Scene): BallSharedTextures {
-  const ballAO = new BABYLON.Texture(textureUrl('ball-ao-new'), scene);
-  ballAO.name = 'ballAO';
+  const ballAO = new PcolHdrCubeTexture(scene, 'ballAO', textureUrl('ball-ao-new'));
   return { ballAO };
 }
 
