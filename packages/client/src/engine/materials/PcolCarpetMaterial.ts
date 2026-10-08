@@ -344,11 +344,26 @@ export class PcolCarpetMaterial extends BABYLON.PushMaterial {
       ];
       const uniformBuffers = ['Material', 'Scene'];
 
-      // ⚠️ 用**数组形式**：它会按当前 defines 把 LIGHT0/vLightData0/SHADOW* 等
-      //    光照相关 uniform 与 shadow sampler 追加进这两个数组。
-      //    （对象形式在 3.2 的 d.ts 里被标成完整 EffectCreationOptions，需要大量无关字段）
+      // 🔴 **必须用对象形式**。
+      //
+      // 它按当前 defines 把 LIGHT0..N 相关 uniform（vLightData0 / vLightDiffuse0 …）
+      // 与 shadow sampler 追加进 uniformsNames / samplers。
+      // 用数组形式（PrepareUniformsAndSamplersList(uniforms, samplers, …)）时，
+      // 光照 uniform **没有进 effect 的 uniform 列表** → BindLights 里的
+      // setFloat4('vLightData0', …) 静默失效 → 光照完全不生效。
+      //
+      // 症状（实测）：台面灯的 intensity 从 0.6 调到 60 画面**毫无变化**。
+      //
+      // 对象形式在 3.2 的 d.ts 里被标成完整的 EffectCreationOptions（要求大量无关字段），
+      // 所以这里显式断言——运行时它只读 uniformsNames / samplers / defines / maxSimultaneousLights。
       BABYLON.MaterialHelper.PrepareUniformsAndSamplersList(
-        uniforms,
+        {
+          uniformsNames: uniforms,
+          uniformBuffersNames: uniformBuffers,
+          samplers,
+          defines,
+          maxSimultaneousLights: this._maxSimultaneousLights,
+        } as unknown as BabylonNS.EffectCreationOptions,
         samplers,
         defines,
         this._maxSimultaneousLights,

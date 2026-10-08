@@ -197,8 +197,13 @@ export class GView {
       const usePcolCarpet =
         import.meta.env.DEV &&
         new URLSearchParams(location.search).get('carpet') === 'pcol';
+      const skipTextures = (new URLSearchParams(location.search).get('skip') ?? '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
       this.tableMaterials = applyTableMaterials(this.scene, {
         usePcolCarpetMaterial: usePcolCarpet,
+        skipTextures,
       });
       this.tableFill = addFrameFallbackLight(this.scene);
 

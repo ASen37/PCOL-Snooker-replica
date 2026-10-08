@@ -1,4 +1,4 @@
-/**
+﻿/**
  * 台面与木框材质。
  *
  * ## 状态
@@ -83,7 +83,25 @@ export const CARPET_TILE_SCALE = 30;
  *
  * ⚠️ 将来升级 Babylon 到 7/8 时这个值需要**重新标定**（4.x 之后光照单位调整过）。
  */
-export const TABLE_LIGHT_INTENSITY = 0.6;
+export const TABLE_LIGHT_INTENSITY = 1.7;
+
+/**
+ * 是否给台呢挂 carpet-overlay 贴图。
+ *
+ * 🔴 实测**必须为 false**，否则台呢会变成纯绿 + 过曝（消融实验见下方说明）。
+ *    保留这个常量是为了将来查清机制后能一行打开。
+ */
+export const OVERLAY_TEXTURE_ENABLED = false;
+
+/**
+ * **原版着色器路径**的台面灯强度。
+ *
+ * 与过渡路径分开，因为两条路径的响应曲线不同：
+ * PcolCarpetMaterial 末尾有 **ACES 色调映射**（会压高光），
+ * 标准材质则是线性的——同一个 intensity 在两条路径上得到的亮度不同。
+ * 两个值都是对着原版基准截图（	ools/.reference/）标定出来的。
+ */
+export const PCOL_TABLE_LIGHT_INTENSITY = 5.2;
 
 export interface TableMaterialOptions {
   /**
@@ -112,6 +130,8 @@ export interface TableMaterialOptions {
    * 运行时加 `?carpet=pcol` 可打开这条路径观察。
    */
   usePcolCarpetMaterial?: boolean;
+  /** 调试：跳过的台呢贴图通道（消融用） */
+  skipTextures?: readonly string[];
 }
 
 export interface TableMaterialReport {
@@ -150,7 +170,7 @@ export function applyTableMaterials(
   // ---------------------------------------------------------------- 台呢
   if (tableInner) {
     tableInner.material = options.usePcolCarpetMaterial
-      ? createPcolCarpetMaterial(scene)
+      ? createPcolCarpetMaterial(scene, options.skipTextures ?? [])
       : createInterimCarpetMaterial(scene);
     report.tableInner = true;
   }
@@ -162,7 +182,9 @@ export function applyTableMaterials(
   if (gameLight && tableInner) {
     gameLight.includedOnlyMeshes = [tableInner];
     gameLight.diffuse = color3(1, 1, 1);
-    gameLight.intensity = TABLE_LIGHT_INTENSITY;
+    gameLight.intensity = options.usePcolCarpetMaterial
+      ? PCOL_TABLE_LIGHT_INTENSITY
+      : TABLE_LIGHT_INTENSITY;
     gameLight.angle = (175 / 180) * Math.PI;
     gameLight.position.y = 3.6;
     report.gameLightScoped = true;
@@ -185,7 +207,11 @@ export function applyTableMaterials(
  * ⚠️ 当前观感与原版基准截图不一致（见 `TableMaterialOptions` 的说明），
  *    所以默认不启用；运行时加 `?carpet=pcol` 可以打开观察。
  */
-export function createPcolCarpetMaterial(scene: BabylonNS.Scene): PcolCarpetMaterial {
+export function createPcolCarpetMaterial(
+  scene: BabylonNS.Scene,
+  /** 调试：要跳过的贴图通道（消融用），如 ['overlay','lightmap'] */
+  skip: readonly string[] = [],
+): PcolCarpetMaterial {
   // chaotic：法线扰动。原版 level = 0.6（它同时是法线强度旋钮）
   const chaotic = new BABYLON.Texture(textureUrl('carpet-normal'), scene);
   chaotic.uScale = CARPET_TILE_SCALE;
@@ -207,10 +233,19 @@ export function createPcolCarpetMaterial(scene: BabylonNS.Scene): PcolCarpetMate
   const mat = new PcolCarpetMaterial('TableInnerMat', scene);
   mat.diffuseColor = color3(...CARPET_DIFFUSE_LINEAR);
   mat.reflectivityColor = color3(...CARPET_REFLECTIVITY_LINEAR);
-  mat.chaoticTexture = chaotic;
-  mat.diffuseBaseTexture = diffuseBase;
-  mat.diffuseOverlayTexture = overlay;
-  mat.lightmapTexture = lightmap;
+  // 消融开关：?skip=overlay,lightmap 可以逐个关掉通道定位问题
+  if (!skip.includes('chaotic')) mat.chaoticTexture = chaotic;
+  if (!skip.includes('diffuseBase')) mat.diffuseBaseTexture = diffuseBase;
+  // 🔴 实测结论（消融实验，见 docs/10 §18）：**挂上 overlay 会让台呢变成纯绿**
+  //    ?carpet=pcol              → 台呢 RGB(1.2, 216.6, 1.1)  ← 纯绿、过曝
+  //    ?carpet=pcol&skip=overlay → 台呢 RGB(6.2,  25.6, 9.5)  ← 正常
+  //
+  //    而 overlay 贴图本身实测 alpha 均值只有 0.2/255、零个不透明像素，
+  //    按着色器语义（mix(albedo, overlay.rgb, alpha×level)）它**不该有影响**。
+  //    机制尚未查清（怀疑与 Babylon 3.2 的 PNG alpha 上传/预乘处理有关），
+  //    但现象可复现且方向明确：**先不挂**，等 M1-2b-2 之后再回头查。
+  if (!skip.includes('overlay') && OVERLAY_TEXTURE_ENABLED) mat.diffuseOverlayTexture = overlay;
+  if (!skip.includes('lightmap')) mat.lightmapTexture = lightmap;
   mat.toneMappingMode = CARPET_TONE_MAPPING_MODE;
   return mat;
 }
@@ -284,9 +319,9 @@ export function addFrameFallbackLight(
   if (!frame) return null;
 
   const fill = new BABYLON.HemisphericLight('pcol-frame-fill', vec3(0, 1, 0), scene);
-  fill.intensity = 1.1;
-  fill.diffuse = color3(0.9, 0.9, 0.85);
-  fill.groundColor = color3(0.08, 0.09, 0.08);
+  fill.intensity = 0.85;
+  fill.diffuse = color3(1.0, 1.0, 1.0);
+  fill.groundColor = color3(0.12, 0.13, 0.16);
   fill.specular = color3(0.05, 0.05, 0.05);
   fill.includedOnlyMeshes = [frame];
   return fill;
