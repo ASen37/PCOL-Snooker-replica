@@ -53,5 +53,8 @@ export class SPContact extends Contact {
   override updateForceArm(): void {
     this._armLenI = this.bi.radius;
     this._armI.scaleVector(-this._armLenI, this._normal);
+    // 球-面：多面体是**静态**的（invMass=0、invInertiaScalar=0），力臂恒为零向量。
+    // 因此库边不会「被撞动」，球也不会因为撞库边而获得旋转以外的异常力矩。
+    this._armJ.set(0, 0, 0);
   }
 }

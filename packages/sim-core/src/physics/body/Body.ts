@@ -28,6 +28,15 @@ export abstract class Body {
   invMass = 1;
   readonly invInertia = new Mat3();
 
+  /**
+   * 逆转动惯量的**标量**形式。
+   *
+   * 球体各向同性，`I = 2/5 · m · r²`，所以 `I⁻¹` 是标量，
+   * 求解器不必做矩阵运算。多面体（静态）恒为 0。
+   * `invInertia` 矩阵保留是给未来非球形刚体用的。
+   */
+  invInertiaScalar = 0;
+
   restitution = 0;
   friction = 0;
 

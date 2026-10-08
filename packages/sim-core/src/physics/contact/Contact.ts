@@ -1,4 +1,3 @@
-import { EPSILON } from '../../math/eps.js';
 import { Vec3 } from '../../math/Vec3.js';
 import type { BallBody } from '../body/BallBody.js';
 import type { Body } from '../body/Body.js';
@@ -46,7 +45,11 @@ export abstract class Contact {
 
   /** 力臂：从物体中心指向接触点 */
   protected readonly _armI = new Vec3();
+  protected readonly _armJ = new Vec3();
   protected _armLenI = 0;
+
+  /** 复用临时向量（避免每步分配，见 docs/10 §3.3） */
+  private readonly _tmpVelJ = new Vec3();
 
   /** 相对速度缓存（世界空间） */
   protected readonly relativeVelW = new Vec3();
@@ -63,6 +66,26 @@ export abstract class Contact {
     return this._penetration;
   }
 
+  /** 接触点 */
+  get point(): Readonly<Vec3> {
+    return this.contactPoint;
+  }
+
+  /** 球体力臂（球心 → 接触点） */
+  get armI(): Readonly<Vec3> {
+    return this._armI;
+  }
+
+  /**
+   * 另一侧物体的力臂。
+   *
+   * - 球-球：两球都有力臂（可转动）
+   * - 球-面：**多面体是静态的**，力臂恒为 (0,0,0) 且逆惯量为 0
+   */
+  get armJ(): Readonly<Vec3> {
+    return this._armJ;
+  }
+
   /** 接近速度：< 0 表示正在接近（docs/06 §5.4 `getCloseSpeed`） */
   getCloseSpeed(): number {
     return this._closeSpeed;
@@ -72,13 +95,23 @@ export abstract class Contact {
   abstract updateForceArm(): void;
 
   /**
-   * 更新相对速度与接近速度。
+   * 更新相对速度与接近速度（**含角速度项**）。
    *
-   * 来源：docs/06 §5.4 `solveContact` 第 1 步。
-   * TODO(M2)：补上角速度项（球体旋转会改变接触点的相对速度）。
+   * `v_rel = (vi + wi × ri) − (vj + wj × rj)`
+   *
+   * ⚠️ 必须带角速度项，否则球永远不会「转起来」——
+   *    塞杆（side/top spin）的效果会完全丢失（docs/06 §5.4 第 1 步）。
    */
   updateRelVelocity(): void {
-    this.relativeVelW.subVectors(this.bi.v, this.bj.v);
+    const bi = this.bi;
+    const bj = this.bj;
+
+    // vi + wi × ri
+    this.relativeVelW.crossVectors(bi.w, this._armI).add(bi.v);
+    // 减去 (vj + wj × rj)
+    this._tmpVelJ.crossVectors(bj.w, this._armJ).add(bj.v);
+    this.relativeVelW.sub(this._tmpVelJ);
+
     this.relDirtyReset();
     this._closeSpeed = this.relativeVelW.dot(this._normal);
   }
@@ -86,15 +119,5 @@ export abstract class Contact {
   protected relDirtyReset(): void {
     this.vChangedCountI = this.bi.vChangedCount;
     this.relVelDirty = false;
-  }
-
-  /** 穿透分离（docs/06 §5.4 `_solvePene`） */
-  solvePenetration(): void {
-    if (this._penetration <= -EPSILON) return;
-    const totalInvMass = this.bi.invMass + this.bj.invMass;
-    if (totalInvMass <= 0) return;
-    const correction = this._penetration / totalInvMass;
-    this.bi.position.addScaled(this._normal, correction * this.bi.invMass);
-    this.bj.position.addScaled(this._normal, -correction * this.bj.invMass);
   }
 }

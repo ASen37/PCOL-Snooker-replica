@@ -9,6 +9,9 @@ import { Contact } from './Contact.js';
 export class SSContact extends Contact {
   override isSS = true;
 
+  /** 球-球接触的两侧都是球，因此收窄类型（基类里 bj 是通用 Body） */
+  declare bj: BallBody;
+
   /**
    * 用两个球初始化法线、穿透深度与接触点。
    *
@@ -44,7 +47,9 @@ export class SSContact extends Contact {
   }
 
   override updateForceArm(): void {
+    // 球-球：**两侧都有力臂**，所以两球都会获得旋转
     this._armLenI = this.bi.radius;
     this._armI.scaleVector(-this._armLenI, this._normal);
+    this._armJ.scaleVector(this.bj.radius, this._normal);
   }
 }
