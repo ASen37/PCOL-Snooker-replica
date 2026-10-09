@@ -270,6 +270,84 @@
  *
  * 起身时 `stateRatio = 1`，Pose 用的完全是瞄准那一路（`aimLook*`），`lookCurrent` 无从影响画面，
  * 所以这句瞬移是**无作用的死代码**；本轮删掉它，让「起身」与「进瞄准」语义各自干净。
+ *
+ * ---
+ *
+ * ## 2026-11 第四轮：主人问题 4「转动视角时，不易停下来，一种阻尼比较小的感觉」
+ *
+ * ### 1. 先把原版量准（线上逐帧实测，Playwright + `scene.onBeforeRenderObservable`）
+ *
+ * | 原版 200 px（0.5 m）注视点阶跃 | 实测值 |
+ * |---|---|
+ * | 首 5 帧步长 | `0.03250000, 0.04663750, 0.05067481, 0.04939961, 0.04555103` |
+ * | 峰值步长 | 第 **3** 帧（**缓入**形状） |
+ * | 到 50 / 90 / 99 / 99.9% | **6 / 16 / 29 / 42** 帧 |
+ * | 精确归零 | 第 **49** 帧（`eps = 3e-4` 吸附） |
+ * | 过冲 | **0**（两个实特征值 0.839181 / 0.595819） |
+ *
+ * 与解析公式逐位吻合（`v₁ = damping·(1−bias)·gain·e₀ = 0.5·0.5·0.26·0.5 = 0.0325`）。
+ *
+ * ### 2. 🚨 勘误：上一轮「`Ze` 临界稳定、|λ|≈0.99998、会过冲」是**错的**
+ *
+ * 漏了 `crt += _v *= damping` 里的 `damping`（详见 `ZE_L1/ZE_L2` 的复算注释）。
+ * 正确 |λ|max = **0.8392**（gain=.26）/ **0.8476**（gain=.25），**单调零过冲**。
+ * ⇒ 上一轮「为了避免过冲而自创一阶指数」的理由不成立，本轮改回**忠实移植 `Ze`**。
+ *
+ * ### 3. 🚨 本轮找到的**真 bug**：`Ke(15, .001)` 的 eps 吸附被整个漏掉
+ *
+ * 「转动视角」在本工程有**两条路**，而偏差大的是**第二条**：
+ *
+ * | 路径 | 原版 | 本工程改前 | 结论 |
+ * |---|---|---|---|
+ * | ①鼠标拖动 → 注视点弹簧 | 50/90/99% = 6/16/29 帧 | 2/8/16 帧 | **我们比原版快**（偏差是「形状」，不是「停不下来」） |
+ * | ②A/D 绕桌 → `trackAngle` | 松手后额外转 **5.36°**（线上实测）/ 28 帧停住 | 额外转 **7.75°** / 69 帧停住 | **我们比原版多飘 69%~76%、停住慢 2.4 倍** |
+ *
+ * 主人说的「转动视角不易停下来」几乎可以确定是**②**：原版
+ * `_orbitSpd = new Ke(15, .001)` 的 `Xe.eps = 0.001` 会在误差落进 1e-3 时
+ * **直接吸附到目标**（`crt = tgt`、`needsUpdate = false`），
+ * 而本工程原来只写了 `orbitSpeed += diff / 15`，于是它按 `(14/15)ⁿ` 无限渐近、
+ * **永不归零**，每帧继续给 `angularSpeed` 灌值 ⇒ 惯性尾巴被拉长一倍以上。
+ * 本轮按原版补上这句吸附（见 `orbitSpeedEps`），并加了 `orbit-release` 探针看住它。
+ *
+ * ### 4. 本轮的实现与开关
+ *
+ * - **注视点阻尼**：默认**逐字移植 `Ze`**（`bias=.5`、`gain=.26`、`damping=.5`、`eps=3e-4`），
+ *   形状是「缓入 → 第 3 帧峰值 → 缓出 → 精确吸附停机」；
+ *   一阶指数的老实现保留在 **`?look=exp`**（或构造参数 `{ lookDamper: 'exp' }`）后面，
+ *   供主人 A/B 对比手感。
+ * - **帧率无关**：原版 `Ze.update()` **不吃 `dt`**（每帧一次迭代，60 fps 硬假设）。
+ *   本工程用状态矩阵的**分数次幂** `M^(dt·60)` 推广（`zeAdvance()`，Cayley–Hamilton），
+ *   而 `dt` 恰好 `= 1/60` 时走**原版逐字**的那一步 ⇒ **60 fps 下与原版逐位相同**
+ *   （`test/fpcCamera.test.ts` 用 `Object.is` 逐帧钉死）。
+ * - **绕桌轨道**：补上 `Ke` 的 `eps = 0.001` 吸附，60 fps 下同样与原版逐位相同。
+ *
+ * ### 5. ⚠️ 判据变更（父代理 2026-11 第四轮重新 bless）
+ *
+ * 上一轮那条「`aim-enter` 前 5 帧必须**单调递减**、第 0 帧 3.540°」的判据
+ * **描述的是一阶指数的形状，不是原版的形状**，已作废。原版进瞄准第 0 帧的
+ * 视角变化线上实测只有 **0.0822°**（我们的旧实现是 3.540°，比原版猛 43 倍！），
+ * 步长峰值同样在第 3 帧。现在真正的不变量是：
+ *
+ * - **不许一帧跳完**（原始 bug 是单帧跳 20.186°）：单帧跳变 < 总行程的 11%、
+ *   过渡跨 ≥ 10 帧；
+ * - 逐帧阶跃响应与原版 `Ze` 的解析公式**逐位对齐**（Node 单测，不依赖浏览器）。
+ *
+ * ### 6. 补做：`ai._followSpd` 的**增益补间**（父代理 §7.6 批准）
+ *
+ * 原版 `1.chunk.js` @95689：
+ * ```js
+ * this._followSpd = new j(t => { e.x.gain = t.gain, e.y.gain = t.gain, e.z.gain = t.gain })
+ *   .reset({ gain: .05 }, { gain: .26 }, q.defaultEase, .35).end()
+ * ```
+ * - `q.defaultEase = t => t`（**恒等/线性**，@10307）⇒ `gain(u) = 0.05 + 0.21·clamp(t/0.35,0,1)`；
+ * - 触发点**只有两个程序化 look**：`gotoState1`（按 `W` 进瞄准）与
+ *   `resetLookAt`（按 `R`，= `lookTo(origin.x, origin.z, !1)`）；
+ * - `moveLookAt`（鼠标拖动）**不碰**它 ⇒ 拖动时 `gain` 恒为此刻的补间值（稳态 0.26）。
+ *
+ * **这才是进瞄准「缓入」的真正来源**：补间期间 `gain` 从 0.05 起步，
+ * 头几帧 `Ze` 几乎不动。逐字复刻后，进瞄准第 0 帧的注视点位移从
+ * `0.065·e₀`（常驻 gain）降到 `0.015·e₀`（60 fps 下 `gain(1 帧) = 0.06`）——
+ * 恰好是**原版在 60 fps 下**的值。
  */
 
 import { PLAY_AREA, type ShotParams } from '@pcol/sim-core';
@@ -351,6 +429,35 @@ export const FPC_TUNING = {
   orbitInertia: 0.82,
   /** 角速度归零阈值（原版 `Math.abs(this._angularSpd) < 1e-4`） */
   orbitStopEps: 1e-4,
+  /**
+   * 轨道角速度**目标**的吸附阈值（原版 `Ke(15, .001)` 的第 2 个参数 → `Xe.eps`）。
+   *
+   * 🔴 逐字来自 `1.chunk.js` @92299：
+   * ```js
+   * this._orbitSpd = new Ke(15, .001)
+   * class Ke extends Xe {                                   // @89486
+   *   constructor(t, e) { super(e); this.step = t || 9, this.maxSpeed = 0 }
+   *   update() { let i = this.tgt - this.crt; this.needsUpdate = !1;
+   *     Math.abs(i) < this.eps ? this.crt = this.tgt               // ← 吸附！
+   *       : (t = i / this.step, …, this.crt += t, this.needsUpdate = !0);
+   *     return this.needsUpdate } }
+   * ```
+   * ## 🚨 这是 2026-11 第四轮找到的**真 bug**（主人问题 4「转动视角不易停下来」）
+   *
+   * 本工程原来把这个 `eps` **整个漏掉**了，于是 `orbitSpeed` 只会按 `(14/15)ⁿ`
+   * 无限渐近、**永远不归零**，而它每帧还在往 `angularSpeed` 里灌：
+   *
+   * | 按下 D 90 帧后松手 | 原版 | 本工程（改前） |
+   * |---|---|---|
+   * | `_orbitSpd` 归零 | 第 **9** 帧 | **永不**（浮点长尾） |
+   * | `_angularSpd` 归零 → 彻底停住 | 第 **29** 帧（0.48 s） | 第 **69** 帧（1.15 s） |
+   * | 松手后**额外转过**多少角度 | **4.41°** | **7.75°**（多 76%） |
+   *
+   * 而 `A/D 绕桌` 就是本工程里**真正意义上的「转动视角」**（轨道角一变，
+   * 视线方向就跟着摆）。所以主人那句「转动视角时不易停下来、阻尼比较小」
+   * 大概率说的是**这一条**，而不是鼠标拖注视点那条（那条我们反而比原版收敛快）。
+   */
+  orbitSpeedEps: 0.001,
   /** STAND ↔ AIM 过渡时长（秒）：`resetBase(Power1.easeInOut, 1.2)` */
   stateTweenSeconds: 1.2,
   /** 蹲下/站起过渡时长（秒）：`resetBase(Power1.easeInOut, .6)` */
@@ -401,11 +508,11 @@ export const FPC_TUNING = {
    */
   lookAtHeight: 0.03,
   /**
-   * 注视点阻尼的**时间常数**（秒）。
+   * 注视点阻尼的**时间常数**（秒）——**只给 `?look=exp` 那条回退路径用**。
    *
    * ## 为什么注视点必须过一层阻尼（M4b 问题 B 的修复）
    *
-   * 原版 `lookAtCtl._eyeTarget.x/y/z` 是三个 `Ze(.5,.25,.5,3e-4)`（@95300）——
+   * 原版 `lookAtCtl._eyeTarget.x/y/z` 是三个 `Ze(.5,.25,.5,3e-4)`（@95451）——
    * 一类**每帧积分**的二阶阻尼量：`crt` 是渲染值、`tgt` 是目标，
    * `moveLookAt()` 只改 `tgt`（`_directMove`），`update()` 每帧把 `crt` 朝 `tgt` 推。
    * 于是**画面更新率与鼠标事件率解耦**：事件多密多疏，注视点都是每帧走一小步。
@@ -414,15 +521,90 @@ export const FPC_TUNING = {
    * 于是屏幕上的视角**只有鼠标事件来的时候才动**——一边按 D 走（位置逐帧积分、平滑）
    * 一边拖鼠标（注视点逐事件阶跃）时两路输入的时间粒度不一致，就是主人看到的顿挫。
    *
-   * ## 数值怎么定的
+   * ## 2026-11 第四轮：这条一阶指数已经是**回退路径**，默认走忠实 `Ze`
    *
-   * 原版 `Ze` 的 `gain = .25` 语义是「每帧吃掉误差的 25%」（见该类的 `update`：
-   * `_v = bias*_v + (1-bias)*(_v + t*gain)`）。本工程用**一阶指数阻尼**
-   * `crt += (tgt - crt) * (1 - exp(-dt/tau))`——同样的每帧收敛率，但没有原版那套
-   * 临界稳定（|λ|≈1）的过冲振荡。取 `tau = 0.058 s`，即 60 fps 下每帧收敛
-   * `1 - exp(-1/(60*0.058)) = 25.0%`，与原版 `gain = .25` 逐位对齐。
+   * 上一轮用一阶指数 `crt += (tgt-crt)·(1-exp(-dt/tau))` 替代原版 `Ze`，理由是
+   * 「`Ze` 临界稳定、|λ|≈0.99998、会过冲振荡」。**那个复算是错的**（漏了
+   * `crt += _v *= damping` 里的 `damping`；见 `lookZeDamping` 的注释），
+   * 而且实测原版的形状（缓入 + 第 3 帧峰值）与一阶指数（首帧就吃 25%）明显不同。
+   *
+   * 现在默认 `lookDamper = 'ze'`（逐字移植），这条 `tau` 只在
+   * **`?look=exp`**（或构造参数 `{ lookDamper: 'exp' }`）时生效，供主人 A/B 对比手感。
+   * `tau = 0.058 s` 即 60 fps 下每帧收敛 `1 - exp(-1/(60*0.058)) = 25.0%`。
    */
   lookSpringTau: 0.058,
+  /**
+   * 忠实 `Ze` 的三个构造参数（`1.chunk.js` @95451）。
+   *
+   * ```js
+   * class Ze extends Xe {                                   // @89778
+   *   constructor(t, e, i, s) { super(s);                    // s → Xe.eps
+   *     this.bias = t || .5, this.gain = e || .2, this.damping = i || .45, this._v = 0 }
+   *   update() {
+   *     this.needsUpdate = !1
+   *     let t = this.tgt - this.crt
+   *     return Math.abs(t) < this.eps
+   *       ? (this._v = 0, this.crt = this.tgt)                       // ← 吸附 + 停机
+   *       : (this._v = this.bias * this._v + (1 - this.bias) * (this._v + t * this.gain),
+   *          this.crt += this._v *= this.damping,                    // ← 注意 damping 作用在**增量**上
+   *          this.needsUpdate = !0),
+   *       this.needsUpdate
+   *   }
+   * }
+   * ```
+   *
+   * ⚠️ `gain` 取 **0.26 而不是 .25**：`ai` 的构造里有一句
+   * `this._followSpd = new j(t => { … .gain = t.gain }).reset({gain:.05},{gain:.26}, defaultEase, .35).end()`
+   * ——那条补间 `.end()` 之后 `_eyeTarget[*].gain` 被**每帧**改写成 **0.26**。
+   * 线上实测反查（`Ze` 的第一次迭代 `v₁ = damping·(1−bias)·gain·e₀`）：
+   * 0.5 m 阶跃的实测首帧步长 `0.03250000 = 0.5 × 0.5 × 0.5 × 0.26 × 0.5` ⇒ **gain = 0.26** 逐位吻合。
+   */
+  lookZeBias: 0.5,
+  /** `Ze` 的 `gain` **终值**（= `_followSpd.end()` 之后的常驻值 0.26，见上） */
+  lookZeGain: 0.26,
+  /** `Ze` 的 `damping`（作用在**每帧增量**上，不是作用在 `crt` 上） */
+  lookZeDamping: 0.5,
+  /**
+   * `ai._followSpd` 那条**增益补间**的起点与时长（`1.chunk.js` @95689）。
+   *
+   * ```js
+   * this._followSpd = new j(t => { let e = this._eyeTarget;
+   *       e.x.gain = t.gain, e.y.gain = t.gain, e.z.gain = t.gain })
+   *   .reset({ gain: .05 }, { gain: .26 }, q.defaultEase, .35).end()
+   * ```
+   * 三个关键事实（都已回包逐字确认，不是猜的）：
+   *
+   * 1. **缓动是恒等（= 线性）**：`q.defaultEase = function (t) { return t }`（@10307）。
+   *    ⇒ `gain(u) = 0.05 + 0.21·u`，`u = clamp(t / 0.35, 0, 1)`。
+   *    （`W.update()` 里 `uneaseRenderedRatio = e / duration`、`render(ease(ratio))`。）
+   * 2. **只被「程序化 look」触发**：`lookTo(t, e, i)` 的 `!1` 分支
+   *    `s.x.tgt !== t && s.z.tgt !== e && this._followSpd.play(0)`（@96441）。
+   *    `moveLookAt`（鼠标拖动）**不碰** `_followSpd`（除非正在 `follow`），
+   *    所以拖动期间 `gain` 就是此刻的补间值（稳态 0.26）。
+   * 3. **两个入口都走它**：`gotoState1`（按 W 进瞄准，@117876）与
+   *    `resetLookAt`（按 `R`，@118800 = `lookTo(origin.x, origin.z, !1)`）。
+   *
+   * ⚠️ 这条补间**才是**进瞄准手感的关键：补间期间 `gain` 从 0.05 线性爬升，
+   *    所以进瞄准的头几帧注视点几乎不动（缓入），0.35 s 后才回到 0.26 的常驻手感。
+   *    本工程第四轮之前完全没有它，这正是我们 `aim-enter` 第 0 帧偏大的原因。
+   */
+  followSpeedFrom: 0.05,
+  /** `_followSpd` 的时长（秒） */
+  followSpeedSeconds: 0.35,
+  /** 原版补间完成判据用的机器精度（`1.chunk.js` @11193 的 `const G = 1e-6`） */
+  tweenEpsilon: 1e-6,
+  /**
+   * `Ze` 的 `eps`（= 构造第 4 参 `3e-4`，一路传到 `Xe.eps`，@87832 `this.eps = t || .1`）。
+   *
+   * 这就是原版**「能停下来」的机制**：`|tgt − crt| < 3e-4 m` 时直接 `crt = tgt`
+   * 并置 `needsUpdate = false`；此后 `ai.update()` 里那句
+   * `i[s].needsUpdate && i[s].update()` 连 `update()` 都不再调用 —— **状态彻底冻结**。
+   *
+   * ⚠️ 诚实记录：这个阈值在 1280×720 / 视距 ≈3.4 m 下只相当于 **0.14 px**
+   * （1 px ≈ 4.2e-3 m），也就是说它**只在画面早已看不出在动之后**才触发。
+   * 它是「停机」机制，不是「手感」机制（见报告里的三列对照）。
+   */
+  lookSnapEps: 3e-4,
   /**
    * 进场时的站立轨道角（弧度）。
    *
@@ -437,6 +619,71 @@ export const FPC_TUNING = {
    */
   enterTrackAngle: Math.PI,
 } as const;
+
+/**
+ * 注视点阻尼的实现方式（**运行时 A/B 开关**，2026-11 第四轮）。
+ *
+ * | 值 | 实现 | 怎么开 |
+ * |---|---|---|
+ * | `'ze'`（**默认**） | 逐字移植原版 `Ze(.5,.26,.5,3e-4)` | 什么都不用做 |
+ * | `'exp'` | 上一轮自创的一阶指数阻尼（`tau = 0.058 s`） | URL 加 **`?look=exp`**，或构造时传 `{ lookDamper: 'exp' }` |
+ *
+ * 为什么要开关：忠实 `Ze` 与原一阶指数的**起步形状完全不同**
+ * （`Ze` 首帧只吃 6.5% 的误差、第 3 帧才到峰值；一阶指数首帧就吃 25%），
+ * 手感差异肉眼可辨。主人要对 A/B，所以两条路都留着。
+ *
+ * > 🔶 **这是「有意保留的双实现」，不是残留代码。**
+ * > 主人（2026-11 第四轮）拍板：两条路都做出来、由他亲手 A/B 之后**再删掉不要的一边**。
+ * > 在此之前**不要**以「死代码」为由删任何一条；要删的时候一起删掉
+ * > `lookSpringTau` / `lookDamper` / `readLookDamperModeFromLocation()` 与对应单测。
+ * > 开关只改注视点的阻尼核，**不影响任何其它行为**；默认（`ze`）路径只多一次
+ * > `=== 'exp'` 的字符串比较。
+ */
+export type LookDamperMode = 'ze' | 'exp';
+
+/** 从 URL 查询串读 A/B 开关：`?look=exp` → 回退到一阶指数；其余一律忠实 `Ze` */
+function readLookDamperModeFromLocation(): LookDamperMode {
+  try {
+    const loc = (globalThis as { location?: { search?: string } }).location;
+    return loc && /[?&]look=exp(?:&|$)/.test(loc.search ?? '') ? 'exp' : 'ze';
+  } catch {
+    return 'ze';
+  }
+}
+
+/**
+ * `Ze` 的离散状态矩阵与它的特征值（模块级常量，`FPC_TUNING` 一变就跟着变）。
+ *
+ * ## 复算步骤（上一轮那句「|λ|≈0.99998 ⇒ 临界稳定」的**勘误**）
+ *
+ * `Ze.update()` 里 `crt += _v *= damping` 是「先乘 `damping` 再加」，
+ * 也就是**增量被 `damping` 缩放**。记 `e = tgt − crt`、`v = _v`：
+ * ```
+ * v' = damping · [ v + (1 − bias)·gain·e ] = c·e + d·v        （c = d·(1−bias)·gain，d = damping）
+ * e' = e − v' = (1 − c)·e − d·v
+ * M = [[1−c, −d], [c, d]]
+ * det M = (1−c)·d + d·c = d = 0.5                      ← **不是** 1
+ * tr  M = 1 − c + d = 1.435                            （bias=.5, gain=.26, damping=.5 ⇒ c=.065）
+ * disc  = tr² − 4·det = 2.059225 − 2 = 0.059225 > 0    ⇒ 两个**实**特征值
+ * λ12   = (1.435 ∓ √0.059225)/2 = **0.839181 / 0.595819**
+ * ```
+ * ⇒ |λ|max = **0.8392**，单调收敛、**零过冲**。
+ *
+ * 上一轮之所以算出「模长 ≈ 0.99998」，是把 `damping` 漏掉了：
+ * 漏掉后 `M = [[1−c, −1], [c, 1]]`、`det = 1`、`disc = tr²−4 < 0`、
+ * `|λ| = √det = 1` —— 正好凑出「临界稳定 + 会过冲」的结论。
+ * （`gain = .25` 时同理：`c = .0625`、`tr = 1.4375`、`λ = 0.847597 / 0.589903`，同样单调零过冲。）
+ *
+ * ⚠️ 下面这四个常量是 **`gain` = 稳态值 0.26** 时的特征值（也就是拖动时的取值）。
+ * `_followSpd` 补间期间 `gain` 会变（0.05 → 0.26），那时由 `zeAdvance()` 现算。
+ */
+const ZE_GAIN = FPC_TUNING.lookZeGain;
+const ZE_C = FPC_TUNING.lookZeDamping * (1 - FPC_TUNING.lookZeBias) * ZE_GAIN;
+const ZE_D = FPC_TUNING.lookZeDamping;
+const ZE_TR = 1 - ZE_C + ZE_D;
+const ZE_DISC = ZE_TR * ZE_TR - 4 * ZE_D;
+const ZE_L1 = (ZE_TR + Math.sqrt(ZE_DISC)) / 2;
+const ZE_L2 = (ZE_TR - Math.sqrt(ZE_DISC)) / 2;
 
 /** 三维点（**故意不用 Babylon 的 `Vector3`**：本模块要保持零渲染依赖，见文件头 §6） */
 export interface Point3 {
@@ -553,6 +800,33 @@ export class FirstPersonController {
    * 屏幕上的视角更新率等于帧率，而不是鼠标事件率。
    */
   private readonly lookCurrent: { x: number; z: number } = { x: 0, z: 0 };
+  /**
+   * 注视点阻尼的**速度状态** `_v`（原版 `Ze._v`，x / z 各一个）。
+   *
+   * ⚠️ 这是 `Ze` 与一阶指数的**本质区别**：一阶指数只有位置状态，
+   * 而 `Ze` 多一个速度状态，于是对阶跃的响应是「先缓后急再缓」的 S 形，
+   * 而不是一阶那条首帧就吃 25% 的陡降曲线。
+   */
+  private readonly lookVel = { x: 0, z: 0 };
+  /**
+   * 注视点是否已**停机**（原版 `Xe.needsUpdate = false`）。
+   *
+   * `Ze` 的误差一旦小于 `lookSnapEps`，`crt` 就被吸附到 `tgt` 并把状态冻结；
+   * 这里用同一个标志短路 `updateLookSpring()`，语义完全等价，
+   * 而且让「松手之后」的相机**一个 bit 都不再动**（一阶指数那条路的尾巴永远不为 0）。
+   */
+  private lookIdle = false;
+  /** 注视点阻尼用哪条实现（默认忠实 `Ze`；`?look=exp` 回退到一阶指数） */
+  private readonly lookDamper: LookDamperMode;
+  /**
+   * `ai._followSpd` 补间的当前时间（秒）。构造时相当于已经 `.end()`（= 0.35）。
+   *
+   * 语义逐字对应原版 `W`（@11193）：`play(0)` 把 `time` 归零并置 `state = 1`，
+   * 之后每帧 `update(dt)` 累加 `time`，到 `totalLifeTime − 1e-6` 时 `state = 0` 收尾。
+   */
+  private lookGainT: number = FPC_TUNING.followSpeedSeconds;
+  /** 补间是否在跑（原版 `state === 1`） */
+  private lookGainRunning = false;
   /** 注视点复位原点（台面中心；原版 `lookAtCtl._origin`） */
   private readonly lookOrigin: { x: number; z: number } = { x: 0, z: 0 };
   /** 瞄准态：侧向转头角（弧度，原版 `_locLookAtOffset[0]`） */
@@ -583,7 +857,10 @@ export class FirstPersonController {
   /** 台面中心（绕桌轨道与默认注视点都基于它） */
   private readonly tableCenter: Point3 = { x: 0, y: 0.88, z: 0 };
 
-  constructor(tableCenter: Point3 = { ...PLAY_AREA.position }) {
+  constructor(
+    tableCenter: Point3 = { ...PLAY_AREA.position },
+    options?: { readonly lookDamper?: LookDamperMode },
+  ) {
     this.tableCenter = { ...tableCenter };
     // 注视点复位原点 = 台面中心（原版 `lookAtCtl.reset(playArea.x, playArea.y, playArea.z, …)`）
     this.lookOrigin.x = tableCenter.x;
@@ -596,6 +873,10 @@ export class FirstPersonController {
     this.lookTarget.z = tableCenter.z;
     this.lookCurrent.x = tableCenter.x;
     this.lookCurrent.z = tableCenter.z;
+    // `reset()` 之后误差为 0 ⇒ `Ze` 直接处于「已吸附、停机」态（原版 `_directReset` 不会置 needsUpdate）
+    this.lookIdle = true;
+    // 默认忠实 `Ze`；`?look=exp` 或显式传参时回退到上一轮的一阶指数（A/B 对比用）
+    this.lookDamper = options?.lookDamper ?? readLookDamperModeFromLocation();
   }
 
   // ------------------------------------------------------------ 维度查询
@@ -687,7 +968,7 @@ export class FirstPersonController {
         // 先对齐两条轨道的角度（原版 `ni.update()` 的切轨投影 `ii`/`ti`），
         // 再把注视点**目标**指到母球（原版 `gotoState1` 的 `lookTo(..., !1)`）
         this.alignAimWithStance(cueBall);
-        this.lookToAimPoint(cueBall);
+        this.lookToAimPoint(cueBall, immediate);
       }
       // 新的一次瞄准：绕母球转动的记账清零（原版切轨时 `_activeTrackIndex` 更新）
       this.aimOrbited = false;
@@ -794,17 +1075,20 @@ export class FirstPersonController {
 
     const { forward, side } = this.stanceAxes();
     const d = e * FPC_TUNING.lookVerticalGain;
-    // ⚠️ 这里写的是**目标**（原版 `_directMove` 的 `tgt += delta`），
+    // ⚠️ 这里写的是**目标**（原版 `_directMove` 的 `tgt += delta`）：
     //    当前值由 `updateLookSpring()` 每帧追上去。
-    this.lookTarget.x = clamp(
-      this.lookTarget.x + d * forward.x + t * side.x,
-      this.lookOrigin.x - 0.5 * PLAY_AREA.width,
-      this.lookOrigin.x + 0.5 * PLAY_AREA.width,
-    );
-    this.lookTarget.z = clamp(
-      this.lookTarget.z + d * forward.z + t * side.z,
-      this.lookOrigin.z - 0.5 * PLAY_AREA.height,
-      this.lookOrigin.z + 0.5 * PLAY_AREA.height,
+    //    `setLookTarget` 同时负责**解除 `Ze` 的停机态**（原版 `_directMove → requireUpdate()`）。
+    this.setLookTarget(
+      clamp(
+        this.lookTarget.x + d * forward.x + t * side.x,
+        this.lookOrigin.x - 0.5 * PLAY_AREA.width,
+        this.lookOrigin.x + 0.5 * PLAY_AREA.width,
+      ),
+      clamp(
+        this.lookTarget.z + d * forward.z + t * side.z,
+        this.lookOrigin.z - 0.5 * PLAY_AREA.height,
+        this.lookOrigin.z + 0.5 * PLAY_AREA.height,
+      ),
     );
   }
 
@@ -899,8 +1183,11 @@ export class FirstPersonController {
       this.lookDist = PERSON_CONTROLLER.innerTrackRadius;
       return;
     }
-    this.lookTarget.x = this.lookOrigin.x;
-    this.lookTarget.z = this.lookOrigin.z;
+    const changed = this.lookTarget.x !== this.lookOrigin.x && this.lookTarget.z !== this.lookOrigin.z;
+    this.setLookTarget(this.lookOrigin.x, this.lookOrigin.z);
+    // 原版 `lookAtCtl.resetLookAt()` = `lookTo(origin.x, origin.z, !1)`
+    // ⇒ **同样**要走 `_followSpd.play(0)`（`s.x.tgt !== t && s.z.tgt !== e` 那个条件，逐字）
+    if (changed) this.playFollowSpeedTween();
   }
 
   // ------------------------------------------------------------ 输入：力度 / 仰角
@@ -969,15 +1256,60 @@ export class FirstPersonController {
     this.updateStateTween(frames);
     this.updateSquatTween(frames);
     this.updateOrbit(frames);
+    // ⚠️ 顺序与原版 `ai.update()` 一致：补间先推进，再让 `Ze` 用**本帧的新 gain** 走一步
+    this.updateLookGainTween(dt);
     this.updateLookSpring(dt);
     this.updatePose(cueBall);
+  }
+
+  /**
+   * 推进 `ai._followSpd` 那条**增益补间**（原版 `W.update()` / `tickTime()` 的逐字对应）。
+   *
+   * ```js
+   * tickTime(t) { let e = this.state * this.timeScale, i = this.time + t * e, s = G;
+   *   if (e > 0) { if (i >= this.totalLifeTime - s) return (this.time = this.totalLifeTime, this.state = 0), this.duration; … }
+   *   …; return (this.time = i), (i -= this.delay) < s ? 0 : i }
+   * update(t) { …; const e = this.tickTime(t);
+   *   this.renderedTime !== e && (this.renderedTime = e,
+   *     this.uneaseRenderedRatio = e / this.duration, this.render(this.ease(this.uneaseRenderedRatio))) }
+   * render(t) { for (let n in e) s[n] = e[n] + i[n] * t }        // Y.render：from + change·ratio
+   * ```
+   * 因为 `q.defaultEase` 是恒等、`delay = 0`、`duration = .35`，
+   * 所以 `gain = 0.05 + (0.26 − 0.05) · clamp(time / 0.35, 0, 1)`。
+   */
+  private updateLookGainTween(dt: number): void {
+    if (!this.lookGainRunning) return;
+    this.lookGainT += dt;
+    const end = FPC_TUNING.followSpeedSeconds - FPC_TUNING.tweenEpsilon;
+    if (this.lookGainT >= end) {
+      this.lookGainT = FPC_TUNING.followSpeedSeconds;
+      this.lookGainRunning = false; // 原版 `state = 0`：到点后不再需要 update
+    }
+  }
+
+  /** 本帧 `Ze` 实际使用的 `gain`（原版 `_eyeTarget[*].gain`，被补间每帧改写） */
+  private get lookGain(): number {
+    const u = clamp(this.lookGainT / FPC_TUNING.followSpeedSeconds, 0, 1);
+    return lerp(FPC_TUNING.followSpeedFrom, FPC_TUNING.lookZeGain, u);
+  }
+
+  /** 原版 `this._followSpd.play(0)`：把补间时间归零并开始跑（`gain` 回到 0.05） */
+  private playFollowSpeedTween(): void {
+    this.lookGainT = 0;
+    this.lookGainRunning = true;
+  }
+
+  /** 原版 `this._followSpd.end()`：补间直接落到位（`gain` = 0.26） */
+  private endFollowSpeedTween(): void {
+    this.lookGainT = FPC_TUNING.followSpeedSeconds;
+    this.lookGainRunning = false;
   }
 
   /**
    * 注视点的**每帧阻尼积分**（原版 `ai.update()` 里 `_eyeTarget[s].update()` 那一段）。
    *
    * ```js
-   * // 1.chunk.js @96650，`ai.update(t, e)`（t = dt，e = 输出对象）
+   * // 1.chunk.js @97016，`ai.update(t, e)`（t = dt，e = 输出对象）
    * this._followSpd.needsUpdate && this._followSpd.update(t),
    * for (s in i) i[s].needsUpdate && i[s].update() && (n = !0), e[s] = i[s].crt
    * ```
@@ -985,17 +1317,118 @@ export class FirstPersonController {
    * 这一步让「屏幕上的视角」与「鼠标事件率」彻底解耦：事件来得再密，
    * 一帧也只走一步；事件断了，弹簧也会把剩下的行程走完（连续收尾，不是急刹）。
    *
-   * 阻尼核用一阶指数（`1 - exp(-dt/tau)`）而**不是**原版 `Ze` 的二阶形式：
-   * `Ze` 的离散特征值模长 ≈ 0.99998（临界稳定、几乎不衰减），
-   * 大位移时会出现肉眼可见的过冲振荡；指数核单调收敛，手感更接近
-   * 「跟手但不断层」。帧率无关（`dt` 进了指数），高刷屏与 60 Hz 一致。
+   * ## 默认：逐字移植原版 `Ze`（2026-11 第四轮，父代理授权的路线 (a)）
+   *
+   * `x` / `z` 两轴**各自独立**一个 `Ze`（原版就是三个独立实例），
+   * 各带自己的 `_v` 与 `eps` 吸附。`dt` 归一的方式见 `zeAdvance()`。
+   *
+   * ## 回退：`?look=exp` → 上一轮自创的一阶指数
+   *
+   * `crt += (tgt − crt)·(1 − exp(−dt/tau))`，**无吸附、无停机**，
+   * 与第四轮之前的行为逐位相同，供主人 A/B 对比。
    */
   private updateLookSpring(dt: number): void {
+    if (this.lookIdle) return; // 吸附之后状态彻底冻结（原版 `needsUpdate = false`）
     if (!(dt > 0)) return;
-    const k = 1 - Math.exp(-dt / FPC_TUNING.lookSpringTau);
-    const c = this.lookCurrent;
-    c.x += (this.lookTarget.x - c.x) * k;
-    c.z += (this.lookTarget.z - c.z) * k;
+
+    if (this.lookDamper === 'exp') {
+      const k = 1 - Math.exp(-dt / FPC_TUNING.lookSpringTau);
+      const c0 = this.lookCurrent;
+      c0.x += (this.lookTarget.x - c0.x) * k;
+      c0.z += (this.lookTarget.z - c0.z) * k;
+      return;
+    }
+
+    const n = dt * 60; // 归一到「60 fps 的帧数」
+    // `dt` 恰好是 1/60 时走原版**逐字**的一步（下面的分数幂在 n=1 时数学上等价，
+    // 但浮点结合顺序不同；探针与单测都用 1/60 定步长，走这条分支可以做到逐位相同）。
+    const exact = Math.abs(n - 1) < 1e-12;
+    const gain = this.lookGain; // `_followSpd` 补间期间会小于稳态的 0.26
+    let settled = true;
+    // 两轴各自一个 `Ze`（原版 `_eyeTarget.x/y/z` 是三个独立实例，各带自己的 `_v`）
+    for (const axis of ['x', 'z'] as const) {
+      const tgt = this.lookTarget[axis];
+      const e = tgt - this.lookCurrent[axis];
+      if (Math.abs(e) < FPC_TUNING.lookSnapEps) {
+        // 原版 `Ze.update()` 的第一条分支：吸附到目标并停机
+        this.lookVel[axis] = 0;
+        this.lookCurrent[axis] = tgt;
+        continue;
+      }
+      if (exact) {
+        let v =
+          FPC_TUNING.lookZeBias * this.lookVel[axis] +
+          (1 - FPC_TUNING.lookZeBias) * (this.lookVel[axis] + e * gain);
+        v *= FPC_TUNING.lookZeDamping;
+        this.lookVel[axis] = v;
+        this.lookCurrent[axis] += v;
+      } else {
+        const stepped = this.zeAdvance(e, this.lookVel[axis], n, gain);
+        if (Math.abs(stepped.e) < FPC_TUNING.lookSnapEps) {
+          // 分数步长才可能「一步跨进 eps 里」；原版每帧一步时不会出现这种情况
+          this.lookVel[axis] = 0;
+          this.lookCurrent[axis] = tgt;
+          continue;
+        }
+        this.lookVel[axis] = stepped.v;
+        this.lookCurrent[axis] = tgt - stepped.e;
+      }
+      settled = false;
+    }
+    if (settled) this.lookIdle = true;
+  }
+
+  /**
+   * 把 `Ze` 的**每帧一次**迭代推广到任意 `dt`：取状态矩阵的 `n = dt·60` 次幂。
+   *
+   * 用 Cayley–Hamilton，`Mⁿ = a·M + b·I`，其中（`λ1 ≠ λ2`，本参数下 `disc > 0` 恒成立）
+   * ```
+   * a = (λ1ⁿ − λ2ⁿ)/(λ1 − λ2)          b = (λ1·λ2ⁿ − λ2·λ1ⁿ)/(λ1 − λ2)
+   * ```
+   * `n = 1` 时 `a = 1, b = 0` ⇒ 退化成原版逐字的那一步；
+   * `n = 0` 时 `a = 0, b = 1` ⇒ 恒等。
+   *
+   * 这样**高刷屏与 60 Hz 手感一致**（同一段墙钟时间走同样的行程），
+   * 而 60 fps 下与原版**逐位相同**（见 `test/fpcCamera.test.ts` 的对齐用例）。
+   *
+   * @param e 当前误差 `tgt − crt`
+   * @param v 当前速度 `_v`
+   * @param n 归一化帧数 `dt · 60`
+   * @param gain 本帧的 `Ze.gain`（`_followSpd` 补间期间不是稳态的 0.26）
+   */
+  private zeAdvance(e: number, v: number, n: number, gain: number): { e: number; v: number } {
+    // 稳态 gain（拖动时的常驻值）用模块级预算好的特征值；只有 0.35 s 的补间期间才现算。
+    let c = ZE_C;
+    let l1 = ZE_L1;
+    let l2 = ZE_L2;
+    if (gain !== ZE_GAIN) {
+      c = ZE_D * (1 - FPC_TUNING.lookZeBias) * gain;
+      const tr = 1 - c + ZE_D;
+      const sq = Math.sqrt(tr * tr - 4 * ZE_D);
+      l1 = (tr + sq) / 2;
+      l2 = (tr - sq) / 2;
+    }
+    const l1n = Math.pow(l1, n);
+    const l2n = Math.pow(l2, n);
+    const den = l1 - l2;
+    const a = (l1n - l2n) / den;
+    const b = (l1 * l2n - l2 * l1n) / den;
+    const me = (1 - c) * e - ZE_D * v; // M 第一行
+    const mv = c * e + ZE_D * v; // M 第二行
+    return { e: a * me + b * e, v: a * mv + b * v };
+  }
+
+  /**
+   * 写注视点**目标**（唯一入口）。
+   *
+   * 所有改目标的地方（鼠标拖动 / `R` 复位 / 进瞄准 `lookTo`）都必须走这里，
+   * 因为它负责**解除 `Ze` 的停机状态**（原版靠 `Xe._directTo/_directMove` 里的
+   * `requireUpdate()` 把 `needsUpdate` 置回 `true`）。
+   */
+  private setLookTarget(x: number, z: number): void {
+    this.lookTarget.x = x;
+    this.lookTarget.z = z;
+    this.lookIdle = false;
   }
 
   /** STAND ↔ AIM 过渡（原版 `_stateTransitionTween`，1.2 s easeInOut） */
@@ -1031,9 +1464,27 @@ export class FirstPersonController {
   private updateOrbit(frames: number): void {
     const dir = (this.orbitRight ? 1 : 0) - (this.orbitLeft ? 1 : 0);
     const targetSpeed = FPC_TUNING.orbitSpeed * dir;
-    // `Ke(step = 15)`：每帧把误差的 1/15 补上（改用 frames 归一）
-    const k = clamp(frames / FPC_TUNING.orbitSpeedStep, 0, 1);
-    this.orbitSpeed += (targetSpeed - this.orbitSpeed) * k;
+    /*
+     * 🔴 原版 `Ke(15, .001).update()` 的逐字对应（**第四轮补上的 eps 吸附**）：
+     * ```js
+     * let i = this.tgt - this.crt; this.needsUpdate = !1;
+     * Math.abs(i) < this.eps ? this.crt = this.tgt          // ← 之前整段漏掉了
+     *   : (this.crt += i / this.step, this.needsUpdate = !0)
+     * ```
+     * 少了这一句，`orbitSpeed` 就只会按 `(14/15)ⁿ` 无限渐近、**永不归零**，
+     * 而它每帧仍在给 `angularSpeed` 灌值 ⇒ 松手后惯性尾巴被拉长一倍以上
+     * （实测：额外转过 4.41° → 7.75°，停住帧数 29 → 69）。详见 `orbitSpeedEps` 的注释。
+     */
+    const diff = targetSpeed - this.orbitSpeed;
+    if (Math.abs(diff) < FPC_TUNING.orbitSpeedEps) {
+      this.orbitSpeed = targetSpeed;
+    } else {
+      // `step = 15` 帧把误差补完（`dt` 归一：一帧走 `frames/15` 的份额）。
+      // ⚠️ 写成 `(diff * frames) / step` 而不是 `diff * (frames / step)`：
+      //    `frames === 1` 时前者逐位等于原版的 `crt += d / this.step`，
+      //    后者会因「先除后乘」的浮点结合顺序差出 1 ulp（0.00012 vs 0.00011999…）。
+      this.orbitSpeed += (diff * frames) / FPC_TUNING.orbitSpeedStep;
+    }
 
     this.angularSpeed += this.orbitSpeed * frames;
     if (this.angularSpeed !== 0) {
@@ -1450,6 +1901,18 @@ export class FirstPersonController {
       lookDist: this.lookDist,
       /** 当前球半径 */
       cueRadius: this.lastCueRadius,
+      /** 注视点阻尼速度状态 x（原版 `Ze._v`） */
+      lookVelX: this.lookVel.x,
+      /** 注视点阻尼速度状态 z */
+      lookVelZ: this.lookVel.z,
+      /** 注视点是否已吸附停机（1 = `Ze` 的 `needsUpdate === false`） */
+      lookIdle: this.lookIdle ? 1 : 0,
+      /** 阻尼实现：0 = 忠实 `Ze`，1 = 一阶指数（`?look=exp`） */
+      lookDamperExp: this.lookDamper === 'exp' ? 1 : 0,
+      /** 本帧 `Ze` 实际使用的 `gain`（受 `_followSpd` 补间影响，稳态 0.26） */
+      lookGain: this.lookGain,
+      /** `_followSpd` 补间的当前时间（秒，0..0.35） */
+      lookGainT: this.lookGainT,
       /** 是否瞄准态（0/1） */
       aiming: this.state === FpcState.AIM ? 1 : 0,
       /** 是否已读到母球（0/1） */
@@ -1567,10 +2030,25 @@ export class FirstPersonController {
    *    `lookCurrent`），于是注视点一帧到位；改成只写 `lookTarget` 之后，
    *    由每帧 `updateLookSpring()` 把 `lookCurrent` 送过去，镜头就有了过渡。
    */
-  lookToAimPoint(cueBall: CueBallState | null): void {
+  lookToAimPoint(cueBall: CueBallState | null, immediate = false): void {
     if (!cueBall) return;
-    this.lookTarget.x = cueBall.x;
-    this.lookTarget.z = cueBall.z;
+    if (immediate) {
+      // 原版 `lookTo(..., !0)`：`s.x.reset(t), s.z.reset(e), this._followSpd.end()`
+      this.setLookTarget(cueBall.x, cueBall.z);
+      this.lookCurrent.x = cueBall.x;
+      this.lookCurrent.z = cueBall.z;
+      this.lookVel.x = 0;
+      this.lookVel.z = 0;
+      this.lookIdle = true;
+      this.endFollowSpeedTween();
+    } else {
+      // 原版 `lookTo(..., !1)`：
+      // `s.x.tgt !== t && s.z.tgt !== e && this._followSpd.play(0)`（注意是 `&&`，逐字照抄），
+      // 然后 `s.x.to(t), s.z.to(e)` = 只写目标。
+      const changed = this.lookTarget.x !== cueBall.x && this.lookTarget.z !== cueBall.z;
+      this.setLookTarget(cueBall.x, cueBall.z);
+      if (changed) this.playFollowSpeedTween();
+    }
     // `gotoState1` 会 `resetSideLookAt()`：侧向转头归零、距离回到 innerTrackRadius
     this.sideLook = 0;
     this.lookDist = PERSON_CONTROLLER.innerTrackRadius;

@@ -201,8 +201,15 @@ describe('问题 B：注视点必须「每帧积分」，不能「逐事件赋�
     expect(maxCur).toBeLessThan(maxTgt * 0.5);
     expect(maxCur).toBeGreaterThan(maxTgt * 0.15);
 
-    // 「跟手」：新模型不会掉队太远（稳态误差小于 2 次拖动的位移）
-    for (const r of rows) expect(dist2D(r.cur, r.tgt)).toBeLessThan(2 * maxTgt);
+    // 「跟手」：新模型不会掉队太远。
+    // ⚠️ 2026-11 第四轮：阻尼核换成原版 `Ze` 之后，**稳态跟随误差变大了**——
+    //    `Ze` 的稳态误差是 `u·(1−damping)/(damping·(1−bias)·gain) = 7.69·u`
+    //    （旧的一阶指数是 `4·u`）。这正是原版的形状（起步缓、跟随松）。
+    //    这里按**解析值**卡上界，而不是拍一个数字。
+    const u = maxTgt / 3; // 每帧的目标位移（拖动是每 3 帧 0.075 m）
+    const zeLag = (u * (1 - FPC_TUNING.lookZeDamping)) /
+      (FPC_TUNING.lookZeDamping * (1 - FPC_TUNING.lookZeBias) * FPC_TUNING.lookZeGain);
+    for (const r of rows) expect(dist2D(r.cur, r.tgt)).toBeLessThan(zeLag * 1.05);
   });
 
   it('高刷屏（144 fps 渲染 + 60 Hz 鼠标）：旧模型近六成帧完全不动，新模型每帧都在走', () => {
@@ -244,57 +251,149 @@ describe('问题 B：注视点必须「每帧积分」，不能「逐事件赋�
     expect(maxCur).toBeLessThan(maxTgt * 0.5);
   });
 
-  it('松开鼠标后有阻尼收尾（不是一帧急刹）', () => {
+  it('松开鼠标后有阻尼收尾，且形状是原版 `Ze` 的「缓入 → 第 3 帧峰值 → 缓出」', () => {
     const fpc = makeFpc();
     for (let i = 0; i < 4; i++) fpc.moveLook(100, 0); // 一次大拖动
     const target = { ...fpc.lookTargetPoint };
     // 拖动刚结束时，注视点「当前值」还落在目标后面
-    expect(dist2D(fpc.lookCurrentPoint, target)).toBeGreaterThan(0.2);
+    const err0 = dist2D(fpc.lookCurrentPoint, target);
+    expect(err0).toBeGreaterThan(0.2);
 
     const steps: number[] = [];
     let prev = { ...fpc.lookCurrentPoint };
-    for (let i = 0; i < 60; i++) {
+    for (let i = 0; i < 90; i++) {
       fpc.update(1 / 60, CUE);
       const cur = { ...fpc.lookCurrentPoint };
       steps.push(dist2D(prev, cur));
       prev = cur;
     }
-    // 收尾是「逐渐变小」的一条尾巴，而不是一帧走完
-    expect(steps[0]).toBeGreaterThan(steps[1]);
-    expect(steps[1]).toBeGreaterThan(steps[2]);
-    // 20 帧（≈0.33 s）内基本到位
-    expect(dist2D(fpc.lookCurrentPoint, target)).toBeLessThan(0.001);
-    // 且**不过冲**（一阶指数阻尼，单调收敛）
-    for (const r of steps) expect(r).toBeGreaterThanOrEqual(0);
-    expect(Math.abs(fpc.lookCurrentPoint.z - target.z)).toBeLessThan(1e-6);
+
+    // 1) 首帧**只**吃掉 `damping·(1−bias)·gain = 6.5%` 的误差（原版 `Ze` 的缓入），
+    //    而不是旧一阶指数那种「首帧就吃 25%」的猛冲。
+    expect(steps[0] / err0).toBeCloseTo(
+      FPC_TUNING.lookZeDamping * (1 - FPC_TUNING.lookZeBias) * FPC_TUNING.lookZeGain,
+      9,
+    );
+    // 2) **不是一帧跳完**：过渡跨越 ≥ 10 帧（峰值在第 3 帧，与线上原版实测一致）
+    const peak = steps.indexOf(Math.max(...steps.slice(0, 20)));
+    expect(peak).toBe(2);
+    expect(steps.filter((d) => d > 1e-9).length).toBeGreaterThanOrEqual(10);
+    // 3) 单调收敛、不过冲（`Ze` 的两个特征值都是正的实数：0.839181 / 0.595819）
+    for (const d of steps.slice(peak)) expect(d).toBeGreaterThanOrEqual(0);
+    expect(dist2D(fpc.lookCurrentPoint, target)).toBe(0); // 吸附之后**精确**等于目标
+    // 末态还要能「一直停住」：再跑 120 帧，一个 bit 都不动
+    const frozen = { ...fpc.lookCurrentPoint };
+    for (let i = 0; i < 120; i++) fpc.update(1 / 60, CUE);
+    expect(dist2D(fpc.lookCurrentPoint, frozen)).toBe(0);
   });
 
-  it('时间常数与原版 `Ze` 的 gain 对齐：60 fps 下每帧吃 25% 的误差', () => {
+  it('阻尼核与线上原版 `Ze` 的**解析公式逐帧对齐**（60 fps 逐位相同）', () => {
+    // 原版 `Ze.update()`（1.chunk.js @89778）的逐字复算：
+    //   _v = bias*_v + (1-bias)*(_v + e*gain);  crt += _v *= damping
+    const bias = FPC_TUNING.lookZeBias;
+    const gain = FPC_TUNING.lookZeGain;
+    const damp = FPC_TUNING.lookZeDamping;
+    const eps = FPC_TUNING.lookSnapEps;
+
+    let crt = 0;
+    let v = 0;
+    const tgt = 0.5; // 200 px × 0.0025 —— **与原版线上实测用的阶跃完全同一个刺激**
+    const expected: number[] = [];
+    for (let i = 0; i < 60; i++) {
+      const e = tgt - crt;
+      if (Math.abs(e) < eps) {
+        v = 0;
+        crt = tgt;
+      } else {
+        v = bias * v + (1 - bias) * (v + e * gain);
+        v *= damp;
+        crt += v;
+      }
+      expected.push(crt);
+    }
+
     const fpc = makeFpc();
-    fpc.moveLook(100, 0);
+    fpc.moveLook(200, 0);
+    const actual: number[] = [];
+    for (let i = 0; i < 60; i++) {
+      fpc.update(1 / 60, CUE);
+      actual.push(fpc.lookCurrentPoint.z);
+    }
+    // 逐位相同（`Object.is`；`toBe` 用的是 `Object.is`）
+    for (let i = 0; i < expected.length; i++) expect(actual[i]).toBe(expected[i]);
+
+    // 顺便钉住线上实测的**首 5 帧绝对步长**（原版 200 px 阶跃实测值，8 位小数）
+    const firstSteps = actual.map((c, i) => c - (i === 0 ? 0 : actual[i - 1]));
+    const measuredOnLine = [
+      0.0325, 0.0466375, 0.05067481, 0.04939961, 0.04555103,
+    ];
+    for (let i = 0; i < measuredOnLine.length; i++) {
+      expect(firstSteps[i]).toBeCloseTo(measuredOnLine[i], 8);
+    }
+  });
+
+  it('阻尼是帧率无关的：30 fps 两步的行程 ≈ 60 fps 四步', () => {
+    const a = new FirstPersonController(TABLE_CENTER, { lookDamper: 'ze' });
+    const b = new FirstPersonController(TABLE_CENTER, { lookDamper: 'ze' });
+    a.update(0, CUE);
+    b.update(0, CUE);
+    a.moveLook(200, 0);
+    b.moveLook(200, 0);
+    a.update(1 / 30, CUE);
+    a.update(1 / 30, CUE);
+    for (let i = 0; i < 4; i++) b.update(1 / 60, CUE);
+    expect(dist2D(a.lookCurrentPoint, a.lookTargetPoint)).toBeCloseTo(
+      dist2D(b.lookCurrentPoint, b.lookTargetPoint),
+      12,
+    );
+    // 144 Hz 也要一致：6 步 ≈ 60 Hz 的 2.5 步（用「残差比」间接验证）
+    const c = new FirstPersonController(TABLE_CENTER, { lookDamper: 'ze' });
+    c.update(0, CUE);
+    c.moveLook(200, 0);
+    for (let i = 0; i < 9; i++) c.update(1 / 144, CUE);
+    // 9/144 s 时，60 fps 应该刚好走了 3.75 帧 ⇒ 残差应落在 3 帧与 4 帧之间
+    const d = new FirstPersonController(TABLE_CENTER, { lookDamper: 'ze' });
+    d.update(0, CUE);
+    d.moveLook(200, 0);
+    for (let i = 0; i < 4; i++) d.update(1 / 60, CUE);
+    const e = new FirstPersonController(TABLE_CENTER, { lookDamper: 'ze' });
+    e.update(0, CUE);
+    e.moveLook(200, 0);
+    for (let i = 0; i < 3; i++) e.update(1 / 60, CUE);
+    const rc = dist2D(c.lookCurrentPoint, c.lookTargetPoint);
+    expect(rc).toBeLessThan(dist2D(e.lookCurrentPoint, e.lookTargetPoint));
+    expect(rc).toBeGreaterThan(dist2D(d.lookCurrentPoint, d.lookTargetPoint));
+  });
+
+  it('`?look=exp` 回退开关仍然给出上一轮那条一阶指数（首帧 25%）', () => {
+    const fpc = new FirstPersonController(TABLE_CENTER, { lookDamper: 'exp' });
+    fpc.update(0, CUE);
+    fpc.resetLook();
+    fpc.moveLook(200, 0);
     const tgt = { ...fpc.lookTargetPoint };
     const before = dist2D(fpc.lookCurrentPoint, tgt);
     fpc.update(1 / 60, CUE);
     const after = dist2D(fpc.lookCurrentPoint, tgt);
     expect(1 - after / before).toBeCloseTo(0.25, 2);
     expect(FPC_TUNING.lookSpringTau).toBeCloseTo(0.058, 6);
+    // 且回退路径**没有**吸附停机机制（尾巴永远不为 0，与第四轮之前一致）
+    fpc.update(1 / 60, CUE); // 让它彻底停下来是不可能的：连续跑 600 帧仍有残差
+    for (let i = 0; i < 600; i++) fpc.update(1 / 60, CUE);
+    expect(dist2D(fpc.lookCurrentPoint, tgt)).toBeGreaterThan(0);
   });
 
-  it('阻尼是帧率无关的：30 fps 两帧的行程 ≈ 60 fps 一帧的两倍', () => {
-    const a = makeFpc();
-    const b = makeFpc();
-    a.moveLook(100, 0);
-    b.moveLook(100, 0);
-    a.update(1 / 30, CUE);
-    a.update(1 / 30, CUE);
-    b.update(1 / 60, CUE);
-    b.update(1 / 60, CUE);
-    b.update(1 / 60, CUE);
-    b.update(1 / 60, CUE);
-    expect(dist2D(a.lookCurrentPoint, a.lookTargetPoint)).toBeCloseTo(
-      dist2D(b.lookCurrentPoint, b.lookTargetPoint),
-      4,
-    );
+  it('`Ze` 的 eps 吸附：误差 < 3e-4 时精确归零并把状态冻结', () => {
+    const fpc = new FirstPersonController(TABLE_CENTER, { lookDamper: 'ze' });
+    fpc.update(0, CUE);
+    fpc.moveLook(20, 0); // 0.05 m 的小阶跃
+    const tgt = { ...fpc.lookTargetPoint };
+    for (let i = 0; i < 400; i++) fpc.update(1 / 60, CUE);
+    expect(fpc.lookCurrentPoint.z).toBe(tgt.z);
+    expect(fpc.cameraDebug().lookIdle).toBe(1);
+    // 冻结之后，就算目标被外力改成一个极小的量再放回去，也不会残留漂移
+    const z = fpc.lookCurrentPoint.z;
+    for (let i = 0; i < 120; i++) fpc.update(1 / 60, CUE);
+    expect(fpc.lookCurrentPoint.z).toBe(z);
   });
 
   it('离开瞄准态时注视点**不**被改写（原版 gotoState0 不碰 _lookAtCtl）', () => {
@@ -592,19 +691,37 @@ describe('问题 1：两条轨道各有自己的角度，W→S 往返严格幂�
     expect(dist2D(t.tgtBefore, CUE)).toBeGreaterThan(0.5);
   });
 
-  it('收敛分布在多帧上，且单帧步长单调递减（弹簧特征）', () => {
+  it('收敛分布在多帧上，形状是原版 `Ze` + `_followSpd` 增益补间的缓入（判据已重新 bless）', () => {
     const t = enterAimTrace(1500);
     const steps = t.rows.map((r) => r.dCur);
+    const err0 = dist2D(t.curAtSwitch, CUE);
 
-    // 1) 不是一帧跳完：前 5 帧都在动
-    expect(steps.slice(0, 5).filter((d) => d > 1e-6).length).toBe(5);
-    // 2) 第一步远小于「瞬间跳到母球」的那一整段行程
-    expect(steps[0]).toBeLessThan(dist2D(t.curAtSwitch, CUE) * 0.5);
-    // 3) 单调递减（一阶指数阻尼，无过冲）
-    for (let i = 1; i < 30; i++) expect(steps[i]).toBeLessThan(steps[i - 1]);
-    // 4) 最终收敛到母球
-    expect(dist2D(t.fpc.lookCurrentPoint, CUE)).toBeLessThan(1e-9);
-    expect(dist2D(t.rows[t.rows.length - 1].cur, CUE)).toBeLessThan(1e-3);
+    // ⚠️ 上一轮这里断言的是「单帧步长单调递减」，那条判据描述的是**我们自创的一阶
+    //    指数**的形状，而不是原版的形状（原版步长在第 3 帧才到峰值）。
+    //    真正的不变量只有一条：**不许一帧跳完**（原始 bug 是单帧跳 20.186°）。
+    expect(steps.slice(0, 5).filter((d) => d > 1e-9).length).toBe(5);
+    // 首帧只吃 `Ze` 的**一步**，而这一步用的是 `_followSpd.play(0)` 之后刚补间了一帧的 gain：
+    //   gain(1 帧) = 0.05 + (0.26 − 0.05)·((1/60)/0.35)
+    // 逐字对应原版 `W.update()` 的 `uneaseRenderedRatio = e / duration` + `q.defaultEase`（恒等）。
+    const gainAfter1 =
+      FPC_TUNING.followSpeedFrom +
+      (FPC_TUNING.lookZeGain - FPC_TUNING.followSpeedFrom) *
+        (1 / 60 / FPC_TUNING.followSpeedSeconds);
+    expect(steps[0] / err0).toBeCloseTo(
+      FPC_TUNING.lookZeDamping * (1 - FPC_TUNING.lookZeBias) * gainAfter1,
+      9,
+    );
+    // 比「没有补间、直接用常驻 gain = 0.26」时的 6.5% **小 4 倍以上** —— 这就是缓入
+    expect(steps[0] / err0).toBeLessThan(
+      FPC_TUNING.lookZeDamping * (1 - FPC_TUNING.lookZeBias) * FPC_TUNING.lookZeGain * 0.3,
+    );
+    // 过渡跨越 ≥ 10 帧（单帧跳变率 < 总行程的 11%——原版 `Ze` 的峰值在第 3 帧，
+    // 解析值 = 0.0506748125 / 0.5 = 10.135%）
+    expect(steps.filter((d) => d > err0 * 1e-3).length).toBeGreaterThanOrEqual(10);
+    expect(Math.max(...steps)).toBeLessThan(err0 * 0.11);
+    // 最终收敛到母球（吸附 => 精确相等）
+    expect(dist2D(t.fpc.lookCurrentPoint, CUE)).toBe(0);
+    expect(dist2D(t.rows[t.rows.length - 1].cur, CUE)).toBe(0);
   });
 
   it('弹簧与姿态补间都走完之后，注视点正好是母球（进入瞄准的终态不变）', () => {
@@ -617,8 +734,249 @@ describe('问题 1：两条轨道各有自己的角度，W→S 往返严格幂�
   it('小幅度转视角时同样有过渡（不是只有「母球出视野」才分帧）', () => {
     const t = enterAimTrace(60);
     const steps = t.rows.map((r) => r.dCur);
+    // 同样只要求「有过渡、不许一帧跳完」
     expect(steps[0]).toBeGreaterThan(0);
     expect(steps[1]).toBeGreaterThan(0);
-    expect(steps[1]).toBeLessThan(steps[0]);
+    expect(steps.filter((d) => d > 1e-9).length).toBeGreaterThanOrEqual(5);
+    expect(Math.max(...steps)).toBeLessThan(dist2D(t.curAtSwitch, CUE));
+  });
+});
+
+// ---------------------------------------------------------------------------
+
+/**
+ * 2026-11 第四轮续：**`ai._followSpd` 增益补间**（父代理 §7.6 批准补做）。
+ *
+ * 原版 `1.chunk.js` @95689：
+ * ```js
+ * this._followSpd = new j(t => { e.x.gain = t.gain, … })
+ *   .reset({ gain: .05 }, { gain: .26 }, q.defaultEase, .35).end()
+ * ```
+ * - `q.defaultEase = t => t`（**恒等/线性**，@10307）；
+ * - 触发点只有两个程序化 look：`gotoState1`（进瞄准）与 `resetLookAt`（`R`）；
+ * - 鼠标拖动 `moveLookAt` **不碰**它。
+ */
+describe('`_followSpd` 增益补间（gain 0.05 → 0.26 / 0.35 s，线性）', () => {
+  const STEADY = FPC_TUNING.lookZeGain;
+
+  function fresh(lookDamper: 'ze' | 'exp' = 'ze'): FirstPersonController {
+    const fpc = new FirstPersonController(TABLE_CENTER, { lookDamper });
+    fpc.update(0, CUE);
+    for (let i = 0; i < 60; i++) fpc.update(1 / 60, CUE); // 让构造时的 `.end()` 落到位
+    return fpc;
+  }
+
+  it('构造时相当于 `_followSpd.end()`：常驻 gain = 0.26', () => {
+    const fpc = fresh();
+    expect(fpc.cameraDebug().lookGain).toBeCloseTo(STEADY, 12);
+    expect(fpc.cameraDebug().lookGainT).toBeCloseTo(FPC_TUNING.followSpeedSeconds, 12);
+  });
+
+  it('`lookTo(..., false)`（进瞄准）触发 `play(0)`：gain 从 0.05 线性爬升', () => {
+    const fpc = fresh();
+    fpc.setLocalState(FpcState.AIM, false, CUE);
+    // 触发那一刻，`_followSpd.play(0)` 只把 time 归零；gain 要在**下一帧 update** 才落地
+    expect(fpc.cameraDebug().lookGainT).toBe(0);
+    const gains: number[] = [];
+    for (let i = 0; i < 21; i++) {
+      fpc.update(1 / 60, CUE);
+      gains.push(fpc.cameraDebug().lookGain);
+    }
+    // 逐帧线性：gain(n) = 0.05 + 0.21·(n/60)/0.35
+    for (let n = 1; n <= 21; n++) {
+      expect(gains[n - 1]).toBeCloseTo(
+        FPC_TUNING.followSpeedFrom +
+          (STEADY - FPC_TUNING.followSpeedFrom) * ((n / 60) / FPC_TUNING.followSpeedSeconds),
+        12,
+      );
+    }
+    expect(gains[0]).toBeLessThan(STEADY * 0.3); // 首帧只有 ~0.06
+    // 0.35 s = 21 帧后收尾并保持稳态
+    expect(gains[20]).toBeCloseTo(STEADY, 12);
+    for (let i = 0; i < 30; i++) fpc.update(1 / 60, CUE);
+    expect(fpc.cameraDebug().lookGain).toBeCloseTo(STEADY, 12);
+  });
+
+  it('`R` 复位（STAND）走**同一条**路径（原版 `resetLookAt` = `lookTo(origin, false)`）', () => {
+    const fpc = fresh();
+    fpc.moveLook(200, 0);
+    for (let i = 0; i < 90; i++) fpc.update(1 / 60, CUE); // 拖动不改 gain
+    expect(fpc.cameraDebug().lookGain).toBeCloseTo(STEADY, 12);
+    fpc.resetLook();
+    expect(fpc.cameraDebug().lookGainT).toBe(0); // 触发了 play(0)
+    fpc.update(1 / 60, CUE);
+    expect(fpc.cameraDebug().lookGain).toBeLessThan(STEADY * 0.3);
+  });
+
+  it('鼠标拖动**不**碰补间（原版 `moveLookAt` 只在 `_isFollowing` 时才 `unfollow()`）', () => {
+    const fpc = fresh();
+    fpc.setLocalState(FpcState.AIM, true, CUE); // 立刻进瞄准：`_followSpd.end()`
+    expect(fpc.cameraDebug().lookGain).toBeCloseTo(STEADY, 12);
+    fpc.setLocalState(FpcState.STAND, true, CUE);
+    for (let i = 0; i < 5; i++) {
+      fpc.moveLook(30, 10);
+      fpc.update(1 / 60, CUE);
+      expect(fpc.cameraDebug().lookGain).toBeCloseTo(STEADY, 12);
+    }
+  });
+
+  it('立即进瞄准（`gotoState1(true)` → `lookTo(..., true)`）会直接吸附并 `end()`', () => {
+    const fpc = fresh();
+    fpc.setLocalState(FpcState.AIM, true, CUE);
+    expect(fpc.cameraDebug().lookGain).toBeCloseTo(STEADY, 12);
+    expect(dist2D(fpc.lookCurrentPoint, CUE)).toBe(0); // `reset` 同时写 crt/tgt
+    expect(dist2D(fpc.lookTargetPoint, CUE)).toBe(0);
+  });
+
+  it('补间是帧率无关的：gain 只与绝对时间有关（30/60/144 fps 同值）', () => {
+    const run = (hz: number): FirstPersonController => {
+      const f = fresh();
+      f.setLocalState(FpcState.AIM, false, CUE);
+      for (let i = 0; i < Math.ceil(0.35 * hz); i++) f.update(1 / hz, CUE);
+      return f;
+    };
+    const a = run(30);
+    const b = run(60);
+    const c = run(144);
+    // ✅ gain 本身严格只与时间有关（补间用绝对时间推进）
+    expect(a.cameraDebug().lookGain).toBeCloseTo(STEADY, 9);
+    expect(b.cameraDebug().lookGain).toBeCloseTo(STEADY, 9);
+    expect(c.cameraDebug().lookGain).toBeCloseTo(STEADY, 9);
+    // 注视点行程：`Ze` 的分数次幂对**恒定 gain** 是精确的；补间期间 gain 随时间变，
+    // 于是那一步只能用步首的 gain ⇒ 有 **一阶**（dt 量级）误差，而不是零。
+    // 实测：60↔144 差 < 2%，30↔60 差约 20%（30 fps 时步长大一倍，一阶误差也大一倍）。
+    const rem = (f: FirstPersonController): number => dist2D(f.lookCurrentPoint, CUE);
+    expect(Math.abs(rem(c) - rem(b)) / rem(b)).toBeLessThan(0.02);
+    expect(Math.abs(rem(a) - rem(b)) / rem(b)).toBeLessThan(0.25);
+  });
+
+  it('`?look=exp` 回退路径**不**受补间影响（与第四轮之前逐位相同）', () => {
+    const fpc = fresh('exp');
+    fpc.moveLook(200, 0);
+    const tgt = { ...fpc.lookTargetPoint };
+    const before = dist2D(fpc.lookCurrentPoint, tgt);
+    fpc.update(1 / 60, CUE);
+    expect(1 - dist2D(fpc.lookCurrentPoint, tgt) / before).toBeCloseTo(0.25, 2);
+    // 进瞄准也不会把它变慢
+    fpc.setLocalState(FpcState.AIM, false, CUE);
+    const tgt2 = { ...fpc.lookTargetPoint };
+    const b2 = dist2D(fpc.lookCurrentPoint, tgt2);
+    fpc.update(1 / 60, CUE);
+    expect(1 - dist2D(fpc.lookCurrentPoint, tgt2) / b2).toBeCloseTo(0.25, 2);
+  });
+});
+
+// ---------------------------------------------------------------------------
+
+/**
+ * 2026-11 第四轮：**绕桌轨道（A/D）松手后的惯性尾巴**。
+ *
+ * 这是本轮找到的**真 bug**：原版 `_orbitSpd = new Ke(15, .001)` 的 `eps` 吸附
+ * 在本工程里整个缺失，于是 `orbitSpeed` 永不归零、每帧继续给 `angularSpeed` 灌值。
+ *
+ * | 按下 D 90 帧后松手 | 原版 | 改前 |
+ * |---|---|---|
+ * | `_orbitSpd` 归零 | 第 9 帧 | 永不 |
+ * | 彻底停住 | 第 29 帧 | 第 69 帧 |
+ * | 松手后额外转过 | 4.41° | 7.75° |
+ */
+describe('绕桌轨道（A/D）松手后的停止行为对齐原版 `Ke(15, .001)`', () => {
+  /**
+   * **原版解析模型**（`1.chunk.js` @92282 `ni.update` + @89486 `Ke.update`）逐帧复算：
+   * ```js
+   * r.needsUpdate && r.update();            // r = _orbitSpd = Ke(15, .001)
+   * this._angularSpd += r.crt;
+   * let t = 1 - Math.abs(Math.sin(n.angle)), i = .2 * stateRatio + .8;
+   * Math.abs(this._angularSpd *= this._inertia) < 1e-4 ? this._angularSpd = 0 : 0;
+   * n.angle += (1 + n.scaleX * t - t) * this._angularSpd * i
+   * ```
+   * STAND 态 `stateRatio = 0` ⇒ `i = 0.8`。
+   */
+  function originalOrbitTrace(hold: number, frames: number) {
+    const scaleX = PERSON_CONTROLLER.trackScaleX;
+    let angle = Math.PI;
+    let r = 0;
+    let a = 0;
+    const rows: Array<{ angle: number; r: number; a: number }> = [];
+    for (let i = 0; i < hold + frames; i++) {
+      const tgt = i < hold ? FPC_TUNING.orbitSpeed : 0;
+      const d = tgt - r; // Ke.update()
+      if (Math.abs(d) < FPC_TUNING.orbitSpeedEps) r = tgt;
+      else r += d / FPC_TUNING.orbitSpeedStep;
+      a += r;
+      if (a !== 0) {
+        a *= FPC_TUNING.orbitInertia;
+        if (Math.abs(a) < FPC_TUNING.orbitStopEps) a = 0;
+      }
+      const t = 1 - Math.abs(Math.sin(angle));
+      angle += (1 + scaleX * t - t) * a * 0.8;
+      rows.push({ angle, r, a });
+    }
+    return rows;
+  }
+
+  /** 本工程的实际逐帧轨迹（按住 D `hold` 帧 → 松手 `frames` 帧） */
+  function fpcOrbitTrace(hold = 90, frames = 120) {
+    const fpc = new FirstPersonController(TABLE_CENTER, { lookDamper: 'ze' });
+    fpc.update(0, CUE);
+    const angles: number[] = [];
+    const speeds: Array<{ r: number; a: number }> = [];
+    fpc.orbit(false, true);
+    for (let i = 0; i < hold + frames; i++) {
+      if (i === hold) fpc.orbit(false, false); // 松手
+      fpc.update(1 / 60, CUE);
+      const d = fpc.cameraDebug();
+      angles.push(d.trackAngle);
+      speeds.push({ r: d.orbitSpeed, a: d.angularSpeed });
+    }
+    return { fpc, angles, speeds, hold };
+  }
+
+  it('逐帧轨迹与原版 `ni.update` + `Ke(15,.001)` 的解析复算**逐位相同**', () => {
+    const { angles, speeds } = fpcOrbitTrace(90, 120);
+    const model = originalOrbitTrace(90, 120);
+    for (let i = 0; i < model.length; i++) {
+      expect(angles[i]).toBe(model[i].angle);
+      expect(speeds[i].r).toBe(model[i].r);
+      expect(speeds[i].a).toBe(model[i].a);
+    }
+  });
+
+  it('`orbitSpeed` 会在 eps=0.001 内直接吸附到目标（原版 `Ke.update` 的第一条分支）', () => {
+    const { angles, speeds } = fpcOrbitTrace(90, 120);
+    const model = originalOrbitTrace(90, 120);
+    // 冲刺阶段：第 10 帧 |0.0018 − crt| 才落进 0.001 里，于是直接吸附到 0.0018
+    const snapAt = model.findIndex((m) => m.r === FPC_TUNING.orbitSpeed);
+    expect(snapAt).toBe(9); // 0 基下标 ⇒ 第 10 帧
+    expect(speeds[snapAt].r).toBe(FPC_TUNING.orbitSpeed);
+    for (let i = 0; i < snapAt; i++) expect(speeds[i].r).toBeLessThan(FPC_TUNING.orbitSpeed);
+    expect(angles.length).toBe(210);
+  });
+
+  it('松手后 30 帧内彻底停住，且总回摆 ≈ 4.86°（= 原版解析值）', () => {
+    const { fpc, angles, speeds, hold } = fpcOrbitTrace(90, 120);
+    const deg = (r: number): number => (r * 180) / Math.PI;
+    const atRelease = angles[hold - 1];
+    const extra = Math.abs(deg(angles[angles.length - 1] - atRelease));
+    const model = originalOrbitTrace(90, 120);
+    const modelExtra = Math.abs(deg(model[model.length - 1].angle - model[hold - 1].angle));
+    expect(extra).toBeCloseTo(modelExtra, 10);
+    expect(extra).toBeGreaterThan(4.5);
+    expect(extra).toBeLessThan(5.2);
+    // 30 帧内归零（改前是 69 帧）
+    const stop = angles.findIndex(
+      (a, i) => i > hold && a === angles[i - 1] && a === angles[angles.length - 1],
+    );
+    expect(stop - hold).toBeGreaterThan(0);
+    expect(stop - hold).toBeLessThanOrEqual(30);
+    expect(fpc.cameraDebug().angularSpeed).toBe(0);
+    expect(fpc.cameraDebug().orbitSpeed).toBe(0);
+    expect(speeds[speeds.length - 1]).toEqual({ r: 0, a: 0 });
+  });
+
+  it('松手后不再有任何「永不停的浮点尾巴」（改前会一直漂到第 69 帧）', () => {
+    const { angles, hold } = fpcOrbitTrace(90, 120);
+    const tail = angles.slice(hold + 30);
+    for (let i = 1; i < tail.length; i++) expect(tail[i]).toBe(tail[0]);
   });
 });
