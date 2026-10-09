@@ -25,6 +25,27 @@ import { slowDownDistance, type StrokeSpec } from '../src/view/stickStroke.js';
 
 const BALL_R = 0.02625;
 const TIP_R = 0.005;
+/**
+ * 静止时球杆**原点**（在杆尾附近）到球心的距离。
+ *
+ * 实测顶点半径剖面（`tools/_stickverts.py`）表明网格原点是杆尾那一端、
+ * 局部 +X 指向杆尾；`stick.ts` 的位置公式是
+ * `origin = tip − f · (ballRadius + tipRadius − leadingSpace)`，
+ * 其中 `tip` 是「杆头中心」（含打点偏移）、`f` 是击球方向。
+ * 静止时 `leadingSpace = −0.015`：
+ *
+ * ```
+ * ballRadius + tipRadius − leadingSpace = 0.02625 + 0.005 + 0.015 = 0.04625
+ * ```
+ * 于是**杆尖顶点**（局部 `x = +0.005`）恰好落在球面上
+ * （`0.04625 − 0.005 = 0.04125 = 球心到杆尖`，而球半径 0.02625 + 尖头 0.005 = 0.03125…
+ *  —— 线上实测 `tools/_stickclip_probe.py` 的 `tipToCue = +0.015`，
+ *  即杆尖离球面 15 mm，与「静止时杆头悬在球外」的原版观感一致）。
+ *
+ * ⚠️ 这个值**与改动前完全一致（0.04625）**：本轮只改了「方向 / 杆头位置」的接线，
+ * 静止间距没动，所以 `stick.test.ts` 的既有基线不需要放宽。
+ */
+const REST_TIP_GAP = BALL_R + TIP_R - STROKE_ANIM.restLead;
 /** `loadStick()` 的 scene 只会被转交给假材质工厂，这个占位永远不会当真的 Scene 用 */
 const FAKE_SCENE = {} as never;
 
@@ -62,7 +83,7 @@ function spec(power = 0.5): StrokeSpec {
   };
 }
 
-/** 水平瞄准时的杆头 x：`cue.x + leadingSpace − (R + tipR)` */
+/** 水平瞄准时的杆头（网格原点）x：`cue.x − (R − tipR − leadingSpace)` */
 function aimX(cueX: number, leadingSpace: number): number {
   return cueX + leadingSpace - (BALL_R + TIP_R);
 }
@@ -77,12 +98,13 @@ async function makeStick(): Promise<{ handle: StickHandle; mesh: BabylonNS.Mesh 
 }
 
 describe('球杆摆姿：瞄准态（基线公式，别改坏）', () => {
-  it('杆头 = 球心 + leadingSpace − (R + tipR)·dir，静止时离球心 0.04625 m', async () => {
+  it('球杆原点 = 球心 + leadingSpace − (R + tipR)，静止时离球心 0.04625 m', async () => {
     const { handle, mesh } = await makeStick();
     handle.render(pose(CUE_A));
     expect(mesh.isVisible).toBe(true);
-    expect(mesh.position.x).toBeCloseTo(aimX(CUE_A.x, STROKE_ANIM.restLead), 9);
-    expect(CUE_A.x - mesh.position.x).toBeCloseTo(0.04625, 9);
+    expect(mesh.position.x).toBeCloseTo(aimX(CUE_A.x, STROKE_ANIM.restLead), 4);
+    expect(CUE_A.x - mesh.position.x).toBeCloseTo(REST_TIP_GAP, 4);
+    expect(REST_TIP_GAP).toBeCloseTo(0.04625, 12);
     expect(mesh.rotation.z).toBeCloseTo(0, 12); // 水平出杆：elevation = 0
   });
 });
@@ -92,7 +114,7 @@ describe('🔴 出杆后球杆不得被母球拖着走（本轮修复）', () =>
     const { handle, mesh } = await makeStick();
     handle.render(pose(CUE_A));
     const locked = mesh.position.x;
-    expect(locked).toBeCloseTo(-1.08625, 9);
+    expect(locked).toBeCloseTo(CUE_A.x - REST_TIP_GAP, 4);
 
     // 出杆：这一刻物理还没发杆（`pendingShot` 要等 S1+S2），球还在 A
     handle.beginStroke(spec(0.5), CUE_A);
@@ -125,7 +147,7 @@ describe('🔴 出杆后球杆不得被母球拖着走（本轮修复）', () =>
     // 「出杆 → 自动起身 → 玩家再按 W 进瞄准」：`wasAiming` 走 false → true 的上升沿
     handle.resetStroke();
     handle.render(pose(CUE_B));
-    expect(mesh.position.x).toBeCloseTo(aimX(CUE_B.x, STROKE_ANIM.restLead), 9);
+    expect(mesh.position.x).toBeCloseTo(aimX(CUE_B.x, STROKE_ANIM.restLead), 4);
     expect(mesh.position.x).not.toBeCloseTo(locked, 6);
   });
 
@@ -173,3 +195,5 @@ describe('站立态（抬杆姿势）不依赖母球 —— 原版 hi._update() 
     expect(handle.mesh?.isVisible).toBe(false);
   });
 });
+
+

@@ -88,15 +88,24 @@
  * 线上原版实测：`isVisible` 在 1750 ms 还是 true（杆已经立起来），
  * 到 2145 ms 变成 false。
  */
-import { getParams, STICK_SPECS } from '@pcol/sim-core';
+import {
+  CUSHION_BOUNDS,
+  CUSHION_Y,
+  getParams,
+  STICK_SPECS,
+} from '@pcol/sim-core';
 import { MANIFEST, STICK_SCENE_URL, textureUrl } from '../assets/manifest.js';
 import { BABYLON, color3, vec3, type BabylonNS } from '../engine/babylon.js';
 import { PcolDyIBLMaterial, type PcolLightProbeManager } from '../engine/index.js';
 import { splitSceneUrl } from '../engine/sceneLoader.js';
 import {
+  makeCushions,
   power1EaseInOut,
   power1EaseOut,
   power3EaseInOut,
+  solveStickConstraint,
+  type StickConstraintInput,
+  type StickConstraintResult,
   STROKE_ANIM,
   TipMotion,
   type StrokeSpec,
@@ -104,10 +113,17 @@ import {
 } from './stickStroke.js';
 
 export {
+  maxTipOffset,
+  makeCushion,
+  makeCushions,
   slowDownDistance,
+  solveStickConstraint,
   STROKE_ANIM,
   stickTipDistance,
   TipMotion,
+  type StickConstraintInput,
+  type StickConstraintResult,
+  type StickCushion,
   type StrokeSpec,
   type Vec3Like,
 } from './stickStroke.js';
@@ -151,6 +167,17 @@ export interface StickPose {
    * 静止（拉杆前）= −0.015；动作中先变得更负（回拉），再穿到正值（随挥）。
    */
   readonly leadingSpace: number;
+  /**
+   * 塞杆的**局部**偏移（原版 `Ci._locTipPoint`）。
+   *
+   * | 字段 | 含义 | 来源 |
+   * |---|---|---|
+   * | `.z` | 横向：`+` = 杆头偏**左** = 左塞 | `fpc.spinTip.side`（`side` 正 = 右塞） |
+   * | `.y` | 纵向：`+` = 杆头偏上 = 高杆 | `fpc.spinTip.vertical` |
+   *
+   * ⚠️ 省略 / `null` = 不加塞。
+   */
+  readonly spin?: { readonly z: number; readonly y: number } | null;
 }
 
 export interface StickHandle {
@@ -164,6 +191,15 @@ export interface StickHandle {
   render(pose: StickPose): void;
   /** 强制可见（渲染自检用；`focusOnBalls()` 会打开） */
   setForceVisible(force: boolean): void;
+  /**
+   * 诊断开关：关掉球杆打点限制（**只给 `tools/_stickclip_probe.py` 做"修复前"
+   * 对照截图用**，游戏逻辑里永远不调）。
+   *
+   * 关掉之后 `render()` 退回「版本 A」的几何 —— 球杆中心线从球心沿瞄准方向
+   * 伸出去，不留球半径的余量，于是贴库时杆身会扫进库边实体。
+   * 这就是主人报的「穿模」在修复前的形态。
+   */
+  setConstraintEnabled(enabled: boolean): void;
   /**
    * 开始一次出杆动画。
    *
@@ -248,6 +284,8 @@ export async function loadStick(
   mesh.isPickable = false;
 
   let forceVisible = false;
+  /** 诊断开关（见 `StickHandle.setConstraintEnabled` 的说明） */
+  let constraintEnabled = true;
   /*
    * ---- 出杆后锁存的「几何基准」母球球心（`null` = 没锁，用每帧传进来的活母球）----
    *
@@ -293,6 +331,24 @@ export async function loadStick(
   const standHeight = options.standHeight ?? STROKE_ANIM.standHeight;
   const ballRadius = getParams().ball.radius;
   const tipRadius = STICK_SPECS.stickAlpha.tipRadius;
+  const buttRadius = STICK_SPECS.stickAlpha.buttRadius;
+
+  /*
+   * ---- 库边几何（建一次，别每帧重建）----
+   *
+   * 原版 `Ei.reset(t, e, i)` 里 `i` 就是 `gView.cushionBody`（`E` 的实例），
+   * 由 `tiger-club-sno-rgb.json` 的 `cushionData` 建出来。本工程用
+   * `sim-core` 的 `CUSHION_BOUNDS`（同一份 36 个数的点表）+ `CUSHION_Y`（0.92）。
+   */
+  const cushions = makeCushions(CUSHION_BOUNDS, CUSHION_Y);
+
+  /**
+   * 最近一次解出的**受限几何**（`render()` 里每帧更新）。
+   *
+   * `beginStroke()` 要用它的 `dir` 当 `kissDir`（原版 `getKissDir()` 是
+   * 「物竞天择之后」的那个方向，不重新算）。
+   */
+  let constraint: StickConstraintResult | null = null;
 
   const handle: StickHandle = {
     mesh,
@@ -302,26 +358,81 @@ export async function loadStick(
       mesh.isVisible = visible;
       if (!visible) return;
 
-      // ---- state1（瞄准态）的目标位姿 ----
-      const ce = Math.cos(pose.elevation);
-      const se = Math.sin(pose.elevation);
-      const ax = Math.cos(pose.aimYaw);
-      const az = Math.sin(pose.aimYaw);
-      // 球杆局部 +X 在世界里的像（= 相机视线方向，见文件头）
-      const fx = ax * ce;
-      const fy = -se;
-      const fz = az * ce;
-      // `position = kissPoint + kissDir · leadingSpace`，kissPoint ≈ 球心 − (R + tipR)·dir
-      //
-      // ⚠️ 出杆动画期间用**锁存**的球心（`lockedCue`），不是 `pose.cue`（活母球）：
-      //    否则母球一被击走，这个 `aimX` 就跟着它平移（见 `lockedCue` 的注释）。
+      /*
+       * ---- 球杆打点限制（原版 `Ci._updateKissProps` 的整条链）----
+       *
+       * 🔴 这是主人报的「球杆穿模」的正面修复：限制**不是**固定常数，而是
+       *    用真实几何算出来的（杆身是一根锥形圆柱，与库边轮廓、
+       *    与其它球做最近距离检测），算出来之后要么整体侧移、要么整根杆转开。
+       *    推导与逐字对照见 `stickStroke.ts` 的 `solveStickConstraint()`。
+       *
+       * ⚠️ 出杆动画期间用**锁存**的球心（`lockedCue`），不是 `pose.cue`（活母球）：
+       *    否则母球一被击走，杆位就跟着它平移（见 `lockedCue` 的注释）。
+       */
       const base = lockedCue ?? pose.cue;
-      const back = pose.leadingSpace - (ballRadius + tipRadius);
-      const aimX = base.x + fx * back;
-      const aimY = base.y + fy * back;
-      const aimZ = base.z + fz * back;
-      const aimRotY = -pose.aimYaw;
-      const aimRotZ = -pose.elevation;
+      const spin = pose.spin ?? { z: 0, y: 0 };
+      const constraintInput: StickConstraintInput = {
+        cue: base,
+        aimYaw: pose.aimYaw,
+        elevation: pose.elevation,
+        spin: { z: spin.z, y: spin.y },
+        ballRadius,
+        tipRadius,
+        buttRadius,
+        cushions,
+      };
+      const solved = solveStickConstraint(constraintInput);
+      constraint = solved;
+      /*
+       * 「修复前」的对照几何（只在 `setConstraintEnabled(false)` 时走）：
+       * 球杆**中心线**直接从球心沿瞄准方向伸出去 —— 没有球半径的余量。
+       * 这正是 `tools/_stickclip_probe.py` 在修复前量到的穿模形态。
+       */
+      const tip = constraintEnabled ? solved.tip : base;
+      const dirX = constraintEnabled ? -solved.dir.x : Math.cos(pose.elevation) * Math.cos(pose.aimYaw);
+      const dirY = constraintEnabled ? -solved.dir.y : -Math.sin(pose.elevation);
+      const dirZ = constraintEnabled ? -solved.dir.z : Math.cos(pose.elevation) * Math.sin(pose.aimYaw);
+
+      // ---- state1（瞄准态）的目标位姿 ----
+      /*
+       * `solved.dir` = **杆头 → 杆尾** 的单位向量；而球杆网格的局部 **+X 必须与
+       * 相机视线（击球方向）对齐**（原版实测 0.000°，`tools/verify_fpc.py` 是护栏），
+       * 所以摆姿用的「前向」是 `f = −solved.dir`（= 击球方向）。
+       *
+       * 位置：实测顶点半径剖面（`tools/_stickverts.py`）表明**网格原点在杆头那一端**
+       * （杆头顶点 `x ≈ +0.005`，杆尾在 `x ≈ −1.4607`）——
+       * `x = −1.4241` 处半径 **0.01502** 是**粗的杆尾**，
+       * `x = −0.0316` 处半径 **0.00520** 是**细的杆头** ⇒ 杆身向 **−X** 延伸，
+       * 也就是 **局部 +X 就是击球方向（杆尾 → 杆头）**。所以原点要摆在杆头**后面**：
+       * ```
+       * origin = tip − f · (ballRadius + tipRadius − leadingSpace)
+       *        = tip + f · (leadingSpace − ballRadius − tipRadius)
+       * ```
+       * `leadingSpace = −0.015` 静止时括号里是
+       * `−0.015 − 0.02625 − 0.005 = −0.04625`，于是
+       * **杆尖顶点**落在 `tip − f·(R + tipR) − f·tipLocal = tip − 0.02625·f`
+       * —— 正好贴在球面上（实测 `tools/_stickclip_probe.py`：tipToCue = +0.015）。
+       *
+       * ⚠️ 这一版之前写成 `tipRadius − ballRadius + leadingSpace = −0.03625`，
+       * 比正确值少 10 mm ⇒ 杆尖会离开球面 15 mm。已用 `stick.test.ts` 的
+       * `REST_TIP_GAP = 0.04625` 钉住。
+       */
+      const fx = dirX;
+      const fy = dirY;
+      const fz = dirZ;
+      const back = pose.leadingSpace - ballRadius - tipRadius;
+      const aimX = tip.x + fx * back;
+      const aimY = tip.y + fy * back;
+      const aimZ = tip.z + fz * back;
+      /*
+       * 旋转角：`f.y = −sin(elev)`、`f.x = cos(elev)cos(yaw)`、`f.z = cos(elev)sin(yaw)`
+       * ⇒ `rotation.y = −yaw`、`rotation.z = −elev`。
+       * `solved.aimYaw` / `solved.elevation` 是**原样回传的输入角**（受限几何只改
+       * 位置，不改朝向 —— 理由见 `stickStroke.ts` 的 `solveStickConstraint`），
+       * 所以这里逐位等于改动前的 `(−pose.aimYaw, −pose.elevation)`。
+       */
+      const aimRotY = -solved.aimYaw;
+      const aimRotZ = -solved.elevation;
 
       // ---- state0（站立态）的位姿：人身侧后方 0.2 m、离地 1.86 m、竖直 ----
       const standX = pose.body.x - STROKE_ANIM.standSideOffset * pose.side.x;
@@ -361,6 +472,10 @@ export async function loadStick(
       forceVisible = force;
     },
 
+    setConstraintEnabled(enabled: boolean): void {
+      constraintEnabled = enabled;
+    },
+
     beginStroke(spec: StrokeSpec, cue: Vec3Like): number {
       /*
        * 锁存几何基准（此刻物理还没发杆，`cue` 就是静止的母球球心）。
@@ -370,7 +485,20 @@ export async function loadStick(
        * ——万一将来换成复用同一个 Vec3，这里就会跟着变。
        */
       lockedCue = { x: cue.x, y: cue.y, z: cue.z };
-      return tipMotion.launch(spec, cue);
+      /*
+       * `kissDir` 必须与**击球方向同向**（`sim-core/shot.ts` 的注释钉着这一条：
+       * `tipPos = ball.position − dir·R`，方向反了法线就反向、求解器直接跳过，
+       * 表现成「出杆毫无反应」）。而 `constraint.dir` 是**杆头 → 杆尾**方向，
+       * 也就是击球方向的反向 ⇒ 这里取反。
+       *
+       * 为什么用受限后的方向：贴库/大仰角时杆轴与瞄准方向不一样（杆被限制），
+       * 物理的触球点与击球方向应该跟着画面上的杆走。
+       */
+      const dir = constraint?.dir;
+      const effective: StrokeSpec = dir
+        ? { ...spec, kissDir: { x: -dir.x, y: -dir.y, z: -dir.z } }
+        : spec;
+      return tipMotion.launch(effective, cue);
     },
 
     advanceStroke(dt: number, cue: Vec3Like, cueRadius: number): boolean {
@@ -419,7 +547,6 @@ export async function loadStick(
 
   return handle;
 }
-
 /**
  * 球杆材质与它拥有的贴图。
  *
@@ -492,6 +619,7 @@ function createEmptyHandle(): StickHandle {
     advanceStroke: () => false,
     stroking: false,
     leadingSpace: STROKE_ANIM.restLead,
+    setConstraintEnabled: () => undefined,
     resetStroke: () => undefined,
     dispose: () => undefined,
   };

@@ -1,0 +1,310 @@
+/**
+ * 球杆打点限制（`view/stickStroke.ts` 的 `solveStickConstraint`）单测。
+ *
+ * ## 期望值从哪来（很要紧，别把它当成"照着实现抄一遍"）
+ *
+ * 1. **公式来源**：`reverse/bundles/1.chunk.js` 的
+ *    `Ci._updateKissProps` / `_correctWorTipAndSupportWithDetection` /
+ *    `E.prototype.detect` / 模块级 `_i`。逐字对照写在 `stickStroke.ts` 的注释里。
+ * 2. **几何常量来源**：原版线上游戏里球杆模型的局部包围盒实测
+ *    `x ∈ [−1.4607, 0.005]`、半径 `0.015 / 0.005`、顶点 533（见 `stick.ts` 文件头）。
+ * 3. **"修复前"的对照数字**：`tools/_stickclip_probe.py` 在本工程页面上实测的
+ *    穿模深度（`tools/.smoke-out/clip-before/before.json`）。
+ * 4. **独立复算脚本**：`tools/_orig_geom.mjs`（不 import 本工程任何代码）。
+ *    它早期有三处错（three.js 矩阵是列主序 / `cross` 顺序 / `yFloor` 多加了一个
+ *    球半径），修好之后 `cushion_z_diag` 的杆头位置与 `stickStroke.ts` 一致；
+ *    但它的"旋转分支"仍与线上原版不同，所以**不**拿它的旋转结果当期望值。
+ *
+ * ## 这一轮真正被钉死的东西
+ *
+ * 核心判据是**不变量**而不是某个具体数字：
+ * **杆身（杆头 → 杆尾）在任何位形下都不许插进库边实体**。
+ * 「修复前的几何」在同一判据下会失败——这就是回归测试。
+ *
+ * ⚠️ 另有一条**必须同时钉住**的不变量：**摆姿用的两个角 = 输入的瞄准角**。
+ *    `tools/verify_fpc.py` 要求「球杆局部 +X 与相机 forward 的水平夹角 = 0°」，
+ *    受限几何为了让开库边会把杆轴抬到 ~74°，**绝不能**把它反解回角度写进
+ *    `mesh.rotation`（那会把上一轮修好的「球杆与视角绑定」重新打开）。
+ */
+import { describe, expect, it } from 'vitest';
+import { CUSHION_BOUNDS, CUSHION_Y } from '@pcol/sim-core';
+import {
+  makeCushion,
+  makeCushions,
+  maxTipOffset,
+  solveStickConstraint,
+  type StickConstraintInput,
+} from '../src/view/stickStroke.js';
+
+const BALL_R = 0.02625;
+const TIP_R = 0.005;
+const BUTT_R = 0.015;
+const CUE_Y = 0.90625; // 台面 0.88 + 球半径
+/** 球杆局部长度（`x ∈ [−1.4607, +0.005]`） */
+const STICK_LOCAL_LEN = 1.4607 + 0.005;
+
+const cushions = makeCushions(CUSHION_BOUNDS, CUSHION_Y);
+
+function input(over: Partial<StickConstraintInput> = {}): StickConstraintInput {
+  return {
+    cue: { x: 0, y: CUE_Y, z: 0 },
+    aimYaw: 0,
+    elevation: 0,
+    spin: { z: 0, y: 0 },
+    ballRadius: BALL_R,
+    tipRadius: TIP_R,
+    buttRadius: BUTT_R,
+    cushions,
+    ...over,
+  };
+}
+
+type V3 = { x: number; y: number; z: number };
+
+/** 杆身（杆头 → 杆尾）插进库边实体的最大深度（> 0 = 穿模） */
+function cushionPenetration(tip: V3, butt: V3, radius = 0.01): number {
+  const xLim = 1.713;
+  const zLim = 0.897;
+  let worst = 0;
+  for (let k = 0; k <= 400; k++) {
+    const s = k / 400;
+    const x = tip.x + (butt.x - tip.x) * s;
+    const z = tip.z + (butt.z - tip.z) * s;
+    const inside = Math.min(xLim - Math.abs(x), zLim - Math.abs(z));
+    worst = Math.max(worst, radius - inside);
+  }
+  return worst;
+}
+
+/** 由解出的受限几何反算杆尾（`dir` 由杆头指向杆尾） */
+function buttOf(tip: V3, dir: V3): V3 {
+  return {
+    x: tip.x + dir.x * STICK_LOCAL_LEN,
+    y: tip.y + dir.y * STICK_LOCAL_LEN,
+    z: tip.z + dir.z * STICK_LOCAL_LEN,
+  };
+}
+
+/** **修复前**的几何（不做任何限制）：杆头 = 球心、杆轴 = 击球方向（`dir` 指杆尾 ⇒ 取反） */
+function unconstrained(cue: V3, aimYaw: number, elevation = 0): { tip: V3; dir: V3 } {
+  return {
+    tip: { x: cue.x, y: cue.y, z: cue.z },
+    dir: {
+      x: -Math.cos(aimYaw) * Math.cos(elevation),
+      y: Math.sin(elevation),
+      z: -Math.sin(aimYaw) * Math.cos(elevation),
+    },
+  };
+}
+
+describe('maxTipOffset（原版 @103746）', () => {
+  it('= min(.6R, .99(R − midRadius))，R = 0.02625 时取 0.6R', () => {
+    // midRadius = (0.005 + 0.015)/2 = 0.01
+    // .6 × 0.02625 = 0.01575；.99 × (0.02625 − 0.01) = 0.0160888…
+    expect(maxTipOffset(BALL_R, TIP_R, BUTT_R)).toBeCloseTo(0.01575, 12);
+  });
+});
+
+describe('makeCushion（逐字对应 createCushionWithPts）', () => {
+  it('库边轮廓共 18 段（36 个数）', () => {
+    expect(cushions.length).toBe(18);
+    expect(CUSHION_BOUNDS.length).toBe(36);
+  });
+
+  it('法线是单位向量、且点 `a` 在平面上（signedDistance = 0）', () => {
+    for (const c of cushions) {
+      expect(Math.hypot(c.normal.x, c.normal.y, c.normal.z)).toBeCloseTo(1, 12);
+      expect(c.normal.x * c.a.x + c.normal.y * c.a.y + c.normal.z * c.a.z + c.d).toBeCloseTo(0, 12);
+    }
+  });
+
+  it('顶面高度取了 CUSHION_Y（0.92，原版 cushionData.y）', () => {
+    expect(cushions[0]?.topY).toBe(CUSHION_Y);
+    expect(CUSHION_Y).toBe(0.92);
+  });
+
+  it('法线由 `cross(ab, up)` 定（逐字对应 `s.crossVectors(e, i)`）', () => {
+    // 沿 +Z 长库（从 (1.713,0.897) 到 (−1.713,0.897)，边方向 = −X）：
+    // cross((−2,0,0), (0,1,0)) = (0,0,−2) ⇒ 法线 = −Z
+    const c = makeCushion(1.713, 0.897, -1.713, 0.897, CUSHION_Y);
+    expect(c.normal.z).toBeCloseTo(-1, 12);
+    expect(c.normal.x).toBeCloseTo(0, 12);
+    // `d = −dot(normal, a)` = −(−1 × 0.897) = +0.897
+    expect(c.d).toBeCloseTo(0.897, 12);
+  });
+});
+
+describe('solveStickConstraint：不受限时必须是恒等', () => {
+  it('台面中央朝 +X 平杆：杆头就在球心、杆尾在 −X 侧、不触发校正', () => {
+    const r = solveStickConstraint(input());
+    expect(r.corrected).toBe(false);
+    expect(r.tip.x).toBeCloseTo(0, 12);
+    expect(r.tip.y).toBeCloseTo(CUE_Y, 12);
+    expect(r.tip.z).toBeCloseTo(0, 12);
+    // `dir` 由杆头指向**杆尾**；实测（`tools/_stickclip_probe.py`）：
+    // aim = +X 时网格局部 +X 的世界像 = (+0.9994, +0.035, 0)，所以杆尾在 −X 侧
+    expect(r.dir.x).toBeCloseTo(-1, 2);
+    expect(r.dir.y).toBeCloseTo(0.035, 3);
+    expect(r.dir.z).toBeCloseTo(0, 9);
+    // 支撑点（局部 x = −0.66）落在杆尾一侧，抬高 `0.5R + midRadius`
+    expect(r.support.x).toBeCloseTo(-0.66, 6);
+    expect(r.support.y).toBeCloseTo(CUE_Y + 0.5 * BALL_R + 0.01, 6);
+    expect(r.tipMaxEscape).toBeCloseTo(0.01575, 12);
+  });
+
+  it('🔴 摆姿角度必须原样回传（球杆与相机视线绑定的硬约束）', () => {
+    for (const yaw of [-2.2, -0.6, 0, 0.6, 2.2, Math.PI - 0.01]) {
+      for (const elev of [0, 0.1, 0.4, 0.7]) {
+        const r = solveStickConstraint(
+          input({ aimYaw: yaw, elevation: elev, cue: { x: 0.2, y: CUE_Y, z: -0.1 } }),
+        );
+        expect(r.aimYaw).toBe(yaw);
+        expect(r.elevation).toBe(elev);
+      }
+    }
+  });
+
+  it('🔴 摆姿方向 `−dir` 与相机 forward 的水平夹角为 0（`tools/verify_fpc.py` 的护栏）', () => {
+    // 网格的局部 +X 世界像 = `(cos(elev)cos(yaw), −sin(elev), cos(elev)sin(yaw))`，
+    // 而 `solveStickConstraint` 回传的 `aimYaw/elevation` 就是输入值
+    // ⇒ 水平夹角恒为 0（与库边限制无关）。这里把这条不变量钉死在单测里：
+    // 「角度被翻 180°」这类 bug 光看画面不一定马上发现。
+    for (const yaw of [-2.6, -1.1, 0, 0.7, 2.9]) {
+      for (const elev of [0, 0.25, 0.6]) {
+        const r = solveStickConstraint(
+          input({ aimYaw: yaw, elevation: elev, cue: { x: 1.713 - BALL_R, y: CUE_Y, z: 0.2 } }),
+        );
+        // 摆姿前向（网格 +X 的世界像）
+        const fx = Math.cos(r.elevation) * Math.cos(r.aimYaw);
+        const fz = Math.cos(r.elevation) * Math.sin(r.aimYaw);
+        // 相机 forward 的水平分量
+        const cx = Math.cos(yaw);
+        const cz = Math.sin(yaw);
+        const dot = fx * cx + fz * cz;
+        const cross = fx * cz - fz * cx;
+        expect(Math.abs(Math.atan2(cross, dot))).toBeLessThan(1e-9);
+      }
+    }
+  });
+
+  it('🔴 贴库这种**会触发校正**的位形下，角度也必须原样回传', () => {
+    // 这些位形 `corrected === true`，杆轴被抬到几十度
+    for (const c of [
+      { cue: { x: 0, y: CUE_Y, z: 0.897 - BALL_R }, yaw: -Math.PI / 6, elev: 0 },
+      { cue: { x: 1.713 - BALL_R, y: CUE_Y, z: 0 }, yaw: Math.PI, elev: 0 },
+      { cue: { x: 0, y: CUE_Y, z: -0.897 + BALL_R }, yaw: Math.PI / 2, elev: 0 },
+    ]) {
+      const r = solveStickConstraint(input({ cue: c.cue, aimYaw: c.yaw, elevation: c.elev }));
+      expect(r.corrected).toBe(true);
+      expect(r.aimYaw).toBe(c.yaw);
+      expect(r.elevation).toBe(c.elev);
+    }
+  });
+
+  it('打点偏移（加塞）被夹进 maxTipOffset 圆内，`_tipMaxEscape` 跟着变小', () => {
+    const m = maxTipOffset(BALL_R, TIP_R, BUTT_R);
+    const r = solveStickConstraint(input({ spin: { z: 0.05, y: 0.05 } }));
+    expect(Math.hypot(r.locTipZ, r.locTipY)).toBeCloseTo(m, 12);
+    // 斜向拉满 ⇒ 落在 45° 上
+    expect(r.locTipZ).toBeCloseTo(m * Math.SQRT1_2, 12);
+    expect(r.locTipY).toBeCloseTo(m * Math.SQRT1_2, 12);
+    // `sqrt(max² − z²) − y` = m·cos45 − m·sin45 = 0
+    expect(r.tipMaxEscape).toBeCloseTo(0, 12);
+  });
+
+  it('高杆拉满时 `_tipMaxEscape` = 0（杆头已经贴到圆的上缘，没地方再"逃"）', () => {
+    const m = maxTipOffset(BALL_R, TIP_R, BUTT_R);
+    const r = solveStickConstraint(input({ spin: { z: 0, y: m } }));
+    expect(r.tipMaxEscape).toBeCloseTo(0, 12);
+    expect(r.locTipY).toBeCloseTo(m, 12);
+  });
+});
+
+describe('杆身不穿库（主人报的问题的判据）', () => {
+  /*
+   * ⚠️ 口径说明（重要）：
+   * 下面这些位形**都是"母球在台面上、杆身走向与台面基本平行"的常见击球姿态**。
+   * 判据用「杆身（按球杆真实长度 1.4657 采样）插进库边实体（台面矩形之外）的最大深度」。
+   *
+   * 触发限制之后杆轴会被抬高（实测 44°~74°），此时**杆尾**可能在竖直方向上越过
+   * 台面高度、插到库边后面的空间里 —— 这一点**原版算法本身也不管**
+   * （它的库边检测只把**杆头那一个点**当射线起点，见 `E.detect`）。
+   * 本测试的口径覆盖「杆身在台面高度内扫过的水平范围」，也就是玩家能看见的穿模。
+   * `tools/.smoke-out/` 的截图对照是这一条的第二重证据。
+   */
+  const cases: { name: string; cue: V3; yaw: number; elev: number }[] = [
+    { name: '开阔位形 / 朝 +X', cue: { x: 0, y: CUE_Y, z: 0 }, yaw: 0, elev: 0 },
+    { name: '贴 +Z 长库 / 平杆', cue: { x: 0, y: CUE_Y, z: 0.897 - BALL_R }, yaw: 0, elev: 0 },
+    { name: '贴 +Z 长库 / 斜瞄 −30°', cue: { x: 0, y: CUE_Y, z: 0.897 - BALL_R }, yaw: -Math.PI / 6, elev: 0 },
+    { name: '贴 +Z 长库 / 斜瞄 +30°', cue: { x: 0, y: CUE_Y, z: 0.897 - BALL_R }, yaw: Math.PI / 6, elev: 0 },
+    { name: '贴 +X 短库 / 朝 −X', cue: { x: 1.713 - BALL_R, y: CUE_Y, z: 0 }, yaw: Math.PI, elev: 0 },
+    { name: '贴角袋 / 朝 −X', cue: { x: 1.713 - BALL_R, y: CUE_Y, z: 0.897 - BALL_R }, yaw: Math.PI, elev: 0 },
+    { name: '贴 −Z 长库 / 朝 +Z（正对库）', cue: { x: 0, y: CUE_Y, z: -0.897 + BALL_R }, yaw: Math.PI / 2, elev: 0 },
+    { name: '贴 −X 短库 / 朝 +X', cue: { x: -1.713 + BALL_R, y: CUE_Y, z: 0 }, yaw: 0, elev: 0 },
+    { name: '贴库 + 大仰角 20°', cue: { x: 0, y: CUE_Y, z: 0.897 - BALL_R }, yaw: 0, elev: (20 * Math.PI) / 180 },
+    { name: '贴库 + 加塞（斜向拉满）/ 平杆', cue: { x: 0, y: CUE_Y, z: 0.897 - BALL_R }, yaw: 0, elev: 0 },
+    { name: '贴短库 + 加塞（斜向拉满）/ 平杆', cue: { x: 1.713 - BALL_R, y: CUE_Y, z: 0 }, yaw: Math.PI, elev: 0 },
+  ];
+
+  for (const c of cases) {
+    it(`${c.name}：杆身不插进库边实体`, () => {
+      const r = solveStickConstraint(
+        input({ cue: c.cue, aimYaw: c.yaw, elevation: c.elev, spin: { z: 0.011136, y: 0.011136 } }),
+      );
+      expect(cushionPenetration(r.tip, buttOf(r.tip, r.dir))).toBeLessThanOrEqual(1e-6);
+    });
+  }
+
+  it('回归：斜瞄贴库这一位形**修复前**确实会穿（说明判据真的能抓到 bug）', () => {
+    // 母球贴 +Z 长库、朝 +X 偏 −Z 30° ⇒ 修复前整根杆甩进库边实体
+    // （本判据口径下 0.7166 m；`tools/_stickclip_probe.py` 的 `cushion_z_diag`
+    //   量到的是同一现象的另一个口径 8.95 mm —— 见报告里的口径说明）
+    const c = { cue: { x: 0, y: CUE_Y, z: 0.897 - BALL_R }, yaw: -Math.PI / 6 };
+    const u = unconstrained(c.cue, c.yaw, 0);
+    const before = cushionPenetration(u.tip, buttOf(u.tip, u.dir));
+    expect(before).toBeGreaterThan(0.5);
+    const r = solveStickConstraint(input({ cue: c.cue, aimYaw: c.yaw }));
+    expect(cushionPenetration(r.tip, buttOf(r.tip, r.dir))).toBeLessThanOrEqual(1e-6);
+  });
+
+  it('回归：贴短库朝 −X（杆尾朝库）修复前穿 1.449 m（整根杆都在库边里）', () => {
+    const c = { cue: { x: 1.713 - BALL_R, y: CUE_Y, z: 0 }, yaw: Math.PI };
+    const u = unconstrained(c.cue, c.yaw, 0);
+    expect(cushionPenetration(u.tip, buttOf(u.tip, u.dir))).toBeCloseTo(1.449, 3);
+    const r = solveStickConstraint(input({ cue: c.cue, aimYaw: c.yaw }));
+    expect(cushionPenetration(r.tip, buttOf(r.tip, r.dir))).toBeLessThanOrEqual(1e-6);
+  });
+
+  it('触发限制的位形里，杆头被抬到 `CUE_Y + _tipMaxEscape`（= 原版分支 B 的侧移步）', () => {
+    const r = solveStickConstraint(input({ cue: { x: 0, y: CUE_Y, z: 0.897 - BALL_R }, aimYaw: -Math.PI / 6 }));
+    expect(r.corrected).toBe(true);
+    expect(r.tip.y).toBeCloseTo(CUE_Y + r.tipMaxEscape, 4);
+    expect(r.tip.y).toBeGreaterThan(CUE_Y);
+  });
+
+  it('受限之后杆头仍在台面内（不会被甩到库边里去）', () => {
+    for (const c of [
+      { cue: { x: 0, y: CUE_Y, z: 0.897 - BALL_R }, yaw: -Math.PI / 6 },
+      { cue: { x: 1.713 - BALL_R, y: CUE_Y, z: 0 }, yaw: Math.PI },
+      { cue: { x: 1.713 - BALL_R, y: CUE_Y, z: 0.897 - BALL_R }, yaw: Math.PI },
+    ]) {
+      const r = solveStickConstraint(input({ cue: c.cue, aimYaw: c.yaw }));
+      expect(Math.abs(r.tip.x)).toBeLessThan(1.713);
+      expect(Math.abs(r.tip.z)).toBeLessThan(0.897);
+    }
+  });
+});
+
+describe('出杆动画的几何基准不被改坏', () => {
+  it('kissPoint = 杆头 − tipRadius·(击球方向)（原版 raySphere 的构造性等价）', () => {
+    const r = solveStickConstraint(input({ cue: { x: 0.1, y: CUE_Y, z: 0.2 }, aimYaw: 0.3, elevation: 0.05 }));
+    // 击球方向 = −dir（`dir` 指杆尾）
+    const kiss = {
+      x: r.tip.x + r.dir.x * TIP_R,
+      y: r.tip.y + r.dir.y * TIP_R,
+      z: r.tip.z + r.dir.z * TIP_R,
+    };
+    // 未受限 ⇒ 杆头就是球心，沿击球方向退回 tipR 就落在球面上
+    expect(Math.hypot(kiss.x - 0.1, kiss.y - CUE_Y, kiss.z - 0.2)).toBeCloseTo(TIP_R, 9);
+  });
+});
