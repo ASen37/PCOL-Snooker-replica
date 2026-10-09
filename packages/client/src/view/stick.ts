@@ -178,6 +178,16 @@ export interface StickPose {
    * ⚠️ 省略 / `null` = 不加塞。
    */
   readonly spin?: { readonly z: number; readonly y: number } | null;
+  /**
+   * 除母球之外的**在台面上的球**（原版 `_balls` 里 `active && number !== 0` 的那些）。
+   *
+   * 🔴 这是「球杆扫过挡在路上的其它球」那条限制的输入。
+   *    之前 `StickPose` 没有这份数据，`solveStickConstraint` 的 `others` 恒为空数组
+   *    ⇒ **只有库边限制生效**，母球后方若有别的球，杆身照样穿过去（主人实测确认）。
+   *
+   * ⚠️ 只需要 `position` 与 `radius`；`position` 是**球心世界坐标**。
+   */
+  readonly balls?: readonly { readonly position: Vec3Like; readonly radius: number }[] | null;
 }
 
 export interface StickHandle {
@@ -380,6 +390,8 @@ export async function loadStick(
         tipRadius,
         buttRadius,
         cushions,
+        // 除母球外的在台面上的球（见 `StickPose.balls` 的说明）。
+        others: pose.balls ?? [],
       };
       const solved = solveStickConstraint(constraintInput);
       constraint = solved;
@@ -387,6 +399,14 @@ export async function loadStick(
        * 「修复前」的对照几何（只在 `setConstraintEnabled(false)` 时走）：
        * 球杆**中心线**直接从球心沿瞄准方向伸出去 —— 没有球半径的余量。
        * 这正是 `tools/_stickclip_probe.py` 在修复前量到的穿模形态。
+       */
+      /*
+       * ⚠️ 2026-11 曾经把这里改成「`球心 + 横向让位`」来消化 `solved.shift`
+       *    （当时的想法：网格朝向死锁为相机视线，只有横向那一份位移能落地）。
+       *    但 `gview.tickAim()` 的 `spin` / `balls` 接线**已经按兜底方案撤掉**了
+       *    （原因见 `gview.ts` 那一大段注释：让位方向在「朝向锁死相机」的前提下
+       *      几何上做不到），于是 `solved.shift` 恒为 0，那一改动是死代码 ——
+       *    这里**保持原式**，把行为差异降到零。
        */
       const tip = constraintEnabled ? solved.tip : base;
       const dirX = constraintEnabled ? -solved.dir.x : Math.cos(pose.elevation) * Math.cos(pose.aimYaw);

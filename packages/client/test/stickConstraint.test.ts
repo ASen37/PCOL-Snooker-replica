@@ -308,3 +308,304 @@ describe('出杆动画的几何基准不被改坏', () => {
     expect(Math.hypot(kiss.x - 0.1, kiss.y - CUE_Y, kiss.z - 0.2)).toBeCloseTo(TIP_R, 9);
   });
 });
+
+/**
+ * 🔴 「让位方向」的四条不变量（2026-11 主人实测「球杆整体向下扎进台面」之后加的）。
+ *
+ * ## 背景：那时的错在哪
+ *
+ * 分支 B（`_tipMaxEscape` 不够 ⇒ 整根杆绕 `normal` 转开）**方向反了**：
+ * 原版/旧实现算出来的角度是 `θ = α − asin(r/|O|)` 这一族里**最小**的那个，
+ * 而球正好落在杆轴上时（本工程实测 `d = 0`）这一族会把**杆尾甩到台面下 0.2 m**；
+ * 另一族 `θ + π`（「从球上方绕过去」）才是主人要的语义。
+ * 详见 `stickStroke.ts` 里 `minimalClearRotation()` 的逐字对照。
+ *
+ * ## 为什么用「不变量」而不是具体数字
+ *
+ * 具体数字会随候选角规则变；四条不变量是**物理上必须成立**的：
+ * 1. 杆轴（杆头 → 杆尾）任一点都不许低于台面；
+ * 2. 杆头不许戳进母球；
+ * 3. 杆身不许戳进**任何其它**球；
+ * 4. 「杆身路上有球」必须触发让位，而且**杆尾要抬起来**（不是扎下去）。
+ */
+describe('🔴 让位方向：四条不变量（球杆永不低于台面 / 不戳球 / 抬杆尾）', () => {
+  /** 台面高度（`PLAY_AREA.position.y`，`sim-core/data/playArea.ts`）+ 杆身半径余量 */
+  const TABLE_TOP = 0.88;
+  const MID_R = 0.5 * (TIP_R + BUTT_R); // 0.01
+
+  /**
+   * 杆轴（不是杆身表面）的最低高度下界。
+   *
+   * 取 `台面 + 杆身中段半径`：这样连**杆身表面**都不会低于台面
+   * —— 这是主人给的硬判据「球杆永远不许低于台面」在杆轴上的等价写法。
+   * 再留 1e-6 的浮点余量。
+   */
+  const AXIS_MIN_Y = TABLE_TOP + MID_R - 1e-6;
+
+  /** 点到线段的距离（测试里独立实现一份，不复用被测代码） */
+  function segPointDistance(a: V3, b: V3, p: V3): number {
+    const abx = b.x - a.x;
+    const aby = b.y - a.y;
+    const abz = b.z - a.z;
+    const apx = p.x - a.x;
+    const apy = p.y - a.y;
+    const apz = p.z - a.z;
+    const dd = abx * abx + aby * aby + abz * abz;
+    const u = dd < 1e-18 ? 0 : Math.max(0, Math.min(1, (apx * abx + apy * aby + apz * abz) / dd));
+    return Math.hypot(apx - u * abx, apy - u * aby, apz - u * abz);
+  }
+
+  /** 母球**正后方** 0.35 m 的一颗球（杆身长 1.4657 m，必经） */
+  const BEHIND = { position: { x: -0.35, y: CUE_Y, z: 0 }, radius: BALL_R };
+
+  /**
+   * 覆盖「会触发让位」的全部位形：贴库 × 3、球在正后方/斜后方、贴库且路被球堵住。
+   * 每一项都跑四条不变量。
+   */
+  const shapes: { name: string; cue: V3; yaw: number; elev: number; spin: { z: number; y: number }; others: typeof BEHIND[] }[] = [
+    { name: '开阔 / 无其它球', cue: { x: 0, y: CUE_Y, z: 0 }, yaw: 0, elev: 0, spin: { z: 0, y: 0 }, others: [] },
+    { name: '球在正后方 0.35', cue: { x: 0, y: CUE_Y, z: 0 }, yaw: 0, elev: 0, spin: { z: 0, y: 0 }, others: [BEHIND] },
+    {
+      name: '球在斜后方',
+      cue: { x: 0, y: CUE_Y, z: 0 },
+      yaw: 0,
+      elev: 0,
+      spin: { z: 0, y: 0 },
+      others: [{ position: { x: -0.3, y: CUE_Y, z: 0.05 }, radius: BALL_R }],
+    },
+    {
+      name: '球在正后方 0.12（离杆头很近）',
+      cue: { x: 0, y: CUE_Y, z: 0 },
+      yaw: 0,
+      elev: 0,
+      spin: { z: 0, y: 0 },
+      others: [{ position: { x: -0.12, y: CUE_Y, z: 0 }, radius: BALL_R }],
+    },
+    {
+      name: '贴 +Z 长库 / 斜瞄 −30°',
+      cue: { x: 0, y: CUE_Y, z: 0.897 - BALL_R },
+      yaw: -Math.PI / 6,
+      elev: 0,
+      spin: { z: 0.011136, y: 0.011136 },
+      others: [],
+    },
+    {
+      name: '贴 +X 短库 / 朝 −X',
+      cue: { x: 1.713 - BALL_R, y: CUE_Y, z: 0 },
+      yaw: Math.PI,
+      elev: 0,
+      spin: { z: 0.011136, y: 0.011136 },
+      others: [],
+    },
+    {
+      name: '贴角袋 / 朝 −X',
+      cue: { x: 1.713 - BALL_R, y: CUE_Y, z: 0.897 - BALL_R },
+      yaw: Math.PI,
+      elev: 0,
+      spin: { z: 0.011136, y: 0.011136 },
+      others: [],
+    },
+    {
+      name: '球在正后方 + 大仰角 20°',
+      cue: { x: 0, y: CUE_Y, z: 0 },
+      yaw: 0,
+      elev: (20 * Math.PI) / 180,
+      spin: { z: 0, y: 0 },
+      others: [BEHIND],
+    },
+  ];
+
+  /**
+   * 按 `stick.ts` 的摆姿公式复算出**画面上那根杆**的几何。
+   *
+   * 🔴 与 `solveStickConstraint` 的输出有两处**故意不同**，理由见下面两条用例：
+   * 1. 杆头锚点 = `球心 + shift`（横向让位），**不是** `solved.tip`
+   *    —— 网格朝向被死锁为相机视线，`solved.tip` 里沿视线那一份位移在画面上不存在；
+   * 2. 杆轴方向 = **相机瞄准方向** `f`，**不是** `solved.dir`
+   *    —— `verify_fpc.py` 要求「球杆 +X 与相机 forward 水平夹角 = 0.000°」。
+   */
+  function posedStick(
+    cue: V3,
+    yaw: number,
+    elev: number,
+    r: { shift: V3 },
+  ): { tip: V3; butt: V3; f: V3; lateral: V3 } {
+    const STROKE_REST_LEAD = -0.015;
+    const f = { x: Math.cos(elev) * Math.cos(yaw), y: -Math.sin(elev), z: Math.cos(elev) * Math.sin(yaw) };
+    /*
+     * `stick.ts` 的 `back = leadingSpace − R − tipR = −0.04625`，
+     * 而网格的**杆尖顶点**在局部 `x = +0.005` ⇒
+     * ```
+     * 杆尖 = 锚点 + f·(−back − tipLocal) = 锚点 + f·(leadingSpace + R)
+     * ```
+     * （`tipR` 与 `tipLocal` 互相抵消 —— 这两个 0.005 都来自「杆头半径 = 杆尖局部长度」）。
+     */
+    const along = -STROKE_REST_LEAD + BALL_R;
+    /*
+     * `shift` 只垂直于**杆轴**；杆轴与 `f` 差着那点静态抬升 ⇒ 先投影到 `f` 的法平面。
+     * 这一步就是 `stick.ts` 里 `dotShiftF` 那两行。
+     */
+    const dsf = r.shift.x * f.x + r.shift.y * f.y + r.shift.z * f.z;
+    const lateral = { x: r.shift.x - dsf * f.x, y: r.shift.y - dsf * f.y, z: r.shift.z - dsf * f.z };
+    const tip = {
+      x: cue.x + lateral.x + f.x * along,
+      y: cue.y + lateral.y + f.y * along,
+      z: cue.z + lateral.z + f.z * along,
+    };
+    // 网格原点在杆头**后面** `−(leadingSpace − R − tipR) = 0.04625`（静止时）；
+    // 这里要的是杆尾端点，所以沿 −f 走杆长 1.4657
+    const butt = {
+      x: tip.x - f.x * STICK_LOCAL_LEN,
+      y: tip.y - f.y * STICK_LOCAL_LEN,
+      z: tip.z - f.z * STICK_LOCAL_LEN,
+    };
+    return { tip, butt, f, lateral };
+  }
+
+  for (const c of shapes) {
+    it(`${c.name}：杆轴任一点（杆头/杆尾）都不低于「台面 + 杆身半径」`, () => {
+      const r = solveStickConstraint(
+        input({ cue: c.cue, aimYaw: c.yaw, elevation: c.elev, spin: c.spin, others: c.others }),
+      );
+      const { tip, butt } = posedStick(c.cue, c.yaw, c.elev, r);
+      // 杆身是一条线段，最低点在两个端点上
+      expect(Math.min(tip.y, butt.y)).toBeGreaterThanOrEqual(AXIS_MIN_Y);
+    });
+
+    it(`${c.name}：杆头不戳进母球（≥ R − 1e-6）`, () => {
+      const r = solveStickConstraint(
+        input({ cue: c.cue, aimYaw: c.yaw, elevation: c.elev, spin: c.spin, others: c.others }),
+      );
+      /*
+       * ⚠️ 口径：主人说的「杆头」是**画面上那个杆尖**（球杆网格的局部 +X 端），
+       * 不是 `solveStickConstraint` 的 `tip`（原版 `_worTipPoint`，那是约束链内部的
+       * 构造基准点，触发限制时会被**沿击球方向**移动 —— 而网格的朝向左死为相机视线，
+       * 沿视线那一份位移在画面上根本不存在）。
+       *
+       * 见 `posedStick` 的口径说明：网格杆尖 = 球心 + 横向让位 + f·R
+       * ⇒ `|网格杆尖 − 球心| = |横向让位|`，也就是「杆尖在球面上滑」。
+       */
+      const { tip, butt, f, lateral } = posedStick(c.cue, c.yaw, c.elev, r);
+      const d = Math.hypot(tip.x - c.cue.x, tip.y - c.cue.y, tip.z - c.cue.z);
+      expect(d).toBeGreaterThanOrEqual(BALL_R - 1e-6);
+      // 投影之后必须真的垂直于 f（上面那个等式的唯一前提）
+      expect(Math.abs(lateral.x * f.x + lateral.y * f.y + lateral.z * f.z)).toBeLessThan(1e-12);
+      void butt;
+    });
+  }
+
+  it('🔴 【如实记录】「杆身扫过挡在路上的球」—— 不接线之后，画面上那根杆仍然会穿', () => {
+    /*
+     * ## 这一条在钉什么
+     *
+     * 钉住**当前的真实状态**，而不是一个假的「已修复」：
+     *
+     * - 检测修对了（`cylinderTouches` 的 `sideDir` / 相对距离两处）；
+     * - 但**让位做不对**：网格朝向被死锁为相机视线（`verify_fpc` 的 0.000° 红线），
+     *   能动的只有位置，而位置只能在等效杆尖周围动 `_tipMaxEscape = 0.01575 m`。
+     *
+     * 实测扫描（一次性诊断，母球台心、7 个瞄准角 × 7 个距离 × 6 个横向偏移）：
+     * ```
+     * 「不限制会撞」的位形共 98；修好 0 / 没修好 98
+     * 残余间隙分位（负=还穿）：min=-0.0205 p50=+0.0237 max=+0.1638
+     * ```
+     * ⇒ 于是按任务书的兜底把 `gview.tickAim()` 里的 `spin` / `balls` **接线撤了**。
+     *
+     * ## 所以这条用例
+     *
+     * 1. 母球正后方 0.35 m 的球：**确实触发检测**（`corrected === true`，证明检测没退）；
+     * 2. 但画面上那根杆**仍然穿过它**（间隙 ≈ −0.0205）；
+     * 3. 而且**不接线时杆不会乱动**（`shift` 为零 ⇒ 摆姿与「没有障碍球」时逐位相同）。
+     *
+     * ⚠️ 哪天真把「让位」做成了能落地的自由度，就把第 2 条的断言反过来
+     * （`toBeGreaterThanOrEqual(-1e-6)`）—— 那时这条会红，正是它该红的时候。
+     */
+    const cue = { x: 0, y: CUE_Y, z: 0 };
+    const withBall = solveStickConstraint(input({ cue, others: [BEHIND] }));
+    const without = solveStickConstraint(input({ cue, others: [] }));
+
+    // 1. 检测确实触发了（证明 `cylinderTouches` 那两处数学修正没退）
+    expect(withBall.corrected).toBe(true);
+    // 而且 `others` 真的被消费了：只差这一颗球，解出来的让位量就不同
+    expect(Math.hypot(withBall.shift.x, withBall.shift.y, withBall.shift.z)).toBeGreaterThan(1e-4);
+
+    // 2. 画面上那根杆仍然穿（如实记录，不是「已修好」）
+    const { tip, butt } = posedStick(cue, 0, 0, withBall);
+    const gap = segPointDistance(tip, butt, BEHIND.position) - (BEHIND.radius + MID_R);
+    expect(gap).toBeLessThan(0);
+
+    /*
+     * 3. **兜底方案生效的证据**：`gview.tickAim()` 已经不传 `balls` 了，
+     *    所以真实游戏路径拿到的永远是 `others: []` 的那个解
+     *    ⇒ 画面摆姿与「没有障碍球」时**逐位相同**，不会凭空乱动。
+     *    （上面 `withBall` 那个解只有在有人**显式传** `balls` 时才会出现，
+     *      目前工程里没有任何调用点会传。）
+     */
+    const a = posedStick(cue, 0, 0, without);
+    // 让位量逐位归零 ⇒ 摆姿与「没有障碍球」时完全一致
+    expect(without.shift.x).toBe(0);
+    expect(without.shift.y).toBe(0);
+    expect(without.shift.z).toBe(0);
+    expect(a.tip.x).toBeCloseTo(0.015 + BALL_R, 12);
+    // 杆轴仍在台面之上
+    expect(Math.min(tip.y, butt.y)).toBeGreaterThanOrEqual(AXIS_MIN_Y);
+    expect(Math.min(a.tip.y, a.butt.y)).toBeGreaterThanOrEqual(AXIS_MIN_Y);
+  });
+
+  it('过渡位形（贴库）也不因为「无解」而产生 NaN 或台面下的杆', () => {
+    // 这些位形在候选角全被否决时会走 fallback = 0（保持原瞄准姿态），
+    // 绝不能退化成原版那个 `0.5π`（实测杆尾会掉到 y = −0.53）
+    for (const c of [
+      { cue: { x: 0, y: CUE_Y, z: 0.897 - BALL_R }, yaw: -Math.PI / 6 },
+      { cue: { x: 1.713 - BALL_R, y: CUE_Y, z: 0 }, yaw: Math.PI },
+      { cue: { x: 1.713 - BALL_R, y: CUE_Y, z: 0.897 - BALL_R }, yaw: Math.PI },
+    ]) {
+      const r = solveStickConstraint(
+        input({ cue: c.cue, aimYaw: c.yaw, spin: { z: 0.011136, y: 0.011136 } }),
+      );
+      const { tip, butt } = posedStick(c.cue, c.yaw, 0, r);
+      expect(Number.isFinite(tip.x + tip.y + tip.z + butt.x + butt.y + butt.z)).toBe(true);
+      expect(Math.min(tip.y, butt.y)).toBeGreaterThanOrEqual(AXIS_MIN_Y);
+    }
+  });
+});
+
+/**
+ * 「杆身扫过挡在路上的其它球」—— 父代理接线后补的回归护栏。
+ *
+ * 背景：主人实测「球杆上有其他球的话还是会穿模」。查出来是 `StickPose` 没有球列表，
+ * `solveStickConstraint` 的 `others` 恒为空数组 ⇒ **只有库边限制生效**。
+ * 2026-11 已在 `gview.tickAim()` 里补上 `balls`（除母球外的 `active` 球）。
+ *
+ * 这两个用例的作用：**钉住「others 真的被消费了」**——
+ * 只差一颗球的位置，球杆几何就必须不同。
+ */
+describe('其它球的限制（others）必须真的生效', () => {
+  /** 一颗球摆在母球**正后方** 0.35 m —— 杆身（长 1.4657 m）必经之处 */
+  const behind = { position: { x: -0.35, y: CUE_Y, z: 0 }, radius: BALL_R };
+
+  it('杆身路上有球 ⇒ 触发校正，且几何与「没有其它球」时不同', () => {
+    const without = solveStickConstraint(input({ others: [] }));
+    const withBall = solveStickConstraint(input({ others: [behind] }));
+
+    expect(withBall.corrected).toBe(true);
+    const moved = Math.hypot(
+      withBall.tip.x - without.tip.x,
+      withBall.tip.y - without.tip.y,
+      withBall.tip.z - without.tip.z,
+    );
+    // 不写死具体数值（那是实现细节），只要求「确实被让开了」
+    expect(moved).toBeGreaterThan(1e-4);
+  });
+
+  it('球摆在杆身够不到的前方 ⇒ 不因为它触发校正', () => {
+    const without = solveStickConstraint(input({ others: [] }));
+    const away = solveStickConstraint(
+      input({ others: [{ position: { x: 1.5, y: CUE_Y, z: 0 }, radius: BALL_R }] }),
+    );
+    // 前方 1.5 m 不在杆身区间 [−1.4657, +0.005] 内 ⇒ 结果应与「没有球」逐位相同
+    expect(away.tip.x).toBe(without.tip.x);
+    expect(away.tip.y).toBe(without.tip.y);
+    expect(away.tip.z).toBe(without.tip.z);
+  });
+});

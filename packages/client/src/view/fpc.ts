@@ -927,6 +927,19 @@ export class FirstPersonController {
     return this.normalizedSpin().vertical;
   }
 
+  /**
+   * 塞杆的**局部原始偏移**（米；对应原版 `Ci._locTipPoint`）。
+   *
+   * 与 `sideSpin` / `verticalSpin` 的区别：那两个**归一化到 −1..1** 给 `ShotParams` 用，
+   * 而**球杆的几何约束**（`view/stick.ts` → `solveStickConstraint`）要的是**米** ——
+   * 原版 `_tipMaxEscape = sqrt(max² − z²) − y` 直接吃这两个量。
+   *
+   * 符号沿用 `stick.ts` 里那张表：`.z` 正 = 杆头偏**左** = 左塞；`.y` 正 = 杆头偏上 = 高杆。
+   */
+  get spinTipLocal(): { z: number; y: number } {
+    return { z: -this.spinTip.side, y: this.spinTip.vertical };
+  }
+
   get currentAimYaw(): number {
     return this.aimYaw;
   }

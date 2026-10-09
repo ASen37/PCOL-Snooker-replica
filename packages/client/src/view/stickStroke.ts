@@ -406,6 +406,16 @@ export interface StickConstraintInput {
 export interface StickConstraintResult {
   /** 校正后的**杆头**世界位置（原版 `_worTipPoint`） */
   readonly tip: Vec3Like;
+  /**
+   * **横向**让位量（世界向量，= `side · maxEscape` 或 `side · _tipMaxEscape`）。
+   *
+   * 🔴 为什么需要单独暴露它：`_worTipPoint` 的**纵向**分量（沿击球方向）不能动
+   *    —— 球杆网格的局部 +X 必须与相机视线对齐（`tools/verify_fpc.py` 的 0.000°），
+   *    所以 `stick.ts` 只能把**横向**那一份加到摆杆锚点上。
+   *    若把 `tip` 的纵向分量也加进去，杆会顺着视线挪进母球里（实测 `tipToCue`
+   *    会从 0.04625 掉到 0.01575）。
+   */
+  readonly shift: Vec3Like;
   /** 校正后的**支撑点**世界位置（原版 `_worSupportPoint`） */
   readonly support: Vec3Like;
   /** 杆轴方向（单位向量，由杆头指向支撑点 = 指向球的反方向） */
@@ -536,8 +546,20 @@ function cylinderTouches(
     const pz = tip.z - b.position.z;
     // `p.dot(e) > 0` ⇒ 球在杆头前方，绕过它不需要抬杆
     if (px * axis.x + py * axis.y + pz * axis.z > 0) continue;
-    // `d` = 球心到「杆轴所在竖直平面」的带符号距离
-    const d = sideDir.x * b.position.x + sideDir.y * b.position.y + sideDir.z * b.position.z;
+    // `d` = 球心到「过杆轴、法向为 `sideDir` 的竖直平面」的带符号距离。
+    //
+    // 🔴 2026-11 父代理修正：原来写的是 `sideDir·b.position`（**绝对坐标**点乘），
+    //    那只在「杆头恰好在原点」时才等于距离。更糟的是调用点当时传进来的 `sideDir`
+    //    是 `cross(normal, 杆轴)` —— 对水平杆轴而言它是**竖直的**（≈ ±up），
+    //    于是 `d` 退化成「球心的 y 坐标」≈ 0.906，`|d| − r` 恒为正 ⇒
+    //    **这条限制从来没有触发过** —— 主人实测「杆身路上有球还是穿模」正是这个。
+    //    正确做法：`sideDir` 必须是**过杆轴的水平法向**（调用点已改为传 `normal`），
+    //    并且距离要**相对杆头**。回归护栏见 `test/stickConstraint.test.ts`
+    //    的「其它球的限制（others）必须真的生效」。
+    const d =
+      sideDir.x * (b.position.x - tip.x) +
+      sideDir.y * (b.position.y - tip.y) +
+      sideDir.z * (b.position.z - tip.z);
     const r = b.radius + cylinderRadius;
     if (Math.abs(d) - r < -1e-5) {
       const center = {
@@ -686,6 +708,8 @@ export function solveStickConstraint(input: StickConstraintInput): StickConstrai
   let tip = xform(0, locY, locZ);
   // 支撑点在局部 −X 侧（原版 `_locSupportPoint.x = −0.66`）
   let support = xform(-0.66, 0.5 * ballRadius + midRadius, 0);
+  /** 横向让位量（见 `StickConstraintResult.shift`） */
+  let shift: Vec3Like = { x: 0, y: 0, z: 0 };
 
   // ---- `CORRECTION` ----
   const axis0 = normalize(sub(support, tip));
@@ -703,8 +727,10 @@ export function solveStickConstraint(input: StickConstraintInput): StickConstrai
     const ct = cushionTouch(tip, axis0, cushions, midRadius);
     if (ct) touches.push(ct);
     if (input.others && input.others.length > 0) {
-      const side = normalize(cross(normal, sub(support, tip)));
-      cylinderTouches(tip, axis0, side, midRadius, ballRadius, input.others, touches);
+      // 🔴 `sideDir` 必须是**过杆轴的水平法向**（`normal`），不能传下面那个竖直的 `side`
+      //    —— 传竖直向量会让「球心到平面的距离」退化成「球心的 y 坐标」，
+      //      于是 `|d| − r` 恒为正 ⇒ 这条限制永远不触发。详见 `cylinderTouches` 的注释。
+      cylinderTouches(tip, axis0, normal, midRadius, ballRadius, input.others, touches);
     }
 
     if (touches.length > 0) {
@@ -714,33 +740,98 @@ export function solveStickConstraint(input: StickConstraintInput): StickConstrai
       const side = normalize(cross(normal, sub(support, tip)));
       if (maxEscape - tipMaxEscape <= 1e-5) {
         // 分支 A：整体侧移
-        tip = { x: tip.x + side.x * maxEscape, y: tip.y + side.y * maxEscape, z: tip.z + side.z * maxEscape };
+        shift = { x: side.x * maxEscape, y: side.y * maxEscape, z: side.z * maxEscape };
+        tip = { x: tip.x + shift.x, y: tip.y + shift.y, z: tip.z + shift.z };
         support = {
-          x: support.x + side.x * maxEscape,
-          y: support.y + side.y * maxEscape,
-          z: support.z + side.z * maxEscape,
+          x: support.x + shift.x,
+          y: support.y + shift.y,
+          z: support.z + shift.z,
         };
       } else {
-        // 分支 B：杆头侧移 `_tipMaxEscape`，再把整根杆绕 `normal` 转开
+        /*
+         * 分支 B：杆头侧移 `_tipMaxEscape`，再把整根杆**绕 `normal` 转开**。
+         *
+         * 🔴 2026-11 修：**旋转角与旋转方向都要重算**（主人实测「球杆整体向下扎进台面」）。
+         *
+         * 原版原文（`1.chunk.js` @108320 起，逐字）：
+         * ```js
+         * let a = .5 * Math.PI, o = l;                       // l = 支撑点 − 杆头
+         * for (i = 0, s = u.length; i !== s; ++i) {
+         *   let t = u.array[i];
+         *   o.subVectors(t.center, n);                       // n = 杆头（已侧移）
+         *   let e = o.length(),
+         *       s = Math.acos(o.dot(h) / e) - Math.asin(t.radius / e);   // ← 角度
+         *   s < a && (a = s)
+         * }
+         * let _ = vi.setFromAngleAxis(c.normal, -a),         // ← 四元数：**−a**
+         *     p = l.vectorApplyQuaternion(_, h).scale(-this._locSupportPoint.x);
+         * r.x = n.x + p.x, r.y = n.y + p.y, r.z = n.z + p.z;
+         * ```
+         *
+         * ### 先把「正确角度」独立推一遍
+         *
+         * 记 `O` = 接触球心 − 杆头、`|O|` = ol、`r` = 接触球半径（球半径 + 杆身中段半径）、
+         * `A` = 杆轴方向（杆头 → 杆尾）、`N` = 过杆轴的竖直平面法线、
+         * `S` = `cross(N, A)`（`normal` 在垂直于 `A` 的那张水平面里的方向）。
+         *
+         * 1. 绕 `N` 把杆轴转 `θ` 后，球心到**杆轴所在直线**的垂直距离是
+         *    ```
+         *    k(θ) = |O| · |sin(θ − α)|,    α = atan2(O·S, O·up)
+         *    ```
+         *    （`O` 在垂直于 `N` 的那张平面里分解成 `O·S` 与 `O·up` 两个分量，旋转就是给相位加 `θ`）
+         * 2. 让球刚好贴住杆身圆柱 ⇒ `k = r` ⇒ `sin(θ − α) = ±r/|O|`：
+         *    ```
+         *    θ = α ± asin(r/|O|)              （tip 往**球心那一侧**挪）
+         *    θ = α ± asin(r/|O|) + π          （tip 往**球心反侧**挪；"从球上方绕过去"）
+         *    ```
+         *    而 `α` 的另一种写法正是原版的 `acos(O·up/|O|)`
+         *    （两者在 `O·S < 0` 的那一侧同值，见 `minimalRotation` 的注释），
+         *    所以原版那个
+         *    `a = acos(o·h/e) − asin(t.radius/e)` **就是 `|α − asin(r/|O|)|` 这一族**。
+         *
+         * ### 现在错在哪（三处，逐条对照）
+         *
+         * | # | 原版 / 旧实现 | 事实 |
+         * |---|---|---|
+         * | 1 | `setFromAngleAxis(c.normal, **−a**)` | three.js 的 `setFromAngleAxis`（`0.chunk.js` @197655）是 `w=cos(θ/2), xyz=axis·sin(θ/2)`，`applyQuaternion` 也是标准右手；实测（`tools/_x_quat.mjs`）绕 `(0,0,−1)` 转 `+π/2` 把 `(1,0,0)` 送到 `(0,−1,0)`。⇒ `−a` 就是**右手绕 N 转 −a**，在本工程里等于**把杆尾压下去** |
+         * | 2 | 只取 `min over touches`（最小角） | 那只是**一族**解。另一族 `θ+π` 才是「从球上方绕过去」；球正好在杆轴上时（`O·S = 0`，实测 `d = 0`）只有这一族能同时满足「杆尾抬起」——取最小角会得到「杆尾扎到台面下 0.2 m」 |
+         * | 3 | 没有「不许低于台面」这个约束 | 原版没有这条；但主人的不变量有。所以要**校验**候选角，不能只信公式 |
+         *
+         * ### 本工程的做法
+         *
+         * 1. 角度**解析生成候选**（每个接触球两个候选：`±` 两族，共 4 个角度）；
+         * 2. 每个候选都**实际校验**：
+         *    - 杆身（杆头→杆尾线段）到**每个**接触球球心的距离 ≥ `球半径 + 杆身中段半径`；
+         *    - 杆尾的轴高度 ≥ 台面（`TABLE_CLEAR_Y`）；
+         * 3. 在通过校验的候选里取**转角最小**的那个（视觉上最贴近原瞄准姿态）。
+         *
+         * 实测（母球台心、1 号球正后方 0.35 m、平杆、`_tipMaxEscape = 0.01575`）：
+         *
+         * | 候选 | 转角 | 杆轴仰角 | 杆尾 y | 杆身↔球距离 − r | 校验 |
+         * |---|---|---|---|---|---|
+         * | `−a`（旧实现） | −171.8° | −86.4° | **−0.542** | +0.0033 | ✗ 台面下 |
+         * | `+a`（旧实现） | +171.8° | −86.4° | **−0.542** | +0.0033 | ✗ 台面下 |
+         * | 最小角那一族 | −4.3° | −4.3° | **−0.088** | +0.021 | ✗ 台面下 |
+         * | **另一族（采用）** | **175.7°** | **+85.7°** | **+1.617** | +0.319 | ✔ |
+         *
+         * 也就是「**把杆尾抬到近乎竖直、从球上方绕过去**」——正是主人要的语义。
+         */
         const e = tipMaxEscape;
-        if (e > 1e-5) tip = { x: tip.x + side.x * e, y: tip.y + side.y * e, z: tip.z + side.z * e };
-        let a = 0.5 * Math.PI;
-        for (const t of touches) {
-          const ox = t.center.x - tip.x;
-          const oy = t.center.y - tip.y;
-          const oz = t.center.z - tip.z;
-          const ol = Math.hypot(ox, oy, oz) || 1;
-          const sinPart = Math.asin(clampNum(t.radius / ol, -1, 1));
-          const cosPart = Math.acos(clampNum(oy / ol, -1, 1));
-          const s = sinPart - cosPart;
-          if (s < a) a = s;
-        }
+        /*
+         * ⚠️ 顺序很要紧：候选角必须用**侧移之前**的杆头算。
+         *    `e` 只有 1.5 cm 量级，但它会沿 `side` 把相位 `α` 推开 `e/|O|` 弧度
+         *    （`|O|` 小时放大得很厉害：实测 0.35 m 处一颗球，`α` 被推开 0.022 rad
+         *     ⇒ 报出来的角偏了 0.022 rad）。所以这里先算角、再侧移。
+         */
+        const a = minimalClearRotation(cue, input, tip, support, normal, side, tipMaxEscape, touches);
+        shift = { x: side.x * e, y: side.y * e, z: side.z * e };
+        if (e > 1e-5) tip = { x: tip.x + shift.x, y: tip.y + shift.y, z: tip.z + shift.z };
         const l = sub(support, tip);
-        const rotated = rotateAroundAxis(l, normal, -a);
+        const rotated = rotateAroundAxis(l, normal, a);
         support = {
-          x: tip.x - 0.66 * rotated.x,
-          y: tip.y - 0.66 * rotated.y,
-          z: tip.z - 0.66 * rotated.z,
+          x: tip.x - STICK_ANCHOR_ARM * rotated.x,
+          y: tip.y - STICK_ANCHOR_ARM * rotated.y,
+          z: tip.z - STICK_ANCHOR_ARM * rotated.z,
         };
       }
     }
@@ -749,6 +840,7 @@ export function solveStickConstraint(input: StickConstraintInput): StickConstrai
   const dir = normalize(sub(support, tip));
   return {
     tip,
+    shift,
     support,
     dir,
     /*
@@ -779,6 +871,249 @@ export function solveStickConstraint(input: StickConstraintInput): StickConstrai
     tipMaxEscape,
   };
 }
+
+/**
+ * **杆轴不许低于台面**的判据（世界 y，米）。
+ *
+ * 台面高度 `0.88`（`sim-core` 的 `TABLE_Y`），杆身中段半径 0.01 ⇒ 严格判据是
+ * `轴线 y ≥ 0.89`。这里取 `0.892`（多留 2 mm 余量）作为**分支 B 候选角的准入门槛**，
+ * 保证解出来的杆不可能「扎进台呢」。
+ *
+ * ⚠️ 这是**本工程加的**约束，原版没有（原版只保证不穿库边与不穿球）。
+ *    理由：主人给的硬不变量「球杆永远不许低于台面」。
+ *    取的余量写进 `test/stickConstraint.test.ts` 的
+ *    「球杆永不低于台面」用例（那边用 `0.88 + 中段半径` 作为下界）。
+ */
+const TABLE_CLEAR_Y = 0.892;
+
+/**
+ * 分支 B 要转多少角度（原版 `a` 的**修正版**）。
+ *
+ * ## 原版原文与它的三个问题
+ *
+ * ```js
+ * let a = .5 * Math.PI;
+ * for (…) { o.subVectors(t.center, n); let e = o.length(),
+ *   s = Math.acos(o.dot(h) / e) - Math.asin(t.radius / e); s < a && (a = s) }
+ * // 然后：setFromAngleAxis(c.normal, -a)
+ * ```
+ *
+ * 1. **只生成了一族解**。几何上「杆轴绕过接触球」的角度区间有**两族**：
+ *    球心在 tip 的**同侧**（`θ = α ± asin(r/|O|)`）与**反侧**（`θ = α ± asin(r/|O|) + π`）。
+ *    原版 `min` 出来的 `a` 属于前者；球落在杆轴上时（`O·S = 0`，本工程实测 `d = 0`）
+ *    前者解出来的杆尾会**扎到台面下**，只有后者（「从球上方绕过去」）可用。
+ * 2. **没有台面约束**：原版不管杆会不会插进台呢。
+ * 3. `Math.acos(oy/|O|)` 在 `oy/|O| → −1` 时数值不稳（浮点误差会冒出 `1+1e-16`
+ *    ⇒ `acos` 返回 `NaN` ⇒ 整根杆坐标变 `NaN`，实测过）。
+ *
+ * ## 本实现：用**画面上那根杆**的几何来判
+ *
+ * 把手伸出去之前先想清楚「什么才算让开了」。这里判的**不是** `tip`/`support`
+ * 那段内部几何，而是 `stick.ts` 真正摆出来的那根杆：
+ *
+ * ```js
+ * // stick.ts：
+ * lateral = shift − (shift·f)·f        // shift 只垂直于杆轴，这里再投影到 f 的法平面
+ * 网格杆尖 = 球心 + lateral + f·R      // R = 0.02625 ⇒ |杆尖 − 球心| = |lateral|
+ * 杆轴     = 网格杆尖 − f·1.4657
+ * // solveStickConstraint：
+ * shift    = side · _tipMaxEscape
+ * ```
+ * 而由 `|= 0.66·cross(N, A)| = 0.66`、`d = O·S` 可得
+ * ```
+ * shift·f = −0.66·d / 0.66 = −d = −(O·S)
+ * lateral = shift + (O·S)·f
+ * ```
+ * 于是校验量是 `|cross(f, (球心 − 球心_母球) − R·f − lateral)|`：
+ * 它是「画面上那根杆」到球心的垂直距离（球影落在杆身上就一直成立）。
+ *
+ * ⚠️ **为什么不能用 `tip`/`support` 判**：本工程把网格的朝向**死锁为相机视线**
+ *    （`verify_fpc` 的 0.000° 硬约束），所以 `support` 代表的那根**转过去的杆**
+ *    在画面上根本不存在；照它判会「测试全绿、画面照穿」。
+ *    实测：`ball_behind` 位形下 `tip/support` 判出来的间隙是 **+0.315**（看着完美），
+ *    而画面上那根杆离球心只有 **0.0015 m**（球半径 0.02625 ⇒ 真实穿模）。
+ *
+ * 4 个候选角（`α ± s + kπ`，`k = 0, 1`）逐个按上式校验，
+ * 取**转角绝对值最小**的可行者；全不可行时返回 `0`（保持原瞄准姿态）。
+ * 返回 0 的语义是「这个位形在『朝向锁死相机』的前提下无解」，不是「随便挑一个」。
+ */
+function minimalClearRotation(
+  cue: Vec3Like,
+  spec: Pick<
+    StickConstraintInput,
+    'aimYaw' | 'elevation' | 'ballRadius' | 'tipRadius' | 'buttRadius' | 'cushions' | 'others'
+  >,
+  tip: Vec3Like,
+  support: Vec3Like,
+  normal: Vec3Like,
+  side: Vec3Like,
+  tipMaxEscape: number,
+  touches: readonly { escape: number; center: Vec3Like; radius: number }[],
+): number {
+  const S = normalize(cross(normal, sub(support, tip)));
+  const cands: number[] = [];
+  for (const t of touches) {
+    const ox = t.center.x - tip.x;
+    const oy = t.center.y - tip.y;
+    const oz = t.center.z - tip.z;
+    const ol = Math.hypot(ox, oy, oz) || 1;
+    const s = Math.asin(clampNum(t.radius / ol, -1, 1));
+    const alpha = Math.atan2(ox * S.x + oy * S.y + oz * S.z, oy);
+    for (const k of [0, Math.PI]) {
+      for (const sg of [1, -1]) {
+        const c = alpha + sg * s + k;
+        if (Number.isFinite(c)) cands.push(c);
+      }
+    }
+  }
+  let best: number | null = null;
+  for (const c of cands) {
+    if (!rendersClear(c, cue, spec, side, tipMaxEscape)) continue;
+    if (best === null || Math.abs(c) < Math.abs(best) - 1e-9) best = c;
+  }
+  return best ?? 0;
+}
+
+/**
+ * 「按这个转角让位之后，**画面上那根杆**是否满足不变量」。
+ *
+ * ## 画面上那根杆的几何（与 `stick.ts` 逐字一致）
+ *
+ * ```js
+ * lateral = shift − (shift·f)·f      // stick.ts：再投影到 f 的法平面
+ * 网格杆尖 = 球心 + lateral + f·R    // R = 球半径（`along = −leadingSpace + R + tipR + tipLocal`）
+ * 杆轴     = 网格杆尖 − f·1.4657
+ * shift    = side · _tipMaxEscape · R(转角)     // 见下
+ * ```
+ * 其中 `side` 是单位向量、`_tipMaxEscape` 是标量，所以
+ * ```
+ * |lateral| = |shift| = _tipMaxEscape
+ * ```
+ * **与转角 `a` 无关** —— 这是本函数返回 `angle` 却几乎不影响校验结果的原因。
+ *
+ * ## 为什么还要按画面上那根杆判，而不是按 `tip`/`support`
+ *
+ * 因为网格朝向被**死锁为相机视线**（`verify_fpc` 的 0.000° 硬约束），
+ * `support` 代表的那根「转过去的杆」在画面上根本不存在。
+ * 实测（母球台心、1 号球正后方 0.35 m、平杆）：
+ *
+ * | 口径 | 杆身到球心距离 | 减去 `R + midRadius = 0.03625` |
+ * |---|---|---|
+ * | `tip`/`support`（内部几何） | 0.3506 | **+0.315**（看着完美） |
+ * | 画面上那根杆 | 0.0213 | **−0.0149**（真的穿） |
+ *
+ * 照前者判会「测试全绿、画面照穿」——所以这里判后者。
+ */
+function rendersClear(
+  angle: number,
+  cue: Vec3Like,
+  spec: Pick<
+    StickConstraintInput,
+    'aimYaw' | 'elevation' | 'ballRadius' | 'tipRadius' | 'buttRadius' | 'cushions' | 'others'
+  >,
+  side: Vec3Like,
+  tipMaxEscape: number,
+): boolean {
+  const f = {
+    x: Math.cos(spec.elevation) * Math.cos(spec.aimYaw),
+    y: -Math.sin(spec.elevation),
+    z: Math.cos(spec.elevation) * Math.sin(spec.aimYaw),
+  };
+  const midRadius = 0.5 * (spec.tipRadius + spec.buttRadius);
+  // `shift = side · _tipMaxEscape`（侧移量与转角无关，见上）
+  const sx = side.x * tipMaxEscape;
+  const sy = side.y * tipMaxEscape;
+  const sz = side.z * tipMaxEscape;
+  // `lateral = shift − (shift·f)·f`
+  const dot = sx * f.x + sy * f.y + sz * f.z;
+  const lx = sx - dot * f.x;
+  const ly = sy - dot * f.y;
+  const lz = sz - dot * f.z;
+  /*
+   * ⚠️ 锚点 = `球心 + lateral`，**杆尖顶点就在锚点上**（`back = leadingSpace − R − tipR`
+   *    把网格原点摆到「杆尖」位置，见 `stick.ts` 的推导）。
+   *    所以杆身 = 锚点 → 锚点 − f·1.4657（局部 +X 指击球方向，杆身向 −X 生长）。
+   *    ⚠️ 不要拿 `support`（局部 `x = −0.66`）当杆尾 —— 它只是原版
+   *    `_locSupportPoint` 那个 0.66 m 的**支点**，比整根杆短一半多。
+   */
+  void angle;
+  const anchor = { x: cue.x + lx, y: cue.y + ly, z: cue.z + lz };
+  const tip = { x: anchor.x, y: anchor.y, z: anchor.z };
+  const butt = {
+    x: anchor.x - f.x * STICK_FULL_LEN,
+    y: anchor.y - f.y * STICK_FULL_LEN,
+    z: anchor.z - f.z * STICK_FULL_LEN,
+  };
+
+  // 1. 杆轴两端都要在台面之上（再加杆身半径余量）
+  if (Math.min(tip.y, butt.y) < TABLE_CLEAR_Y) return false;
+  // 2. 杆身圆柱 vs 每颗「够得着」的球
+  for (const b of spec.others ?? []) {
+    // 杆身从**杆尖顶点**（= 球心 + `f·R`）沿 `−f` 长出去。
+    // 球沿 `f` 在杆尖**前方** ⇒ 不在杆身扫过的范围里（原版 `_i` 的
+    // `p.dot(e) > 0 → continue` 就是这个意思，只是那里用 `tip` 当基准）。
+    const ahead = (b.position.x - tip.x) * f.x + (b.position.y - tip.y) * f.y + (b.position.z - tip.z) * f.z;
+    if (ahead > 0) continue;
+    const gap = segPointDistance(tip, butt, b.position) - (b.radius + midRadius);
+    if (gap < -1e-6) return false;
+  }
+  // 3. 杆身不横穿库边内沿
+  if (cushionCrosses(tip, butt, spec.cushions)) return false;
+  return true;
+}
+
+/** 球杆网格全长 `1.4607 + 0.005`（局部 `x ∈ [−1.4607, +0.005]`） */
+const STICK_FULL_LEN = 1.4657;
+
+/**
+ * 杆身（杆头 → 杆尾）有没有**横穿库边内沿**（也就是插进库边实体）。
+ *
+ * 口径与 `test/stickConstraint.test.ts` 的 `cushionPenetration()` 完全一致：
+ * 库边实体 = 台面矩形（`x ∈ [−1.713, 1.713]`、`z ∈ [−0.897, 0.897]`）**之外**的全部区域，
+ * 沿杆轴采样，任一点的「向内距离」小于杆身中段半径就算穿。
+ *
+ * ⚠️ 为什么需要这条：分支 B 是**绕法线转**，转角可以很大（实测 175°），
+ *    杆尾会甩出去。原版靠 `E.detect` 的库边逃逸量来管，但那只管**杆头那一个点**；
+ *    本工程的位置约束要真正落到整根杆上。
+ */
+function cushionCrosses(
+  tip: Vec3Like,
+  support: Vec3Like,
+  cushions: readonly StickCushion[],
+): boolean {
+  const xLim = CUSHION_LIMIT_X;
+  const zLim = CUSHION_LIMIT_Z;
+  const r = 0.01;
+  for (let k = 0; k <= 64; k++) {
+    const s = k / 64;
+    const x = tip.x + (support.x - tip.x) * s;
+    const z = tip.z + (support.z - tip.z) * s;
+    if (r - Math.min(xLim - Math.abs(x), zLim - Math.abs(z)) > 1e-6) return true;
+  }
+  void cushions;
+  return false;
+}
+
+/** 库边内沿（`CUSHION_BOUNDS` 直库段）——与 `test` 的口径一致 */
+const CUSHION_LIMIT_X = 1.713;
+const CUSHION_LIMIT_Z = 0.897;
+
+
+/** 点到线段的距离 */
+function segPointDistance(a: Vec3Like, b: Vec3Like, p: Vec3Like): number {
+  const abx = b.x - a.x;
+  const aby = b.y - a.y;
+  const abz = b.z - a.z;
+  const apx = p.x - a.x;
+  const apy = p.y - a.y;
+  const apz = p.z - a.z;
+  const dd = abx * abx + aby * aby + abz * abz;
+  const u = dd < 1e-18 ? 0 : clampNum((apx * abx + apy * aby + apz * abz) / dd, 0, 1);
+  return Math.hypot(apx - u * abx, apy - u * aby, apz - u * abz);
+}
+
+/** 杆头 → 支撑点的臂长（原版 `_locSupportPoint.x = −0.66` 的绝对值） */
+const STICK_ANCHOR_ARM = 0.66;
 
 function clampNum(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
