@@ -23,6 +23,7 @@ import {
   FPC_TUNING,
   FpcState,
   lookAtRotation,
+  PERSON_CONTROLLER,
   type Point3,
 } from '../src/view/fpc.js';
 
@@ -296,13 +297,23 @@ describe('问题 B：注视点必须「每帧积分」，不能「逐事件赋�
     );
   });
 
-  it('离开瞄准态时注视点是**瞬移**（切轨那一刻不叠弹簧）', () => {
+  it('离开瞄准态时注视点**不**被改写（原版 gotoState0 不碰 _lookAtCtl）', () => {
     const fpc = makeFpc();
     fpc.setLocalState(FpcState.AIM, true, CUE);
     fpc.update(0, CUE);
+    const curBefore = { ...fpc.lookCurrentPoint };
+    const tgtBefore = { ...fpc.lookTargetPoint };
     fpc.setLocalState(FpcState.STAND, true, CUE);
-    // 瞬移：目标与当前值一致，且都落在瞄准期的锚点上
-    expect(dist2D(fpc.lookCurrentPoint, fpc.lookTargetPoint)).toBe(0);
+    // 回包核实：原版 `gotoState0(t)` 只改 `_state` 与补间，**不碰 `_lookAtCtl`**，
+    // 所以起身那一刻两个值都原封不动（原来那句 `snapLook(母球)` 是无作用的死代码）。
+    expect(fpc.lookCurrentPoint.x).toBe(curBefore.x);
+    expect(fpc.lookCurrentPoint.z).toBe(curBefore.z);
+    expect(fpc.lookTargetPoint.x).toBe(tgtBefore.x);
+    expect(fpc.lookTargetPoint.z).toBe(tgtBefore.z);
+    // 而且 Spring 会把它照常收敛到目标（站在那儿看着母球）
+    for (let i = 0; i < 120; i++) fpc.update(1 / 60, CUE);
+    expect(dist2D(fpc.lookCurrentPoint, fpc.lookTargetPoint)).toBeLessThan(1e-6);
+    expect(dist2D(fpc.lookTargetPoint, CUE)).toBeLessThan(1e-9);
   });
 
   it('`R` 复位走原版 `lookTo(..., false)` 的语义：设目标 + 弹簧收敛', () => {
@@ -336,5 +347,278 @@ describe('问题 B：注视点必须「每帧积分」，不能「逐事件赋�
       fpc.lookTargetPoint.x - fpc.pose.eye.x,
     );
     expect(Math.abs(Math.atan2(a0.z, a0.x) - targetYaw)).toBeGreaterThan(1e-6);
+  });
+});
+
+// ---------------------------------------------------------------------------
+
+/**
+ * 2026-11 第二轮：主人报的两个相机 bug 的回归测试。
+ *
+ * | 问题 | 主人原话 | 本文对应的 describe |
+ * |---|---|---|
+ * | 1 | 「转动视角后瞄准，然后起身，这时视角就会自己向着中间移动一小段，然后重复这个过程，最终停在桌面中间的蓝球稍微偏右的位置」 | `问题 1` |
+ * | 2 | 「移动视角直到母球移到视野外，然后再趴下瞄准，这时视角就会瞬移到母球的位置，没有过渡」 | `问题 2` |
+ */
+describe('问题 1：两条轨道各有自己的角度，W→S 往返严格幂等', () => {
+  it('进瞄准：aimYaw = 「站立轨道站位 → 母球」的方向（原版 ti 投影，用站位而不是过渡中的眼睛）', () => {
+    const fpc = makeFpc();
+    const body = { ...fpc.pose.eye };
+    fpc.setLocalState(FpcState.AIM, true, CUE);
+    const expected = Math.atan2(CUE.z - body.z, CUE.x - body.x);
+    expect(fpc.currentAimYaw).toBeCloseTo(expected, 12);
+    // `cameraDebug().aimTrackAngle` 与它同源（原版 `_tracks[1].angle`）
+    expect(fpc.cameraDebug().aimTrackAngle).toBeCloseTo(expected, 12);
+  });
+
+  it('进瞄准：投影基准是「站立轨道站位」，且它与母球、瞄准眼三点共线', () => {
+    const fpc = makeFpc();
+    const t0 = fpc.cameraDebug().trackAngle;
+    const standPt = (a: number): { x: number; z: number } => ({
+      x: Math.cos(a) * PERSON_CONTROLLER.trackRadius * PERSON_CONTROLLER.trackScaleX,
+      z: Math.sin(a) * PERSON_CONTROLLER.trackRadius,
+    });
+    const expected = Math.atan2(CUE.z - standPt(t0).z, CUE.x - standPt(t0).x);
+
+    // (1) 进瞄准 → 等补间走完（此刻眼睛已贴在母球后方，与站位差 2 m 以上）
+    fpc.setLocalState(FpcState.AIM, false, CUE);
+    for (let i = 0; i < 120; i++) fpc.update(1 / 60, CUE);
+    expect(fpc.aimTransition).toBeCloseTo(1, 9);
+    expect(
+      Math.hypot(fpc.pose.eye.x - standPt(t0).x, fpc.pose.eye.z - standPt(t0).z),
+    ).toBeGreaterThan(1);
+    expect(fpc.currentAimYaw).toBeCloseTo(expected, 12);
+
+    // (2) 「站位 → 母球」与「瞄准眼 → 母球」本该**同一条直线**（原版 §4：球杆沿人 → 母球，
+    //     而瞄准眼就在这条线往后 0.38 m 处）。所以两者算出来的方位角**相同** ——
+    //     这也解释了为什么旧实现「用眼睛算」在小角度下看起来也差不多，
+    //     真正的差别只在它把 `stateRatio` 的过渡中间值当成了站位。
+    const eye = { x: fpc.pose.eye.x, z: fpc.pose.eye.z };
+    const fromEye = Math.atan2(CUE.z - eye.z, CUE.x - eye.x);
+    expect(Math.atan2(Math.sin(fromEye - expected), Math.cos(fromEye - expected))).toBeCloseTo(0, 9);
+
+    // (3) 姿态补间进行到一半时也走同一条路径（投影基准仍是站位，不是当时的眼睛）
+    fpc.setLocalState(FpcState.STAND, false, CUE);
+    for (let i = 0; i < 30; i++) fpc.update(1 / 60, CUE);
+    expect(fpc.aimTransition).toBeGreaterThan(0);
+    expect(fpc.aimTransition).toBeLessThan(1);
+    fpc.setLocalState(FpcState.AIM, false, CUE);
+    expect(fpc.currentAimYaw).toBeCloseTo(expected, 12);
+  });
+
+  it('反复 W→S 八轮：eye 与 lookAt 逐位不变（Δ = 0，含第 0 轮）', () => {
+    const fpc = makeFpc();
+    fpc.moveLook(1500, 0); // 先把视角拖到母球在视野外（复现主人「不是从默认位置开始」的操作）
+    for (let i = 0; i < 150; i++) fpc.update(1 / 60, CUE);
+    // ⚠️ 起点取「第一轮 W→S 结束」而不是拖动刚结束：进瞄准会把注视点**目标**
+    //    指到母球，弹簧随后把当前值带过去——那是问题 2 的修复（有过渡），
+    //    属于一次性重定位，不算漂移。要钉的是「之后每轮都不动」。
+    fpc.setLocalState(FpcState.AIM, false, CUE);
+    for (let i = 0; i < 120; i++) fpc.update(1 / 60, CUE);
+    fpc.setLocalState(FpcState.STAND, false, CUE);
+    for (let i = 0; i < 240; i++) fpc.update(1 / 60, CUE);
+    const baseline = { eye: { ...fpc.pose.eye }, look: { ...fpc.pose.lookAt } };
+
+    for (let c = 0; c < 8; c++) {
+      fpc.setLocalState(FpcState.AIM, false, CUE);
+      for (let i = 0; i < 120; i++) fpc.update(1 / 60, CUE); // 蹲下补间 1.2 s 走完
+      fpc.setLocalState(FpcState.STAND, false, CUE);
+      for (let i = 0; i < 240; i++) fpc.update(1 / 60, CUE); // 起身补间 + 弹簧走完
+      // ★ 每一轮结束都必须与起点逐位相同（不是「接近」）
+      expect(fpc.pose.eye).toEqual(baseline.eye);
+      expect(fpc.pose.lookAt).toEqual(baseline.look);
+    }
+    // 轨道角也必须原封不动（回包核实：原版 `_tracks[0].angle` 在往返中只被读）
+    expect(fpc.cameraDebug().trackAngle).toBeCloseTo(Math.PI, 12);
+    // 而且注视点确实在母球上（这就是 `gotoState1` 的 `lookTo` 留下的效果）
+    expect(dist2D(fpc.lookTargetPoint, CUE)).toBeLessThan(1e-9);
+  });
+
+  it('站立轨道角在往返中只被读、不被写（原版 _tracks[0].angle 的保留语义）', () => {
+    const fpc = makeFpc();
+    const t0 = fpc.cameraDebug().trackAngle;
+    fpc.setLocalState(FpcState.AIM, false, CUE);
+    for (let i = 0; i < 120; i++) fpc.update(1 / 60, CUE);
+    // 瞄准态里站立轨角一动不动
+    expect(fpc.cameraDebug().trackAngle).toBe(t0);
+    fpc.setLocalState(FpcState.STAND, false, CUE);
+    // 起身这一瞬间也不会被改写（原版 ei 的等价实现：椭圆上的点投影回自身）
+    expect(fpc.cameraDebug().trackAngle).toBe(t0);
+  });
+
+  it('瞄准态按 A/D 绕母球转过之后，起身时站立轨角跟着朝向新瞄准方向', () => {
+    const fpc = makeFpc();
+    const t0 = fpc.cameraDebug().trackAngle;
+    fpc.setLocalState(FpcState.AIM, false, CUE);
+    const yawOnEnter = fpc.currentAimYaw;
+    fpc.orbit(false, true);
+    for (let i = 0; i < 60; i++) fpc.update(1 / 60, CUE);
+    fpc.orbit(false, false);
+    for (let i = 0; i < 120; i++) fpc.update(1 / 60, CUE);
+    const turned = fpc.currentAimYaw - yawOnEnter;
+    expect(Math.abs(turned)).toBeGreaterThan(0.1); // 真的绕母球转过去了
+
+    fpc.setLocalState(FpcState.STAND, false, CUE);
+    fpc.setLocalState(FpcState.STAND, false, CUE);
+    const t1 = fpc.cameraDebug().trackAngle;
+    const aimTrackOnExit = fpc.cameraDebug().aimTrackAngle;
+    // ★ 站立轨角 = 逐字原版 `ei`（过母球与控制点的直线 ∩ 站立椭圆，取**近交点**，
+    //    再 `angleToCenter`）。近交点就是「绕着母球转过之后的新站位」本身。
+    expect(t1).not.toBe(t0);
+    expect(t1).toBeCloseTo(fpc.originalEiStandAngle(CUE, 'near'), 12);
+    // ⚠️ 它**不等于** `aimTrackAngle + π`（20 轮实测两者差 0 ~ 0.52 rad，见 fpc.ts 注释）
+    const viaClosedForm = Math.atan2(
+      Math.sin(aimTrackOnExit + Math.PI),
+      Math.cos(aimTrackOnExit + Math.PI),
+    );
+    expect(
+      Math.abs(Math.atan2(Math.sin(t1 - viaClosedForm), Math.cos(t1 - viaClosedForm))),
+    ).toBeGreaterThan(1e-3);
+    // 起身后「站位 → 母球」的方向 ≈ 起身那一刻的瞄准方向（镜头落在母球背后）
+    const body = {
+      x: Math.cos(t1) * PERSON_CONTROLLER.trackRadius * PERSON_CONTROLLER.trackScaleX,
+      z: Math.sin(t1) * PERSON_CONTROLLER.trackRadius,
+    };
+    const exitBearing = Math.atan2(CUE.z - body.z, CUE.x - body.x);
+    expect(
+      Math.abs(
+        Math.atan2(Math.sin(exitBearing - aimTrackOnExit), Math.cos(exitBearing - aimTrackOnExit)),
+      ),
+    ).toBeLessThan(0.1);
+  });
+
+  it('原版 `ei` 的近/远交点定案：近交点幂等，远交点偏 2.93 rad', () => {
+    // 不绕圈（φ = 0）这一组最能说明问题：控制点恰好在「母球 → 站立站位」射线上，
+    // 射线与椭圆的**出射点就是站立站位本身**，所以近交点还原原角度；
+    // 而远交点在椭圆另一侧，比原值偏 ≈168°（那就是主人报的漂移）。
+    const fpc = makeFpc();
+    const t0 = fpc.cameraDebug().trackAngle;
+    fpc.setLocalState(FpcState.AIM, false, CUE);
+    for (let i = 0; i < 120; i++) fpc.update(1 / 60, CUE);
+    const out = (cueBall: typeof CUE): { near: number; far: number } => ({
+      near: fpc.originalEiStandAngle(cueBall, 'near'),
+      far: fpc.originalEiStandAngle(cueBall, 'far'),
+    });
+
+    // ⚠️ 注意：这里在切态**之前**取，故用 `lastCueBall` 兜底（与 `aimAnchor` 同源）
+    const r = out(CUE);
+    expect(Math.abs(Math.atan2(Math.sin(r.near - t0), Math.cos(r.near - t0)))).toBeLessThan(1e-9);
+    expect(
+      Math.abs(Math.atan2(Math.sin(r.far - t0), Math.cos(r.far - t0))),
+    ).toBeGreaterThan(2.9);
+
+    // 控制点恒在「母球 + 0.38 × aimTrackAngle 方向」，且它相对母球的方位角 = aimTrackAngle
+    for (const orbitFrames of [0, 20, 45, 70]) {
+      const f = makeFpc();
+      f.setLocalState(FpcState.AIM, false, CUE);
+      f.orbit(false, true);
+      for (let i = 0; i < orbitFrames; i++) f.update(1 / 60, CUE);
+      f.orbit(false, false);
+      for (let i = 0; i < 30; i++) f.update(1 / 60, CUE);
+      const ctl = f.aimCtlPoint(CUE);
+      const bearingFromCue = Math.atan2(ctl.z - CUE.z, ctl.x - CUE.x);
+      expect(
+        Math.abs(
+          Math.atan2(
+            Math.sin(bearingFromCue - f.cameraDebug().aimTrackAngle),
+            Math.cos(bearingFromCue - f.cameraDebug().aimTrackAngle),
+          ),
+        ),
+      ).toBeLessThan(1e-12);
+    }
+  });
+
+  it('带 A/D 绕圈 20 轮：逐字 `ei`(近) 与 `aimTrackAngle + π` 的差被钉在 0 ~ 0.53 rad', () => {
+    const fpc = makeFpc();
+    const diffs: number[] = [];
+    for (let c = 0; c < 20; c++) {
+      fpc.setLocalState(FpcState.AIM, false, CUE);
+      fpc.orbit(false, true);
+      for (let i = 0; i < 40; i++) fpc.update(1 / 60, CUE);
+      fpc.orbit(false, false);
+      for (let i = 0; i < 30; i++) fpc.update(1 / 60, CUE);
+      const aimTrackAtExit = fpc.cameraDebug().aimTrackAngle;
+      const viaEi = fpc.originalEiStandAngle(CUE, 'near');
+      const viaClosed = Math.atan2(
+        Math.sin(aimTrackAtExit + Math.PI),
+        Math.cos(aimTrackAtExit + Math.PI),
+      );
+      diffs.push(Math.abs(Math.atan2(Math.sin(viaEi - viaClosed), Math.cos(viaEi - viaClosed))));
+      fpc.setLocalState(FpcState.STAND, false, CUE);
+      for (let i = 0; i < 240; i++) fpc.update(1 / 60, CUE);
+    }
+    expect(diffs.length).toBe(20);
+    // 实测 20 轮的最大差 = 0.5313 rad（≈30.4°）；取 0.54 作为上界
+    expect(Math.max(...diffs)).toBeLessThan(0.54);
+    expect(Math.min(...diffs)).toBeGreaterThan(-1e-12);
+  });
+
+  /**
+   * 复现主人的操作：**先把视角拖到母球在视野外，再按 W 蹲下**。
+   *
+   * 判据取自实机探针 `tools/_drift_probe.py --case aim-enter`：
+   * 「单帧视角转动」必须分布在多帧上、且逐帧递减（一阶指数弹簧的特征），
+   * 而不是修复前那种 `[20.186, 0, 0, 0, 0]`。
+   */
+  function enterAimTrace(dragPx: number, settleFrames = 150, frames = 120) {
+    const fpc = makeFpc();
+    fpc.moveLook(dragPx, 0);
+    for (let i = 0; i < settleFrames; i++) fpc.update(1 / 60, CUE);
+
+    const curBefore = { ...fpc.lookCurrentPoint };
+    const tgtBefore = { ...fpc.lookTargetPoint };
+    fpc.setLocalState(FpcState.AIM, false, CUE);
+    // 切态那一刻：**目标**已经指到母球，**当前值**还在原地（这就是「有过渡」）
+    const tgtAtSwitch = { ...fpc.lookTargetPoint };
+    const curAtSwitch = { ...fpc.lookCurrentPoint };
+
+    const rows: Array<{ cur: { x: number; z: number }; dCur: number }> = [];
+    let prev = { ...curAtSwitch };
+    for (let f = 0; f < frames; f++) {
+      fpc.update(1 / 60, CUE);
+      const cur = { ...fpc.lookCurrentPoint };
+      rows.push({ cur, dCur: dist2D(prev, cur) });
+      prev = cur;
+    }
+    return { fpc, curBefore, tgtBefore, tgtAtSwitch, curAtSwitch, rows };
+  }
+
+  it('切态那一刻只写目标：`lookTargetPoint` 立刻到母球，`lookCurrentPoint` 原地不动', () => {
+    const t = enterAimTrace(1500);
+    expect(dist2D(t.tgtAtSwitch, CUE)).toBeLessThan(1e-9);
+    expect(dist2D(t.curAtSwitch, t.curBefore)).toBe(0);
+    // ⚠️ 修复前这里会是 0（`snapLook` 同时写了当前值）——那就是「瞬移」
+    expect(dist2D(t.curAtSwitch, CUE)).toBeGreaterThan(0.5);
+    expect(dist2D(t.tgtBefore, CUE)).toBeGreaterThan(0.5);
+  });
+
+  it('收敛分布在多帧上，且单帧步长单调递减（弹簧特征）', () => {
+    const t = enterAimTrace(1500);
+    const steps = t.rows.map((r) => r.dCur);
+
+    // 1) 不是一帧跳完：前 5 帧都在动
+    expect(steps.slice(0, 5).filter((d) => d > 1e-6).length).toBe(5);
+    // 2) 第一步远小于「瞬间跳到母球」的那一整段行程
+    expect(steps[0]).toBeLessThan(dist2D(t.curAtSwitch, CUE) * 0.5);
+    // 3) 单调递减（一阶指数阻尼，无过冲）
+    for (let i = 1; i < 30; i++) expect(steps[i]).toBeLessThan(steps[i - 1]);
+    // 4) 最终收敛到母球
+    expect(dist2D(t.fpc.lookCurrentPoint, CUE)).toBeLessThan(1e-9);
+    expect(dist2D(t.rows[t.rows.length - 1].cur, CUE)).toBeLessThan(1e-3);
+  });
+
+  it('弹簧与姿态补间都走完之后，注视点正好是母球（进入瞄准的终态不变）', () => {
+    const t = enterAimTrace(1500);
+    expect(dist2D(t.fpc.lookTargetPoint, CUE)).toBeLessThan(1e-9);
+    expect(t.fpc.pose.lookAt.x).toBeCloseTo(CUE.x, 6);
+    expect(t.fpc.pose.lookAt.z).toBeCloseTo(CUE.z, 6);
+  });
+
+  it('小幅度转视角时同样有过渡（不是只有「母球出视野」才分帧）', () => {
+    const t = enterAimTrace(60);
+    const steps = t.rows.map((r) => r.dCur);
+    expect(steps[0]).toBeGreaterThan(0);
+    expect(steps[1]).toBeGreaterThan(0);
+    expect(steps[1]).toBeLessThan(steps[0]);
   });
 });

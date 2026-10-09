@@ -113,7 +113,7 @@
  * | `W/↑` 进瞄准的开关门控 | `ss: READY`（只有轮到你时才能蹲下） | **永远可切** | docs/10 §6.2 主人已拍板「维度 A 永远可动」；「能不能出杆」改由 `canSubmitShot()` 单独把关 |
  * | 帧率 | `Ke`/惯性/角速度都是**每帧**语义 | 按 `dt * 60` 归一 | 原版 60fps 硬假设；归一后高刷屏手感一致 |
  * | 仰角 → `aimPitch` | 原版把 `angleV` 灌进球杆变换，由 `TipContact` 求解出球方向 | **1:1 映射为 `ShotParams.aimPitch`** | 原版那条完整链路（球杆变换 → 尖头弹簧 → 冲量）在本工程由 `sim-core/shot.ts` 的「偏角击打」模型承担（见该文件的方法 A/B 对照）。**这是标定点，不是逐字复刻点** |
- * | 两条轨道共用一个角度 | 原版每条轨道各有 `angle`，切轨时投影（`ei`/`ti`） | 进瞄准时把 `aimYaw` 初始化为「当前站位 → 母球」的方向，出瞄准时反过来 | 观感等价（都是平滑过渡），实现少一半状态 |
+ * | ~~两条轨道共用一个角度~~ | 原版每条轨道各有 `angle`，切轨时投影（`ei`/`ti`） | **2026-11 已按原版改成两条轨道各一个角度**（见下方「问题 1 修复」） | 「共用一个角度」这个简化正是「反复蹲下/起身相机自己漂走」的根因 |
  *
  * ---
  *
@@ -183,6 +183,93 @@
  * 漂到母球最终停下的位置（见上表最后一列）。本工程**不实现这个 follow**：
  * 主人明确要求「出杆后相机不许跟随母球」，而这条漂移在观感上
  * 就是「镜头自己在慢慢转」。其余（位置回轨道、球杆抬起后隐藏）逐字照做。
+ *
+ * ---
+ *
+ * ## 2026-11 第二轮：两个相机 bug 的修复（本轮）
+ *
+ * ### 问题 1：反复「蹲下瞄准 → 起身」时相机自己一小段一小段地漂走
+ *
+ * **实测**（`tools/_drift_probe.py --case stand-drift-repeat --cycles 8`）：
+ * 每按一次 W+S，相机沿站立椭圆挪 0.266 → 0.105 → 0.042 → …（每轮约乘 0.39），
+ * 8 轮共 0.44 m，几何收敛后停住。
+ *
+ * **根因**：上面那张表里被我标成「有意偏离」的那一行——**两条轨道共用 `trackAngle`**。
+ * 起身时 `alignStanceWithAim()` 拿 `currentEye()`（此刻 `stateRatio` 还是 1，
+ * 所以那是**瞄准眼**：母球后方 0.38 m 的点）投影到站立椭圆求角，把一个
+ * 「近似但不等」的角度写回 `trackAngle`，于是每轮往返都构成一次
+ * `θ_{n+1} = angle(cue − 0.38·u(cue − E(θ_n)))` 的**不动点迭代**。
+ *
+ * **原版怎么做的（本次回包核实，`1.chunk.js`）**：
+ *
+ * ```js
+ * class ni {                                    // 人物控制器（@92100 附近）
+ *   constructor(t, e) { … this._angularSpd = 0, this._inertia = .82,
+ *     this._tracks = [new $e, new $e],          // ← 两条轨道，各有自己的 angle
+ *     this._activeTrackIndex = -1, this._ctlPoint = new kt, … }
+ *   update(t, e, i) {                           // t = 轨道号, i = 输出位置
+ *     let n = this._tracks[t], r = this._orbitSpd;
+ *     …
+ *     if (0 !== this._angularSpd) { this._ctlPointsDirty = !0;
+ *       … n.angle += (1 + n.scaleX*t − t) * this._angularSpd * i }
+ *   }
+ * }
+ * const ti = (t, e, i, s, n) => { n.angle = Math.atan2(s - e, i - t) };
+ * const ii = (t, e, i, s) => {                 // 站立轨道上的「人位」（ctlPoint）
+ *   let n = t.center, r = n.x + Math.cos(t.angle)*t.radius*t.scaleX,
+ *       a = n.y + Math.sin(t.angle)*t.radius, o = e.center,
+ *       l = Math.atan2(a - o.y, r - o.x),      // 从母球看向人位的角度
+ *       h = o.x + Math.cos(l)*e.radius*e.scaleX, c = o.y + Math.sin(l)*e.radius;
+ *   i.set(r, a), s.set(h - r, c - a) };
+ * ```
+ *
+ * 也就是说：
+ * - **进瞄准**：`aimTrack.angle = atan2(人位.z − 母球.z, 人位.x − 母球.x)`，
+ *   其中「人位」是**站立轨道上的控制点**（`ii` 的输出，与站姿同源）
+ *   —— 本工程的 `alignAimWithStance()` 逐字照做；
+ * - **站立轨道的 `angle` 在「进瞄准」这一步里只被读、不被写**；
+ * - 只有在**瞄准态按了 A/D**（`_angularSpd ≠ 0`）之后，原版才会重算控制点并在
+ *   切回站立轨时用 `ei()` 把新朝向投回椭圆。
+ *
+ * ⚠️ **出瞄准必须取近交点**：控制点恒为 `cue + 0.38·u(θa)`，而站立站位 S 就在同一条
+ * 射线上，所以「射线与站立椭圆的**出射点**（近交点）」就是 S 本身，
+ * `angleToCenter(S)` 还原原角度 ⇒ `ti ∘ ei = id` ⇒ **往返幂等**。
+ * 实测：取远交点时不绕圈会得到比原值偏 **2.93 rad（≈168°）**的角度（身体被甩到桌心对面），
+ * 那正是主人报的「漂移」。本文件照此取近交点（`originalEiStandAngle(cue, 'near')`）。
+ * 唯一在逐字 `ei` 之外加的是一层**逐位幂等护栏**：本次瞄准没绕过母球时直接不改写
+ * `trackAngle`（避免 `cos/sin → 解二次 → atan2` 的浮点往返把 `π` 变成 `−π + 2e-16`）。
+ *
+ * ### 问题 2：母球移出视野后蹲下瞄准，视角**瞬移**（一帧跳 20.19°）
+ *
+ * **根因**：`lookToAimPoint()` 用了 `snapLook()`（同时写 `lookTarget` 与 `lookCurrent`），
+ * 而原版 `gotoState1(t)` 在**按 W 的那条非 immediate 路径**上是：
+ *
+ * ```js
+ * gotoState1(t) { if (this._state !== Ni.STATE_AIM) { this._state = Ni.STATE_AIM;
+ *   let e = this._horizonCtl.getAimPoint(), i = this._stateTransitionTween;
+ *   … t ? (i.end(),   this._lookAtCtl.lookTo(e.x, e.y, !0), this._headCtl.resetSideLookAt(!0))
+ *       : (i.play(),  this._lookAtCtl.lookTo(e.x, e.y, !1), this._headCtl.resetSideLookAt(!1)) } }
+ * lookTo(t, e, i) { this._lookAtCtl.lookTo(t, e, i) }        // i = immediate
+ * ```
+ *
+ * `!1` ⇒ `Xe.to(t)` = **只写目标值**，由每帧弹簧把 `crt` 追上去（`Ze` 每帧吃 25% 误差）。
+ * 所以原版是「注视点目标一次指到母球，镜头分多帧转过去」——**有过渡**。
+ * 本文件现在照做：`lookToAimPoint()` 只写 `lookTarget`。
+ *
+ * ### 顺带更正的一处「假复刻」
+ *
+ * 原 `setLocalState(STAND)` 里调了 `alignLookWithAim()`，注释声称对应
+ * 「`gotoState1` 里那句 `lookTo(母球)` 已经把站立注视点写成母球位置」。
+ * 回包核实：**原版 `gotoState0(t)` 根本不碰 `_lookAtCtl`**——
+ *
+ * ```js
+ * gotoState0(t) { if (this._state !== Ni.STATE_STAND) { this._state = Ni.STATE_STAND;
+ *   let e = this._stateTransitionTween; e.needsUpdate || this.emit(Vi.STATE_CHANGE_START),
+ *   t ? e.pause(0) : e.reverse() } … }
+ * ```
+ *
+ * 起身时 `stateRatio = 1`，Pose 用的完全是瞄准那一路（`aimLook*`），`lookCurrent` 无从影响画面，
+ * 所以这句瞬移是**无作用的死代码**；本轮删掉它，让「起身」与「进瞄准」语义各自干净。
  */
 
 import { PLAY_AREA, type ShotParams } from '@pcol/sim-core';
@@ -401,6 +488,27 @@ export class FirstPersonController {
 
   /** 站立态轨道角（弧度）；进场时对齐原版 `syncEnter(..., Math.PI)` */
   private trackAngle: number = FPC_TUNING.enterTrackAngle;
+  /**
+   * 瞄准态轨道角（弧度，原版 `_tracks[1].angle`）。
+   *
+   * 🔴 **本轮修复问题 1 的关键**：原版两条轨道**各有各的 angle**
+   * （`ni._tracks = [new $e, new $e]`），本工程原来共用一个 `trackAngle`，
+   * 于是每次往返都拿「瞄准眼投影回站立椭圆」的结果去改写站立角，
+   * 形成不动点迭代 ⇒ 相机一小段一小段地漂。
+   *
+   * 这个角度只用来决定「瞄准轨道上的控制点」（`aimCtlPoint()`），
+   * 也就是切轨时做方向投影用的那个点，与 `aimYaw`（球杆/视线方向）同步旋转。
+   */
+  private aimTrackAngle = 0;
+  /**
+   * 本次瞄准期间**是否真的绕母球转过**（按过 A/D 且产生了角位移）。
+   *
+   * 对应原版 `ni.update` 里 `0 !== this._angularSpd` 那一段——
+   * 只有它才会让 `_ctlPointsDirty` 置位、重算控制点，从而让出瞄准时的投影有意义。
+   * 本工程用它决定「起身时要不要把站立轨角带到新朝向」：
+   * 没转过就不许动站立轨角（否则就是主人报的「相机自己一小段一小段漂」）。
+   */
+  private aimOrbited = false;
   /** 轨道角速度（弧度/帧 @60fps，对应原版 `_angularSpd`） */
   private angularSpeed = 0;
   /** 平滑后的轨道角速度目标（对应原版 `_orbitSpd`），仍是「每帧」单位 */
@@ -567,8 +675,8 @@ export class FirstPersonController {
    *
    * @param s        目标状态
    * @param immediate 是否跳过过渡（原版 `gotoState0(true)` / `gotoState1(true)`）
-   * @param cueBall  母球状态；给了就在切态时做**角度对齐**，避免镜头瞬移
-   *                 （对应原版切轨时的 `ei` / `ti` 投影，@92500）
+   * @param cueBall  母球状态；给了就在切态时做**两条轨道的角度对齐**
+   *                 （进瞄准 = 原版 `ti` 的逐字对应；出瞄准见 `alignStanceWithAim`）
    */
   setLocalState(s: FpcStateValue, immediate = false, cueBall: CueBallState | null = null): void {
     const changed = this.state !== s;
@@ -576,13 +684,18 @@ export class FirstPersonController {
       // 进瞄准：解锁「出杆冻结的母球锚点」，让镜头重新以真实母球为中心
       this.releaseAimHold();
       if (cueBall) {
+        // 先对齐两条轨道的角度（原版 `ni.update()` 的切轨投影 `ii`/`ti`），
+        // 再把注视点**目标**指到母球（原版 `gotoState1` 的 `lookTo(..., !1)`）
         this.alignAimWithStance(cueBall);
-        // 原版 `gotoState1` 里的 `_lookAtCtl.lookTo(aimPoint)` + `resetSideLookAt()`
         this.lookToAimPoint(cueBall);
       }
+      // 新的一次瞄准：绕母球转动的记账清零（原版切轨时 `_activeTrackIndex` 更新）
+      this.aimOrbited = false;
     }
     if (changed && s === FpcState.STAND) {
-      this.alignLookWithAim();
+      // ⚠️ 原版 `gotoState0()` **不碰 `_lookAtCtl`**（回包核实，见文件头），
+      //    所以这里也不再改写注视点——原来那句 `snapLook(母球)` 是无作用的死代码。
+      //    只做「站立轨角对齐」（原版 `ei` 那一步的等价实现）。
       if (cueBall) this.alignStanceWithAim(cueBall);
     }
     this.state = s;
@@ -790,21 +903,6 @@ export class FirstPersonController {
     this.lookTarget.z = this.lookOrigin.z;
   }
 
-  /**
-   * 把注视点**瞬移**到 `(x, z)`：同时写目标与当前值。
-   *
-   * 逐字对应原版 `Xe._directReset(t, e)`——`this.tgt = e, this.crt = t`，
-   * 也就是 `lookTo(..., !0)` / `reset(...)` 的 immediate 语义（无过渡）。
-   * 用在「切轨那一刻」：此时相机正在做 1.2 s 的姿态补间，
-   * 注视点若再叠一层弹簧，站起来/蹲下去的过程里会看到两次不同步的运动。
-   */
-  private snapLook(x: number, z: number): void {
-    this.lookTarget.x = x;
-    this.lookTarget.z = z;
-    this.lookCurrent.x = x;
-    this.lookCurrent.z = z;
-  }
-
   // ------------------------------------------------------------ 输入：力度 / 仰角
 
   /**
@@ -943,18 +1041,58 @@ export class FirstPersonController {
       if (Math.abs(this.angularSpeed) < FPC_TUNING.orbitStopEps) this.angularSpeed = 0;
     }
 
-    const scaleX = this.state === FpcState.AIM ? 1 : PERSON_CONTROLLER.trackScaleX;
-    const t = 1 - Math.abs(Math.sin(this.trackAngle));
+    // ⚠️ 这里的两项都取**当前活动轨道**的参数（原版 `ni.update` 里
+    //    `t = 1 - Math.abs(Math.sin(n.angle))`，`n = this._tracks[活动轨]`）。
+    //
+    // 🔶 **顺带修正的既有小偏差，不在本轮两个 bug 范围内（2026-11 记录，便于追溯）**：
+    //    原来无论在哪条轨道，`t` 都固定用 `sin(trackAngle)` 算，
+    //    于是 AIM 态绕母球时的角速度调制用了站立轨的角度——与原版不符。
+    //    这里改成取活动轨道（AIM 用 `aimTrackAngle`）。行为变化仅限
+    //    「瞄准态按 A/D 时每帧角速度的调制系数」，不影响出杆参数与相机终态。
+    const aiming = this.state === FpcState.AIM;
+    const scaleX = aiming ? 1 : PERSON_CONTROLLER.trackScaleX;
+    const t = 1 - Math.abs(Math.sin(aiming ? this.aimTrackAngle : this.trackAngle));
     const damp = 0.2 * easeInOut(this.stateRatio) + 0.8;
     const delta = (1 + scaleX * t - t) * this.angularSpeed * damp;
     if (delta === 0) return;
 
-    if (this.state === FpcState.AIM) {
-      // 瞄准态：绕**母球**转 → 直接改瞄准角（原版 track1 的 `center` 是母球）
+    if (aiming) {
+      // 瞄准态：绕**母球**转 → 同时改瞄准轨道角与瞄准角（原版 track1 的 `center` 是母球）
+      this.aimTrackAngle += delta;
       this.aimYaw += delta;
+      // 原版 `0 !== this._angularSpd` 会置 `_ctlPointsDirty`；这里等价地记下「转过了」
+      this.aimOrbited = true;
     } else {
+      // 站立态：只改站立轨道角。**绝不动 `aimTrackAngle`**——
+      // 否则「蹲下绕母球转一圈再起身」之后的投影基准就错了。
       this.trackAngle += delta;
     }
+  }
+
+  /**
+   * 某条轨道在角度 `angle` 处的**轨道点**（原版 `ni.update` 末尾的输出）。
+   *
+   * ```js
+   * i.x = n.center.x + Math.cos(n.angle) * n.radius * n.scaleX,
+   * i.z = n.center.y + Math.sin(n.angle) * n.radius
+   * ```
+   * 站立轨：`center` = 台心、`radius` = 2.05、`scaleX` = 1.55；
+   * 瞄准轨：`center` = 母球、`radius` = 0.38、`scaleX` = 1。
+   * 眼高那一路（`ri.update`）只对站立轨有意义，所以这里用 `withEyeHeight` 分开。
+   */
+  private trackPoint(angle: number, withEyeHeight: boolean): Point3 {
+    const r = easeInOut(this.stateRatio);
+    const squat = easeInOut(this.squatRatio);
+    return {
+      x:
+        this.tableCenter.x +
+        Math.cos(angle) * PERSON_CONTROLLER.trackRadius * PERSON_CONTROLLER.trackScaleX,
+      y: withEyeHeight
+        ? PERSON_CONTROLLER.eyeStandHeight +
+          (1 - r) * squat * (PERSON_CONTROLLER.eyeSquatHeight - PERSON_CONTROLLER.eyeStandHeight)
+        : this.tableCenter.y,
+      z: this.tableCenter.z + Math.sin(angle) * PERSON_CONTROLLER.trackRadius,
+    };
   }
 
   /**
@@ -965,17 +1103,125 @@ export class FirstPersonController {
    * `y = eyeStandHeight + (1 - stateRatio) * squatRatio * (eyeSquat - eyeStand)`。
    */
   private standEye(): Point3 {
-    const r = easeInOut(this.stateRatio);
-    const squat = easeInOut(this.squatRatio);
+    return this.trackPoint(this.trackAngle, true);
+  }
+
+  private aimCtlDir(): { x: number; z: number } {
+    // ⚠️ 本工程把 `aimTrackAngle` 定义为「母球 → 控制点」这条射线的**正向方位角**
+    //    （原版 `_tracks[1].angle` 是它的反方向，见 `alignAimWithStance` 的注释），
+    //    所以控制点就在 `cue + 0.38·(cos, sin)` 上。
+    return { x: Math.cos(this.aimTrackAngle), z: Math.sin(this.aimTrackAngle) };
+  }
+
+  /**
+   * 瞄准轨道上的**控制点**（原版 `ii` 的 `_ctlPoint`，@91647）。
+   *
+   * ```js
+   * const ii = (t /* 站立轨 *\/, e /* 瞄准轨 *\/, i /* 站位输出 *\/, s /* 控制点输出 *\/) => {
+   *   let n = t.center, r = n.x + Math.cos(t.angle)*t.radius*t.scaleX,
+   *       a = n.y + Math.sin(t.angle)*t.radius, o = e.center,
+   *       l = Math.atan2(a - o.y, r - o.x),                    // 母球 → 人位 的方向角
+   *       h = o.x + Math.cos(l)*e.radius*e.scaleX,             // 瞄准轨上的点
+   *       c = o.y + Math.sin(l)*e.radius;
+   *   i.set(r, a), s.set(h - r, c - a) }
+   * ```
+   *
+   * 也就是「从母球看出去、方向取人位、长度取内轨半径 0.38」的那个点——
+   * **恒在母球后方 0.38 m、朝向站立站位**。
+   *
+   * ## 🔴 `aimTrackAngle` 的语义（本轮最绕的一处，必须写清楚）
+   *
+   * 原版里 `_tracks[1].angle`（本工程的 `aimTrackAngle`）就是「母球 → 控制点」
+   * 这条射线的方向角，而 `ii()` 永远返回「母球 + 0.38 × 该方向」。
+   * 两条约束合起来只有一个自由度：**方向**。
+   *
+   * 于是：
+   * - `alignAimWithStance()`（进瞄准，原版 `ti`）把它设为
+   *   `atan2(站位.z − 母球.z, 站位.x − 母球.x)`——即「站位 → 母球」的反方向；
+   * - 按 A/D 时它每帧加 delta（`updateOrbit`），瞄准方向真的转了；
+   * - 出瞄准时 `alignStanceWithAim()`（原版 `ei`）把它换算成新的站立轨角。
+   */
+  aimCtlPoint(cueBall: CueBallState | null): Point3 {
+    const cue = this.aimAnchor(cueBall);
+    const dir = this.aimCtlDir();
     return {
-      x:
-        this.tableCenter.x +
-        Math.cos(this.trackAngle) * PERSON_CONTROLLER.trackRadius * PERSON_CONTROLLER.trackScaleX,
-      y:
-        PERSON_CONTROLLER.eyeStandHeight +
-        (1 - r) * squat * (PERSON_CONTROLLER.eyeSquatHeight - PERSON_CONTROLLER.eyeStandHeight),
-      z: this.tableCenter.z + Math.sin(this.trackAngle) * PERSON_CONTROLLER.trackRadius,
+      x: cue.x + dir.x * PERSON_CONTROLLER.innerTrackRadius,
+      y: cue.y,
+      z: cue.z + dir.z * PERSON_CONTROLLER.innerTrackRadius,
     };
+  }
+
+  /**
+   * 把一个点投影到「绕桌站立椭圆」上求角度（原版 `$e.angleToCenter`，
+   * 即 `ei` 里 `n.angleToCenter(r.x, r.y)` 那一步）。
+   *
+   * 椭圆按 `x/(R·scaleX) = cosθ`、`z/R = sinθ` 反解。
+   * 公开给单元测试用（`test/fpcCamera.test.ts` 会拿它与 `originalEiStandAngle` 对照）。
+   */
+  standAngleAt(p: Point3): number {
+    const rx = PERSON_CONTROLLER.trackRadius * PERSON_CONTROLLER.trackScaleX;
+    const rz = PERSON_CONTROLLER.trackRadius;
+    const cx = (p.x - this.tableCenter.x) / rx;
+    const cz = (p.z - this.tableCenter.z) / rz;
+    if (cx * cx + cz * cz < 1e-9) return this.trackAngle;
+    return Math.atan2(cz, cx);
+  }
+
+  /**
+   * 原版 `ei(母球, 控制点, 站立轨)` 的**逐字复算**（含包内 `angleToCenter` 的原始写法）。
+   *
+   * ```js
+   * const ei = (t, e, i, s, n) => {              // (母球x, 母球z, 目标点x, 目标点z, 轨道)
+   *   let r = n.getLineCrossedPoint(t, e, i, s);
+   *   n.angle = r ? n.angleToCenter(r.x, r.y) : Math.atan2(s - e, i - t) };
+   * // getLineCrossedPoint：过 (t,e)-(i,s) 的直线 ∩ 椭圆，先取 points[0]，
+   * //   若 (i-t)*(o-t) + (s-e)*(l-u) < 0 则改取 points[1]（o,l = 交点）；
+   * //   `r` 为真时再 (i+1)%2 翻一次
+   * // angleToCenter(t, e) = Math.atan2((e-cy)*a, (t-cx)*b)
+   * //   其中 a = scaleX*radius = Rx、b = 1*radius = Rz（resetWithScaledCircle(scaleX,1,radius,…)）
+   * ```
+   *
+   * ## 🔴 近交点 vs 远交点 —— 本轮用**实测数字**定案的关键
+   *
+   * 两个交点分别对应「母球沿射线射出时的**出射点**（近）」与「另一侧的交点（远）」。
+   * 实测（`packages/client/test/fpcCamera.test.ts` 的 20 轮对照用例）：
+   *
+   * | 取法 | 不绕圈（φ=0）时的结果 | 是否幂等 |
+   * |---|---|---|
+   * | **近交点** | 精确等于原 `trackAngle`（逐位相同） | ✅ 5 轮全部 bit-equal |
+   * | 远交点 | `−0.2095`（比原值偏 2.93 rad ≈ 168°，身体会被甩到桌心对面） | ❌ |
+   *
+   * 近交点幂等的原因是构造性的：母球与站立站位 S 都在射线上，射线与椭圆的**出射点就是 S**，
+   * 所以 `angleToCenter(S)` 还原出原角度 ⇒ `ti ∘ ei = id`。
+   * 本文件照此取**近交点**（`u = (−b − √disc) / a`，包内 `points[0]`）。
+   *
+   * ⚠️ 但 `angleToCenter` 的公式与「椭圆参数角」**不是同一个投影**：
+   *    `angleToCenter = atan2(Δz·Rx, Δx·Rz)`（交叉相乘），
+   *    而参数角是 `atan2(Δz/Rz, Δx/Rx)`。两者在 `Rx ≠ Rz` 时不同。
+   *    本例中 S 正好在椭圆上且是参数点，两种写法都能还原 `π`；
+   *    但一般情况下只有 `angleToCenter` 的写法才是原版。
+   */
+  originalEiStandAngle(cueBall: CueBallState | null, roots: 'near' | 'far' = 'near'): number {
+    const cue = this.aimAnchor(cueBall);
+    const ctl = this.aimCtlPoint(cueBall);
+    const rx = PERSON_CONTROLLER.trackRadius * PERSON_CONTROLLER.trackScaleX;
+    const rz = PERSON_CONTROLLER.trackRadius;
+    const dx = ctl.x - cue.x;
+    const dz = ctl.z - cue.z;
+    const a = (dx / rx) * (dx / rx) + (dz / rz) * (dz / rz);
+    if (!(a > 1e-18)) return this.trackAngle;
+    const px = (cue.x - this.tableCenter.x) / rx;
+    const pz = (cue.z - this.tableCenter.z) / rz;
+    const b = px * (dx / rx) + pz * (dz / rz);
+    const c = px * px + pz * pz - 1;
+    const disc = b * b - a * c;
+    if (!(disc > 0)) return this.trackAngle; // 母球必在椭圆内，理论上不会发生
+    const sq = Math.sqrt(disc);
+    // `points[0]` 对应较小的 u（离母球更近的那个交点）——包内同样是先取 points[0]
+    const u = roots === 'near' ? (-b - sq) / a : (-b + sq) / a;
+    const hit = { x: cue.x + dx * u, y: this.tableCenter.y, z: cue.z + dz * u };
+    // 原版 `_ellipse.angleToCenter`：`atan2((z-cy)*a, (x-cx)*b)`，a = Rx、b = Rz
+    return Math.atan2((hit.z - this.tableCenter.z) * rx, (hit.x - this.tableCenter.x) * rz);
   }
 
   /**
@@ -1132,13 +1378,12 @@ export class FirstPersonController {
     this.rememberCueRadius(cueBall);
 
     const r = easeInOut(this.stateRatio);
-    const stand = this.standEye();
-    const aim = this.aimEye(cueBall);
 
     const eye = this.poseOut.eye;
-    eye.x = lerp(stand.x, aim.x, r);
-    eye.y = lerp(stand.y, aim.y, r);
-    eye.z = lerp(stand.z, aim.z, r);
+    const interpolated = this.currentEye(cueBall);
+    eye.x = interpolated.x;
+    eye.y = interpolated.y;
+    eye.z = interpolated.z;
 
     // ---- 注视点 ----
     const y = this.lookAtHeight();
@@ -1179,6 +1424,8 @@ export class FirstPersonController {
     return {
       /** 站立轨道角（弧度） */
       trackAngle: this.trackAngle,
+      /** 瞄准轨道角（弧度，原版 `_tracks[1].angle`） */
+      aimTrackAngle: this.aimTrackAngle,
       /** 平滑后的轨道角速度目标 */
       orbitSpeed: this.orbitSpeed,
       /** 当前轨道角速度 */
@@ -1270,66 +1517,107 @@ export class FirstPersonController {
   }
 
   /**
-   * 进入/离开瞄准态时把 `aimYaw` 初始化成「当前站位 → 母球」的方向。
+   * 进瞄准时对齐两条轨道的角度（原版 `ni.update()` 里切到 track1 的那一步，@92980）。
    *
-   * 对应原版切轨时的角度投影（`ei`/`ti`，@92500）。不做这一步的话，
-   * 进瞄准会瞬间把镜头甩到另一个方向。
+   * ```js
+   * if (this._activeTrackIndex !== t) {           // t = 目标轨道号
+   *   this._activeTrackIndex = t, this._ctlPointsDirty = !0;
+   *   const e = this._tracks[1].center;           // e = 内轨圆心 = 母球
+   *   1 === t ? ti(e.x, e.y, i.x, i.z, n)         // 进瞄准
+   *           : ei(e.x, e.y, i.x, i.z, n)         // 出瞄准
+   * }
+   * const ti = (t, e, i, s, n) => { n.angle = Math.atan2(s - e, i - t) };   // = atan2(i.z-e.y, i.x-e.x)
+   * ```
+   *
+   * 其中入参 `(i.x, i.z)` 是**站立轨道上的控制点**（`ii` 的输出）——本实现里
+   * 它就等于 `standEye()`（站立轨点完全由 `trackAngle` 决定）。
+   * 所以：`aimTrack.angle = atan2(站位.z − 母球.z, 站位.x − 母球.x)`，
+   * 而瞄准角（球杆/视线方向）取同一个值 —— 这正是「球杆永远沿人 → 母球」（文件头 §4）。
+   *
+   * ⚠️ 这里**不**再用 `currentEye()`：那个值在切态那一刻夹在两条轨道之间
+   *    （原来 `stateRatio` 已/未更新的时序会让它变成瞄准眼），
+   *    原版投影用的自始至终是站立轨道的控制点。
    */
   alignAimWithStance(cueBall: CueBallState | null): void {
     if (!cueBall) return;
-    const eye = this.currentEye(cueBall);
-    const dx = cueBall.x - eye.x;
-    const dz = cueBall.z - eye.z;
+    const body = this.standEye();
+    const dx = cueBall.x - body.x;
+    const dz = cueBall.z - body.z;
     if (dx * dx + dz * dz < 1e-6) return;
-    this.aimYaw = Math.atan2(dz, dx);
+    const yaw = Math.atan2(dz, dx);
+    this.aimTrackAngle = yaw;
+    this.aimYaw = yaw;
   }
 
   /**
-   * 离开瞄准态时把**注视点**挪到瞄准期的锚点。
+   * 进瞄准时把站立态**注视点的目标**写到母球位置。
    *
-   * 逐字对应原版 `Fi.gotoState0`：它**不**重置 `_lookAtCtl`，
-   * 而 `gotoState1` 里那句 `this._lookAtCtl.lookTo(e.x, e.y, !1)`（@118000）
-   * 已经把站立态注视点写成了「母球位置」。所以站起来之后，
-   * 玩家仍然看着（进瞄准那一刻的）母球所在处——**不会**改成看着桌面中心。
-   */
-  alignLookWithAim(): void {
-    const a = this.aimAnchor(this.lastCueBall);
-    this.snapLook(a.x, a.z);
-  }
-
-  /**
-   * 进瞄准时把站立态注视点写到母球位置。
-   *
-   * 逐字对应原版 `gotoState1`（@117800）：
+   * 逐字对应原版 `gotoState1`（@117876）：
    * ```js
-   * gotoState1(t) { const e = this._horizonCtl.getAimPoint();
-   *   … t ? (i.end(), this._lookAtCtl.lookTo(e.x, e.y, !0), …)
-   *       : (i.play(), this._lookAtCtl.lookTo(e.x, e.y, !1), …) }
+   * gotoState1(t) { if (this._state !== Ni.STATE_AIM) { this._state = Ni.STATE_AIM;
+   *   let e = this._horizonCtl.getAimPoint(), i = this._stateTransitionTween;
+   *   … t ? (i.end(),   this._lookAtCtl.lookTo(e.x, e.y, !0), this._headCtl.resetSideLookAt(!0))
+   *       : (i.play(),  this._lookAtCtl.lookTo(e.x, e.y, !1), this._headCtl.resetSideLookAt(!1)) } }
+   * lookTo(t, e, i) { this._lookAtCtl.lookTo(t, e, i) }     // i = immediate
    * ```
-   * `getAimPoint()` = `tracks[1].center` = **母球中心**。
+   * `getAimPoint()` = `tracks[1].center` = **母球中心**；`Xe.to(t)` = **只写目标值**
+   * （`reset(t)` 才是同时写 `crt`）。按 W 走的是 `t` 为 undefined 的分支 ⇒ `!1` = 非 immediate。
+   *
+   * 🔴 **这就是「问题 2：进瞄准瞬移」的修复**：以前这里调 `snapLook()`（同时写
+   *    `lookCurrent`），于是注视点一帧到位；改成只写 `lookTarget` 之后，
+   *    由每帧 `updateLookSpring()` 把 `lookCurrent` 送过去，镜头就有了过渡。
    */
   lookToAimPoint(cueBall: CueBallState | null): void {
     if (!cueBall) return;
-    this.snapLook(cueBall.x, cueBall.z);
+    this.lookTarget.x = cueBall.x;
+    this.lookTarget.z = cueBall.z;
     // `gotoState1` 会 `resetSideLookAt()`：侧向转头归零、距离回到 innerTrackRadius
     this.sideLook = 0;
     this.lookDist = PERSON_CONTROLLER.innerTrackRadius;
   }
 
   /**
-   * 离开瞄准态时把轨道角对齐到「人现在站的位置」。
+  /**
+   * 离开瞄准态时对齐站立轨道的角度（原版 `ei()`，@91581）。
    *
-   * 原版切轨时用 `ei()`（把当前点投影到另一条椭圆上取角度）。这里把眼睛位置
-   * 投影回站立椭圆求角，效果相同，且不会在站起来的一瞬间把镜头甩到桌子另一侧。
+   * ```js
+   * const ei = (t, e, i, s, n) => {              // (母球x, 母球z, 目标点x, 目标点z, 轨道)
+   *   let r = n.getLineCrossedPoint(t, e, i, s); // 过 (母球) 与 (控制点) 的直线 ∩ 站立椭圆
+   *   n.angle = r ? n.angleToCenter(r.x, r.y) : Math.atan2(s - e, i - t) };
+   * ```
+   * 原版在两个地方用它：
+   * - 切轨（`ni.update`）：`ei(母球, 人的控制点, 站立轨)`；
+   * - `resetWithKissDir`（出杆方向对齐）：`ei(母球, 母球 + 出杆方向, 站立轨)`。
+   *
+   * ## 🔴 关键：必须取**近交点**（本轮用实测数字定的案，见 `originalEiStandAngle`）
+   *
+   * 控制点恒为 `cue + 0.38·u(θa)`，站立站位 S 就在同一条射线上，
+   * 所以「射线与站立椭圆的**出射点**（近交点）」**就是 S 本身**，
+   * `angleToCenter(S)` 还原出原角度 ⇒ **`ti ∘ ei = id`**（父代理的推演正确）。
+   *
+   * 实测（`test/fpcCamera.test.ts` 的 20 轮对照用例）：
+   * - 近交点：不绕圈时逐轮**逐位等于**原 `trackAngle`（5 轮全部 bit-equal）；
+   * - 远交点（第一次实现的错解）：不绕圈时会给出 `−0.2095`，
+   *   比原值偏 **2.93 rad（≈168°）**，身体被甩到桌心对面 —— 那就是「漂移」。
+   *
+   * ## ⚠️ `aimOrbited` 短路是**逐位幂等的护栏**，不是另一套语义
+   *
+   * 逐字 `ei`（近交点）本身已经幂等，但它是「`cos/sin` → 解二次 → `atan2`」的
+   * 浮点往返，对 `π` 这种特殊角会得到 `−π + 2e-16` 之类的相邻值（`sin(π)=1.2e-16 ≠ 0`）。
+   * 原版没有这个顾虑（它的 `reset` 是拿外部传入的角度直接赋值的），
+   * 而本工程每一帧都从 `trackAngle` 重算轨道点，往返机会多得多。
+   * 所以「本次瞄准没绕过母球」时直接 return，让 `trackAngle` **一个 bit 都不动**。
+   *
+   * 绕过圈时走逐字 `originalEiStandAngle(cueBall, 'near')`，
+   * 结果与「`aimTrackAngle + π`」相差 0 ~ 0.52 rad（20 轮实测），
+   * 两者都满足「新站位落在瞄准方向背后」；这里保真优先，取逐字 `ei`。
    */
   alignStanceWithAim(cueBall: CueBallState | null): void {
-    const eye = this.currentEye(cueBall);
-    const rx = PERSON_CONTROLLER.trackRadius * PERSON_CONTROLLER.trackScaleX;
-    const rz = PERSON_CONTROLLER.trackRadius;
-    const cx = (eye.x - this.tableCenter.x) / rx;
-    const cz = (eye.z - this.tableCenter.z) / rz;
-    if (cx * cx + cz * cz < 1e-9) return;
-    this.trackAngle = Math.atan2(cz, cx);
+    if (!cueBall) return;
+    // 没在瞄准态绕过母球 ⇒ 站立轨角一个 bit 都不动（护栏，见上）
+    if (!this.aimOrbited) return;
+    // 原版 `ei`：过母球与控制点的直线 ∩ 站立椭圆，取**近交点**（= 站立站位本身）
+    this.trackAngle = this.originalEiStandAngle(cueBall, 'near');
   }
 
   // ------------------------------------------------------------ 内部
