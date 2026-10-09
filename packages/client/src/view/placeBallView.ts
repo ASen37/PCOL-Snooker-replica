@@ -491,7 +491,19 @@ class PlaceBallView implements PlaceBallHandle {
     const index = this.selectedIndex;
     const ball = this.match.world.balls[index];
     const number = ball?.number ?? index;
-    const ok = this.match.placeBallAtIndex(index, spot.x, spot.z);
+    /*
+     * 🔴 `force` 只给**摆球编辑器**（`Shift+P`）：它允许在「母球不在手中」时挪母球。
+     *
+     * 不加这一项的话，选中 0 号球（母球）后点台面会被**物理层**拒掉，
+     * 提示「物理层拒绝了这次摆位（状态不符）」—— 主人实测报的就是这个。
+     * 正常的 `P` 手中球流程走 `force = false`，规则不被绕过。
+     */
+    const ok = this.match.placeBallAtIndex(
+      index,
+      spot.x,
+      spot.z,
+      this.mode === PlaceBallMode.EDITOR,
+    );
     if (!ok) {
       this.reject('物理层拒绝了这次摆位（状态不符）');
       return;

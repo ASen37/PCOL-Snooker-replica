@@ -739,17 +739,23 @@ export class LocalMatch {
    *    这是参考插件 `PCOLPractice` 的自由摆球思路，见
    *    `reference/pcol-snooker-enhancements/extension.js` 的 `placeSelectedBall()`），
    *    但仍然要求这一杆已经结束（`phase === READY`）。
+   *
+   * @param force 🔴 **调试专用**：跳过母球的「必须在手中」检查。
+   *   `Shift+P` 摆球编辑器传 `true`（否则「不在手中时挪母球」会被拒，
+   *   主人实测到的「物理层拒绝了这次摆位（状态不符）」就是这个）。
+   *   ⚠️ 正常的 `P` 手中球流程**必须**用默认 `false` —— 不然就等于绕过了规则；
+   *   ⚠️ `force` 路径**不动 `_inHand`**（调试挪球不该顺手把母球变成「可在任意位置放置」）。
    */
-  placeBallAtIndex(index: number, x: number, z: number): boolean {
+  placeBallAtIndex(index: number, x: number, z: number, force = false): boolean {
     if (this._phase !== MatchPhase.READY) return false;
     const ball = this.world.balls[index];
     if (!ball) return false;
-    if (ball.number === 0 && this._inHand <= 0) return false;
+    if (ball.number === 0 && !force && this._inHand <= 0) return false;
     if (!Number.isFinite(x) || !Number.isFinite(z)) return false;
 
     this.world.placeBall(ball, x, PLAY_AREA.position.y + ball.radius, z);
     // 放好一次之后把「限定区域」这一层约束降掉（原版 `_onRespotCueballResponse`）
-    if (ball.number === 0 && this._inHand > InHandLevel.ANYWHERE) {
+    if (ball.number === 0 && !force && this._inHand > InHandLevel.ANYWHERE) {
       this._inHand = InHandLevel.ANYWHERE;
     }
     this.settleAfterBookkeeping();
