@@ -227,7 +227,6 @@ export class GameHud {
   private readonly elevationText: HTMLElement;
   private readonly messageBox: HTMLElement;
   private readonly helpBox: HTMLElement;
-  private readonly crosshair: HTMLElement;
 
   private helpVisible = false;
   /** 上一次提示的语气，避免每帧重设 class */
@@ -238,9 +237,13 @@ export class GameHud {
     this.root = root ?? document.querySelector<HTMLElement>('#hud') ?? document.body;
     this.root.classList.add('pcol-hud');
 
-    // ---- 准星 ----
-    this.crosshair = el('div', 'pcol-crosshair', '+');
-    this.root.appendChild(this.crosshair);
+    /*
+     * ⚠️ 屏幕中心的准星（`+`）**已移除**（主人 2026-11 的要求）。
+     *
+     * 原版也没有中心准星：`gunsight` 是 `table2d` 批处理里贴在**台面**上的
+     * 几段平面（母球路线 / 幽灵球 / 目标球路线），瞄准信息全部画在台面上，
+     * 屏幕上没有任何十字标记。见 `view/aimOverlay.ts` 文件头。
+     */
 
     // ---- 计分条 ----
     this.scoreBar = el('div', 'pcol-scorebar');

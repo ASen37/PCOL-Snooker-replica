@@ -11,7 +11,9 @@
  *    避免以后有人"顺手调一下手感"。
  */
 import { describe, expect, it } from 'vitest';
+import { PLAY_AREA } from '@pcol/sim-core';
 import {
+  AIM_HEAD,
   FirstPersonController,
   FPC_TUNING,
   FpcState,
@@ -141,13 +143,14 @@ describe('瞄准态（AIM）：眼睛 = 母球后方 0.38 m、上方 0.12 m', ()
     }
   });
 
-  it('注视点 = 母球球心（sideLook = 0 时 lookAtOffset 恰好抵消 locOrigX）', () => {
+  it('注视点 = 母球 (x,z) + 0.03 高度（原版 lookAtCtl._origin.y = playArea.y + R + .03）', () => {
     const fpc = makeFpc();
     fpc.setAimYaw(0.7);
     fpc.setLocalState(FpcState.AIM, true, CUE);
     fpc.update(0, CUE);
     expect(fpc.pose.lookAt.x).toBeCloseTo(CUE.x, 6);
-    expect(fpc.pose.lookAt.y).toBeCloseTo(CUE.y, 6);
+    // 线上原版实测：lockedTarget = (−1.04, 0.93625, −0.145)，0.93625 = 0.88 + 0.02625 + 0.03
+    expect(fpc.pose.lookAt.y).toBeCloseTo(0.93625, 6);
     expect(fpc.pose.lookAt.z).toBeCloseTo(CUE.z, 6);
   });
 
@@ -358,15 +361,157 @@ describe('相机约束（任务书要求：不穿台面、不穿出房间）', (
     }
   });
 
-  it('自由看的俯仰被限幅，相机不会翻过头', () => {
+  it('注视点被夹在台面矩形内（原版 lookAtCtl.reset 的 clamp 半径 = 台面半宽/半高）', () => {
     const fpc = makeFpc();
-    fpc.moveLook(0, -100000);
+    // 疯狂往上/往右拖，注视点也不许跑到台面之外
+    for (let i = 0; i < 40; i++) fpc.moveLook(100000, -100000);
     fpc.update(0, CUE);
-    const eye = fpc.pose.eye;
-    const dy = fpc.pose.lookAt.y - eye.y;
-    const flat = Math.hypot(fpc.pose.lookAt.x - eye.x, fpc.pose.lookAt.z - eye.z);
-    const pitch = Math.atan2(dy, flat);
-    expect(pitch).toBeLessThanOrEqual(FPC_TUNING.lookPitchLimit + 1e-9);
-    expect(pitch).toBeGreaterThan(-FPC_TUNING.lookPitchLimit - 1e-9);
+    const t = fpc.lookTargetPoint;
+    expect(t.x).toBeLessThanOrEqual(0.5 * PLAY_AREA.width + 1e-9);
+    expect(t.x).toBeGreaterThanOrEqual(-0.5 * PLAY_AREA.width - 1e-9);
+    expect(t.z).toBeLessThanOrEqual(0.5 * PLAY_AREA.height + 1e-9);
+    expect(t.z).toBeGreaterThanOrEqual(-0.5 * PLAY_AREA.height - 1e-9);
+  });
+});
+
+describe('拖动转视角 = 平移「注视点」（原版 lookAtCtl.moveLookAt）', () => {
+  it('横向拖 100 px → 注视点沿「侧向」平移 0.25 m（1 px = 0.0025 m）', () => {
+    const fpc = makeFpc();
+    const before = { ...fpc.lookTargetPoint };
+    // ⚠️ 方位角要在**拖动前**取：注视点一动，「人 → 注视点」的方向也跟着变
+    //    （原版 `setSlope` 每帧从 `lockedTarget − bodyPosition` 重算）。
+    const { forward } = fpc.stanceAxes();
+    fpc.moveLook(100, 0);
+    fpc.update(0, CUE);
+    const after = fpc.lookTargetPoint;
+    const moved = Math.hypot(after.x - before.x, after.z - before.z);
+    expect(moved).toBeCloseTo(0.0025 * 100, 9);
+    // 移动方向应当与拖动前的「人 → 注视点」垂直（原版走的就是 `side` 轴）
+    const dot = ((after.x - before.x) * forward.x + (after.z - before.z) * forward.z) / moved;
+    expect(Math.abs(dot)).toBeLessThan(1e-9);
+  });
+
+  it('纵向拖 100 px → 沿「前向」平移 0.375 m（原版 `e *= 1.5`）', () => {
+    const fpc = makeFpc();
+    const before = { ...fpc.lookTargetPoint };
+    fpc.moveLook(0, 100);
+    fpc.update(0, CUE);
+    const after = fpc.lookTargetPoint;
+    const moved = Math.hypot(after.x - before.x, after.z - before.z);
+    expect(moved).toBeCloseTo(0.0025 * 100 * FPC_TUNING.lookVerticalGain, 9);
+  });
+
+  it('R 复位把注视点放回台面中心（原版 resetLookAt → lookTo(_origin)）', () => {
+    const fpc = makeFpc();
+    fpc.moveLook(300, 200);
+    // 先让相机挪开一点，否则「看着原点」的位移可能为 0
+    fpc.orbit(false, true);
+    advance(fpc, 0.5);
+    fpc.resetLook();
+    fpc.update(0, CUE);
+    expect(fpc.lookTargetPoint.x).toBeCloseTo(TABLE_CENTER.x, 9);
+    expect(fpc.lookTargetPoint.z).toBeCloseTo(TABLE_CENTER.z, 9);
+  });
+});
+
+describe('出杆后冻结母球锚点（修复「相机粘着母球跑」）', () => {
+  it('holdAimAt 之后，母球滚走也不影响眼睛与注视点', () => {
+    const fpc = makeFpc();
+    fpc.setLocalState(FpcState.AIM, true, CUE);
+    fpc.update(0, CUE);
+    const eye0 = { ...fpc.pose.eye };
+    const look0 = { ...fpc.pose.lookAt };
+
+    fpc.holdAimAt(CUE);
+    // 母球滚到台子另一头
+    const rolled = { x: 1.4, y: CUE.y, z: 0.5, radius: CUE.radius };
+    for (let i = 0; i < 120; i++) fpc.update(1 / 60, rolled);
+
+    expect(fpc.pose.eye.x).toBeCloseTo(eye0.x, 9);
+    expect(fpc.pose.eye.z).toBeCloseTo(eye0.z, 9);
+    expect(fpc.pose.lookAt.x).toBeCloseTo(look0.x, 9);
+    expect(fpc.pose.lookAt.z).toBeCloseTo(look0.z, 9);
+  });
+
+  it('起身过程中（stateRatio 1→0）相机从冻结点退到站立轨道，不会跟着母球走', () => {
+    const fpc = makeFpc();
+    fpc.setLocalState(FpcState.AIM, true, CUE);
+    fpc.update(0, CUE);
+    fpc.holdAimAt(CUE);
+    fpc.setLocalState(FpcState.STAND, false, CUE);
+    const rolled = { x: 1.4, y: CUE.y, z: 0.5, radius: CUE.radius };
+    const xs: number[] = [];
+    for (let i = 0; i < 90; i++) {
+      fpc.update(1 / 60, rolled);
+      xs.push(fpc.pose.eye.x);
+    }
+    // 站定之后眼高回到 1.7 m（原版 `ri.update`）
+    expect(fpc.pose.eye.y).toBeCloseTo(PERSON_CONTROLLER.eyeStandHeight, 6);
+    // 眼睛最终落在站立椭圆上（而不是跑到 rolled 母球旁边）
+    const rx = PERSON_CONTROLLER.trackRadius * PERSON_CONTROLLER.trackScaleX;
+    const rz = PERSON_CONTROLLER.trackRadius;
+    const nx = (fpc.pose.eye.x - TABLE_CENTER.x) / rx;
+    const nz = (fpc.pose.eye.z - TABLE_CENTER.z) / rz;
+    expect(nx * nx + nz * nz).toBeCloseTo(1, 6);
+    expect(Math.abs(fpc.pose.eye.x - rolled.x)).toBeGreaterThan(1);
+  });
+
+  it('再次进瞄准会解锁锚点（重新以真实母球为中心）', () => {
+    const fpc = makeFpc();
+    fpc.setLocalState(FpcState.AIM, true, CUE);
+    fpc.update(0, CUE);
+    fpc.holdAimAt(CUE);
+    const far = { x: 1.0, y: CUE.y, z: 0.0, radius: CUE.radius };
+    fpc.setLocalState(FpcState.STAND, false, CUE);
+    advance(fpc, 1.5, far);
+    fpc.setLocalState(FpcState.AIM, true, far);
+    fpc.update(0, far);
+    expect(fpc.aimAnchorPoint.x).toBeCloseTo(far.x, 9);
+  });
+});
+
+describe('aimBasis()：相机与球杆共用的朝向基（原版 Ei.render == Ui.update）', () => {
+  it('forward 的水平投影 = 瞄准方向', () => {
+    const fpc = makeFpc();
+    for (const yaw of [0, Math.PI / 2, Math.PI, -1.2, 2.7]) {
+      fpc.setAimYaw(yaw);
+      const b = fpc.aimBasis();
+      expect(Math.atan2(b.forward.z, b.forward.x)).toBeCloseTo(yaw, 9);
+      expect(b.forward.y).toBeCloseTo(-Math.sin(fpc.currentElevation), 9);
+    }
+  });
+
+  it('三个基向量两两正交且都是单位向量（原版矩阵是纯旋转）', () => {
+    const fpc = makeFpc();
+    fpc.setAimYaw(0.83);
+    fpc.setElevation(0.31);
+    const { forward, up, side } = fpc.aimBasis();
+    const dot = (a: typeof forward, b: typeof forward): number => a.x * b.x + a.y * b.y + a.z * b.z;
+    const len = (a: typeof forward): number => Math.sqrt(dot(a, a));
+    for (const v of [forward, up, side]) expect(len(v)).toBeCloseTo(1, 9);
+    expect(dot(forward, up)).toBeCloseTo(0, 9);
+    expect(dot(forward, side)).toBeCloseTo(0, 9);
+    expect(dot(up, side)).toBeCloseTo(0, 9);
+  });
+
+  it('瞄准态眼睛 == 母球 + locX·forward + 0.12·up（原版 Ui.update 逐位复算）', () => {
+    // 复现线上原版实测的那一组角度：
+    // 实测 pos−cue = (−0.38723, 0.13364, −0.0016)，aimYaw = 0.004133、elevation = 0.03503
+    const fpc = makeFpc();
+    fpc.setLocalState(FpcState.AIM, true, CUE);
+    fpc.setAimYaw(0.004133);
+    fpc.setElevation(0.03503);
+    fpc.update(0, CUE);
+    const b = fpc.aimBasis();
+    const locX = FPC_TUNING.aimEyeBack + AIM_HEAD.locXPerElevation * (0.03503 / AIM_HEAD.elevationToLocRatio);
+    const d = {
+      x: b.forward.x * locX + b.up.x * 0.12,
+      y: b.forward.y * locX + b.up.y * 0.12,
+      z: b.forward.z * locX + b.up.z * 0.12,
+    };
+    expect(d.x).toBeCloseTo(-0.38723, 4);
+    expect(d.y).toBeCloseTo(0.13364, 4);
+    expect(d.z).toBeCloseTo(-0.0016, 4);
+    expect(fpc.pose.eye.x - CUE.x).toBeCloseTo(-0.38723, 4);
   });
 });

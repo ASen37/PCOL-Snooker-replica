@@ -216,9 +216,32 @@ def main() -> int:
         t0 = time.time()
         page.keyboard.press("Space")
         page.wait_for_timeout(120)
+        # ⚠️ 2026-11 起：出杆**有动画**，物理被推迟（原版 `_phxStrokeDelay`）。
+        #    原版 `_launchShot` 把 `tipMotion.launch(ctl)` 的返回值当延迟，
+        #    接触那一刻才 `simulator.stroke(...)`。所以这里分两步看。
+        anim = page.evaluate("() => globalThis.__pcol.api.strokeState()")
+        print(f"  出杆后 0.12 s：球杆动画中 {anim}")
+        print("    （S1 回拉 0.3+0.3·easeOut(power) s → S2 送杆到触球点；物理在这之后才发杆）")
+        # 页面内自采样：抓住「物理刚发杆」的那一帧的母球速度（evaluate 往返本身就要几百 ms，
+        # 在外面等会读到已经撞完库回来的速度）
+        first = page.evaluate(
+            """() => new Promise((resolve) => {
+              const h = globalThis.__pcol;
+              const t0 = performance.now();
+              const tick = () => {
+                const st = h.api.strokeState();
+                if (!st.pending) { resolve({ v: h.api.cueVelocity(), ms: Math.round(performance.now() - t0) }); return; }
+                if (performance.now() - t0 > 8000) { resolve(null); return; }
+                requestAnimationFrame(tick);
+              };
+              tick();
+            })"""
+        )
+        page.wait_for_timeout(400)
+        anim2 = page.evaluate("() => globalThis.__pcol.api.strokeState()")
         phase_after = page.evaluate("() => globalThis.__pcol.api.phase()")
-        cuev = page.evaluate("() => globalThis.__pcol.api.cueVelocity()")
-        print(f"  出杆后立刻：phase = {phase_after}（1 = SIMULATING）")
+        cuev = (first or {}).get("v")
+        print(f"  发杆那一帧（+{((first or {}).get('ms'))} ms）：{anim2}  phase = {phase_after}（1 = SIMULATING）")
         if cuev:
             import math
 

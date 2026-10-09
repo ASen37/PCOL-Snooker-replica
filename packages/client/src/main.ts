@@ -206,6 +206,62 @@ async function main(): Promise<void> {
         setCamera: (mode: 'fpc' | 'observer') => view.setCameraMode(mode),
         /** 出杆 */
         shoot: () => view.submitShot(),
+        /**
+         * 出杆动画状态（探针用）。
+         *
+         * `pending` = 已经按下出杆、球杆正在做「回拉 → 送杆」，物理还没发杆；
+         * `leadingSpace` = 杆头相对触球点的位移（静止时 −0.015）。
+         * 原版同样把物理推迟 `_phxStrokeDelay` 秒（见 `view/gview.ts` 的 `pendingShot`）。
+         */
+        strokeState: () => ({
+          pending: view.shotPending,
+          stroking: view.stickStroking,
+          leadingSpace: Number(view.stickLeadingSpace.toFixed(5)),
+        }),
+        /** 当前相机位姿（探针用：验证出杆后相机不跟母球） */
+        cameraPose: () => {
+          const cam = view.activeCamera;
+          const fpc = view.firstPersonController;
+          if (!cam) return null;
+          /*
+           * FPC 模式下 `position` / 注视点由 `FirstPersonController.pose` 每帧写进相机，
+           * 直接读它才是**ground truth**（Babylon 3.2 的 `TargetCamera` 没有公开的
+           * `target` 访问器，读相机对象拿不到注视点）。观察相机则读 `ArcRotateCamera.target`。
+           */
+          const orbitTarget = (cam as unknown as { target?: { x: number; y: number; z: number } })
+            .target;
+          const look = view.cameraMode === 'fpc' && fpc ? fpc.pose.lookAt : orbitTarget;
+          return {
+            position: {
+              x: Number(cam.position.x.toFixed(6)),
+              y: Number(cam.position.y.toFixed(6)),
+              z: Number(cam.position.z.toFixed(6)),
+            },
+            lookAt:
+              look && look.x !== undefined
+                ? {
+                    x: Number(look.x.toFixed(6)),
+                    y: Number(look.y.toFixed(6)),
+                    z: Number(look.z.toFixed(6)),
+                  }
+                : null,
+            mode: view.cameraMode,
+          };
+        },
+        /** 球杆网格的 12 元世界矩阵（探针用：验证球杆朝向与相机对齐） */
+        stickMatrix: () => {
+          const mesh = view.stickHandle?.mesh;
+          if (!mesh) return null;
+          mesh.computeWorldMatrix(true);
+          const m = mesh.getWorldMatrix().m;
+          return {
+            visible: mesh.isVisible,
+            xAxis: [m[0], m[1], m[2]],
+            yAxis: [m[4], m[5], m[6]],
+            zAxis: [m[8], m[9], m[10]],
+            translation: [m[12], m[13], m[14]],
+          };
+        },
         /** 一杆的完整记录（球位变化 / ShotLog / 判罚） */
         lastShot: () => view.lastShot,
         /** 当前全部球位（渲染侧，读的是网格） */

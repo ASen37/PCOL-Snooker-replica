@@ -114,9 +114,78 @@
  * | 帧率 | `Ke`/惯性/角速度都是**每帧**语义 | 按 `dt * 60` 归一 | 原版 60fps 硬假设；归一后高刷屏手感一致 |
  * | 仰角 → `aimPitch` | 原版把 `angleV` 灌进球杆变换，由 `TipContact` 求解出球方向 | **1:1 映射为 `ShotParams.aimPitch`** | 原版那条完整链路（球杆变换 → 尖头弹簧 → 冲量）在本工程由 `sim-core/shot.ts` 的「偏角击打」模型承担（见该文件的方法 A/B 对照）。**这是标定点，不是逐字复刻点** |
  * | 两条轨道共用一个角度 | 原版每条轨道各有 `angle`，切轨时投影（`ei`/`ti`） | 进瞄准时把 `aimYaw` 初始化为「当前站位 → 母球」的方向，出瞄准时反过来 | 观感等价（都是平滑过渡），实现少一半状态 |
+ *
+ * ---
+ *
+ * ## 2026-11 线上原版实测（本轮把相机机制彻底核实了一遍）
+ *
+ * 打开 <http://www.heyzxz.me/pcol/>（PRACTICE 模式），注入探针读
+ * `BABYLON.Engine.Instances[0].scenes[0].activeCamera`（名字就叫 `defCam`，
+ * `TargetCamera`，`fov .88` / `minZ .01`，与 `camera` 配置逐字一致）。
+ *
+ * ### 1. STAND：相机在椭圆轨道上，**注视点固定在台面上**
+ *
+ * | 项 | 实测 |
+ * |---|---|
+ * | 相机位置 | `(−3.1775, 1.7, 0)` = `(cx + cos(π)·2.05·1.55, eyeStandHeight, cz + sin(π)·2.05)` |
+ * | `lockedTarget` | `(0, 0.93625, 0)`，其中 `0.93625 = 0.88 + 0.02625 + 0.03` |
+ * | 按 A/D 绕桌 1.5 s | 相机沿椭圆走（`x/(2.05·1.55)`、`z/2.05` 的模长恒为 **2.05**），`lockedTarget` **不动**（Δ ≤ 0.003 m，且那点残差是弹簧还没收敛完） |
+ *
+ * 也就是说：**绕桌行走只动相机位置，注视点一直是台面上那个点。**
+ *
+ * ### 2. AIM：相机贴到母球后方，注视点 = 母球上方 0.03
+ *
+ * | 项 | 实测（母球 `(−1.04, 0.90625, −0.145)`） |
+ * |---|---|
+ * | 相机位置 | `(−1.42723, 1.03989, −0.1466)` ⇒ `eye − cue = (−0.38723, +0.13364, −0.0016)` |
+ * | `lockedTarget` | `(−1.04, 0.93625, −0.145)` ⇒ 母球的 `(x, z)` + `0.93625` 高度 |
+ *
+ * 这两条本文件都用原版同款公式复算过，**逐位吻合**（见 `aimEye` / `aimBasis` 注释）。
+ *
+ * ### 3. 球杆与相机**共用同一组角度**（问题 3 的根因）
+ *
+ * 原版 `Ei.update()` 里有一句 `a.setAngles(this._stickCtl.angleH1, this._stickCtl.rotationZ1)`：
+ * 球杆的 `angleH` / `rotationZ` 被**原样灌进相机头**。而球杆自己的世界矩阵
+ * （`Ei.render`，@111436）与相机头的矩阵（`Ui.update`，@114200）是**同一个公式**。
+ * 所以「球杆局部 +X == 相机视线方向」是构造性成立的。
+ * 实测两处横向夹角：`0.000°`（球杆 +X 与相机 forward 在水平面上的投影完全重合）。
+ *
+ * ⚠️ 本工程**原来**用 `root.rotation.y = atan2(dir.z, dir.x)` 摆杆，
+ * 而 Babylon 的 `Matrix.RotationY(θ)` 把 `+X` 映到 `(cosθ, 0, −sinθ)`
+ * （`rotation.y = θ` 的复合矩阵首行 = `(cosθcosφ, sinφ, −cosφsinθ)`），
+ * 于是杆在 ±Z 方向被镜像了——这就是主人看到的「有时候球杆不和视角绑定」。
+ *
+ * ### 4. 出杆后：相机**不跟母球**，球杆抬起并在 ~2.0 s 后消失
+ *
+ * 原版 `_launchShot`（@130443）确实有 `t.follow(cueBall)`，但：
+ * - **相机位置**来自 `Lerp(bodyPosition, headCtl.position, stateRatio)`，
+ *   `_strokToStandUpDelay = .5` 一到就 `gotoState0()`，1.2 s 补间走完
+ *   `stateRatio` 归零 ⇒ 相机回到**站立轨道**，此后一动不动；
+ * - `follow()` 只影响**注视点**，而且那条弹簧极慢。
+ *
+ * 逐帧实测（PRACTICE 开球，50 ms 采样，母球最终滚到 `(−1.31996, −0.63189)`）：
+ *
+ * | t | 相机位置 | 注视点 | 球杆可见 |
+ * |---|---|---|---|
+ * | 0 | `(−1.42634, 1.03989, −0.11879)`（瞄准位） | `(−1.038, 0.93625, −0.145)` | true |
+ * | 897 ms | `(−1.43339, 1.08306, −0.11831)` | `(−0.972, 0.93625, −0.150)` | true |
+ * | 1750 ms | `(−3.12417, 1.68989, −0.00362)`（正在起身） | `(−0.783, 0.93625, −0.162)` | true |
+ * | 2145 ms | **`(−3.1775, 1.7, 0)` 站立轨道** | `(−0.671, 0.93625, −0.172)` | **false** |
+ * | 2145 → 22190 ms | **完全不动** | 缓慢漂移到 `(−1.31996, 0.93625, −0.63189)` 后停住 | false |
+ *
+ * 结论：**相机位置在 ~2.1 s 后彻底静止**，母球再滚 7 s 也不跟；
+ * 球杆在 1.75 s 时还看得见（已经立起来了），到 2.145 s 已经 `isVisible = false`。
+ * 逐字对应 `Ei.render` 的 `if (0 === this._stateRatio) t.isVisible = !1`。
+ *
+ * ## 本轮相对原版的**有意偏离**（唯一一处）
+ *
+ * 原版 `_launchShot` 里的 `t.follow(cueBall)` 会让注视点在 ~19 s 内**极慢地**
+ * 漂到母球最终停下的位置（见上表最后一列）。本工程**不实现这个 follow**：
+ * 主人明确要求「出杆后相机不许跟随母球」，而这条漂移在观感上
+ * 就是「镜头自己在慢慢转」。其余（位置回轨道、球杆抬起后隐藏）逐字照做。
  */
 
-import type { ShotParams } from '@pcol/sim-core';
+import { PLAY_AREA, type ShotParams } from '@pcol/sim-core';
 
 /** 维度 A：本地交互状态（对应原版 `Ni` 状态机的两态） */
 export const FpcState = {
@@ -165,6 +234,26 @@ export const PERSON_CONTROLLER = {
   trackScaleX: 1.55,
 } as const;
 
+/**
+ * 瞄准态「相机头」的常量。
+ *
+ * 🔴 逐字来自 `1.chunk.js` @111800 的模块级常量：
+ * ```js
+ * const wi = -.9, Ri = -.3, ki = .08, Pi = -.2, Di = .3, Li = .35, Oi = 1e-5;
+ * ```
+ * 以及 `Ui._updateLocs` 里的用法（见 `aimEye` 的注释）。
+ */
+export const AIM_HEAD = {
+  /** `wi = −.9`：仰角 → 前后位移比例的除数（`e = angleV / wi`） */
+  elevationToLocRatio: 0.9,
+  /** `Ri = −.3`：眼睛沿杆轴方向的额外后退量系数（`_locX = _locOrigX + Ri * e`） */
+  locXPerElevation: -0.3,
+  /** `Li = .35`：仰角超过这个比例后才开始抬高眼睛 / 给注视点加竖直偏移 */
+  lookAtYKnee: 0.35,
+  /** `Di = .3`：注视点竖直偏移系数（`lookAtOffset.y = Di * e`） */
+  lookAtYPerElevation: 0.3,
+} as const;
+
 /** 相机与姿态的其余可调量（全部有 bundle 出处，见文件头表格） */
 export const FPC_TUNING = {
   /** 轨道角速度目标值（弧度/帧 @60fps）：`_orbitSpd.to(.0018 * (b - a))` */
@@ -206,13 +295,24 @@ export const FPC_TUNING = {
   /** 初始力度：`activate()` 里的 `strokePower = .5` */
   defaultPower: 0.5,
   /**
-   * 自由看视角的俯仰限幅（弧度）。
+   * 拖动转视角的「纵向额外增益」。
    *
-   * ⚠️ **本工程新增**：原版把注视点绑在球桌上（`ai` lookAtCtl 有半径/尺寸约束），
-   * 所以不会翻过头；本实现的眼睛是可自由转的，必须自己限幅，
-   * 否则抬头超过 90° 会让相机的 up 向量翻转（画面倒过来）。
+   * 🔴 逐字来自 `1.chunk.js` @96423 的 `lookAtCtl.moveLookAt`：
+   * ```js
+   * moveLookAt(t, e, i) { const s = i.forward, n = i.side, r = this._eyeTarget;
+   *   let a = (e *= 1.5) * s.x + t * n.x, o = e * s.z + t * n.z;
+   *   r.x.move(a), r.z.move(o) }
+   * ```
+   * 也就是**纵向拖动的位移是横向的 1.5 倍**。
    */
-  lookPitchLimit: (85 * Math.PI) / 180,
+  lookVerticalGain: 1.5,
+  /**
+   * 注视点相对台面的抬升（米）。
+   *
+   * 🔴 逐字来自 `lookAtCtl.reset(t, e, i, s, n, r)` 里的 `l.y = e + r + .03`，
+   * 其中 `e` = 台面高度、`r` = 球半径。实测原版：`0.88 + 0.02625 + 0.03 = 0.93625` ✔
+   */
+  lookAtHeight: 0.03,
 } as const;
 
 /** 三维点（**故意不用 Babylon 的 `Vector3`**：本模块要保持零渲染依赖，见文件头 §6） */
@@ -295,13 +395,28 @@ export class FirstPersonController {
   /** 塞杆的局部偏移（对应原版 `_locTipPoint`）；`.z` 是横向，`.y` 是纵向 */
   private readonly spinTip = { side: 0, vertical: 0 };
 
-  /** 站立态：自由看的水平角 / 俯仰角（弧度） */
-  private lookYaw = Math.PI * 1.25;
-  private lookPitch = -0.35;
+  /** 站立态：**注视点**（台面上的一个点；原版 `lookAtCtl._eyeTarget`） */
+  private readonly lookTarget: { x: number; z: number } = { x: 0, z: 0 };
+  /** 注视点复位原点（台面中心；原版 `lookAtCtl._origin`） */
+  private readonly lookOrigin: { x: number; z: number } = { x: 0, z: 0 };
   /** 瞄准态：侧向转头角（弧度，原版 `_locLookAtOffset[0]`） */
   private sideLook = 0;
   /** 瞄准态：眼睛到注视点的距离（原版 `_locLookAtOffset[1]`） */
   private lookDist: number = 0.38;
+  /**
+   * 出杆瞬间**冻结**的母球位置。
+   *
+   * 🔴 这是本工程对「出杆后相机追着母球跑」的正面修复。
+   *
+   * 原版在 `_launchShot` 里确实调了 `t.follow(cueBall)`（见 `1.chunk.js` @130443），
+   * 但**相机位置**仍然来自 `Lerp(bodyPosition, headCtl.position, stateRatio)`——
+   * 起身补间一结束（0.5 s 延迟 + 1.2 s 补间）相机就回到站立轨道，**不再跟随**。
+   * 本工程原来把「眼睛 = 母球球心 + 偏移」每帧重算，于是母球一滚，相机就贴在它后面。
+   *
+   * 现在：出杆瞬间把母球位置记在这里，起身过程中相机从「记下的那个点」退出去，
+   * **不再读活着的母球**；直到下次进瞄准才解锁。
+   */
+  private aimHold: Point3 | null = null;
 
   /** 上一帧算出的位姿（外部只读） */
   private readonly poseOut: { eye: Point3; lookAt: Point3 } = {
@@ -312,8 +427,13 @@ export class FirstPersonController {
   /** 台面中心（绕桌轨道与默认注视点都基于它） */
   private readonly tableCenter: Point3 = { x: 0, y: 0.88, z: 0 };
 
-  constructor(tableCenter: Point3 = { x: 0, y: 0.88, z: 0 }) {
+  constructor(tableCenter: Point3 = { ...PLAY_AREA.position }) {
     this.tableCenter = { ...tableCenter };
+    // 注视点复位原点 = 台面中心（原版 `lookAtCtl.reset(playArea.x, playArea.y, playArea.z, …)`）
+    this.lookOrigin.x = tableCenter.x;
+    this.lookOrigin.z = tableCenter.z;
+    this.lookTarget.x = tableCenter.x;
+    this.lookTarget.z = tableCenter.z;
   }
 
   // ------------------------------------------------------------ 维度查询
@@ -398,11 +518,19 @@ export class FirstPersonController {
    */
   setLocalState(s: FpcStateValue, immediate = false, cueBall: CueBallState | null = null): void {
     const changed = this.state !== s;
-    if (changed && cueBall) {
-      if (s === FpcState.AIM) this.alignAimWithStance(cueBall);
-      else this.alignStanceWithAim(cueBall);
+    if (changed && s === FpcState.AIM) {
+      // 进瞄准：解锁「出杆冻结的母球锚点」，让镜头重新以真实母球为中心
+      this.releaseAimHold();
+      if (cueBall) {
+        this.alignAimWithStance(cueBall);
+        // 原版 `gotoState1` 里的 `_lookAtCtl.lookTo(aimPoint)` + `resetSideLookAt()`
+        this.lookToAimPoint(cueBall);
+      }
     }
-    if (changed && s === FpcState.STAND) this.alignLookWithAim();
+    if (changed && s === FpcState.STAND) {
+      this.alignLookWithAim();
+      if (cueBall) this.alignStanceWithAim(cueBall);
+    }
     this.state = s;
     if (immediate) this.stateRatio = s === FpcState.AIM ? 1 : 0;
   }
@@ -440,34 +568,100 @@ export class FirstPersonController {
   // ------------------------------------------------------------ 输入：转头 / 加塞
 
   /**
-   * 鼠标拖动转头（原版 drag 的**无 Alt** 分支：`moveLookAt(.0025*t, .0025*e)`）。
+   * 鼠标拖动转头。
    *
-   * - STAND：改自由看的水平角/俯仰角；
-   * - AIM：改**侧向转头**（`_headCtl.moveSideLookAt`），**不改杆的方向**（见文件头 §4）。
+   * ## 🔴 原版机制：拖动的**不是相机朝向，是「注视点」**
+   *
+   * 逐字来自 `1.chunk.js` @96423 的 `lookAtCtl.moveLookAt`（`ai` 类）：
+   *
+   * ```js
+   * moveLookAt(t, e, i) {
+   *   this._isFollowing && this.unfollow();
+   *   const s = i.forward, n = i.side, r = this._eyeTarget;
+   *   let a = (e *= 1.5) * s.x + t * n.x,
+   *       o = e * s.z + t * n.z;
+   *   r.x.move(a), r.z.move(o)
+   * }
+   * ```
+   *
+   * 其中 `i` 是方位角对象（`oi` 类，@97060）：
+   * ```js
+   * setSlope(t, e) { … this._dx = t, this._dz = e }
+   * update() { this._angle = Math.atan2(this._dz, this._dx);
+   *   const t = Math.cos(this._angle), e = Math.sin(this._angle);
+   *   this._forward.copyFromFloats(t, 0, e);
+   *   this._side.copyFromFloats(-e, 0, t) }
+   * ```
+   * 而 `setSlope` 的入参是 `(lookAt.x − body.x, lookAt.z − body.z)`
+   * （`Fi.update` @120400：`a && r.setSlope(n.x - s.x, n.z - s.z)`）——
+   * 也就是 **`forward` = 人 → 注视点方向，`side` = 它的左侧**。
+   *
+   * 于是：**横向拖动沿「侧向」平移注视点，纵向拖动（×1.5）沿「前向」平移注视点。**
+   * 相机位置不动，只是围绕远处那个点转视线——不会 gimbal、不会越转越怪。
+   * 灵敏度 `moveLookAt(.0025*t, .0025*e)`，即 **1 px = 0.0025 m**（纵向另乘 1.5）。
+   *
+   * - STAND：改台面上的注视点（本节）；
+   * - AIM：改**侧向转头**（`headCtl.moveSideLookAt`），**不改杆的方向**。
    *
    * @param dx 鼠标横向位移（像素，向右为正）
    * @param dy 鼠标纵向位移（像素，向下为正）
    */
   moveLook(dx: number, dy: number): void {
-    const sx = FPC_TUNING.lookSensitivity * dx;
-    const sy = FPC_TUNING.lookSensitivity * dy;
+    const t = FPC_TUNING.lookSensitivity * dx;
+    const e = FPC_TUNING.lookSensitivity * dy;
 
     if (this.state === FpcState.AIM) {
+      // 原版 `Ui.moveSideLookAt(t, e)`：`_locLookAtOffset[i].to(tgt + .5 * x)`
       this.sideLook = clamp(
-        this.sideLook + sx * FPC_TUNING.sideLookGain,
+        this.sideLook + FPC_TUNING.sideLookGain * t,
         -FPC_TUNING.sideLookClamp,
         FPC_TUNING.sideLookClamp,
       );
       this.lookDist = clamp(
-        this.lookDist + sy * FPC_TUNING.sideLookGain,
+        this.lookDist + FPC_TUNING.sideLookGain * e,
         FPC_TUNING.lookDistMin,
         FPC_TUNING.lookDistMax,
       );
       return;
     }
 
-    this.lookYaw -= sx;
-    this.lookPitch = clamp(this.lookPitch - sy, -FPC_TUNING.lookPitchLimit, FPC_TUNING.lookPitchLimit);
+    const { forward, side } = this.stanceAxes();
+    const d = e * FPC_TUNING.lookVerticalGain;
+    this.lookTarget.x = clamp(
+      this.lookTarget.x + d * forward.x + t * side.x,
+      this.lookOrigin.x - 0.5 * PLAY_AREA.width,
+      this.lookOrigin.x + 0.5 * PLAY_AREA.width,
+    );
+    this.lookTarget.z = clamp(
+      this.lookTarget.z + d * forward.z + t * side.z,
+      this.lookOrigin.z - 0.5 * PLAY_AREA.height,
+      this.lookOrigin.z + 0.5 * PLAY_AREA.height,
+    );
+  }
+
+  /**
+   * 站立态的「前向 / 侧向」单位向量（原版 `oi` 方位角对象）。
+   *
+   * `forward` = 人（**站立轨道上的站位**）→ 注视点的水平方向；
+   * `side` = 它的左侧（`(-sin, 0, cos)`，Babylon 左手系下观察者的左手方向）。
+   *
+   * ⚠️ 原版 `Fi.update` 里 `r.setSlope(n.x - s.x, n.z - s.z)` 的 `s` 是
+   *    `_bodyPosition`——`ni.update()` 的输出，也就是**绕桌轨道上的位置**，
+   *    不是瞄准态那颗「贴着母球的眼」。这里同样用站立轨道点。
+   */
+  stanceAxes(): { forward: Point3; side: Point3 } {
+    const body = this.standEye();
+    const dx = this.lookTarget.x - body.x;
+    const dz = this.lookTarget.z - body.z;
+    const a = Math.atan2(dz, dx);
+    const c = Math.cos(a);
+    const s = Math.sin(a);
+    return { forward: { x: c, y: 0, z: s }, side: { x: -s, y: 0, z: c } };
+  }
+
+  /** 站立轨道上的站位（原版 `_bodyPosition`；球杆站立位要用） */
+  standBodyPoint(): Point3 {
+    return this.standEye();
   }
 
   /**
@@ -510,7 +704,16 @@ export class FirstPersonController {
   /**
    * 复位视角（原版 `R`）。
    *
-   * `resetLookAt()`：STAND → `_lookAtCtl.resetLookAt()`；AIM → `_headCtl.resetSideLookAt()`。
+   * 逐字来自 `Fi.resetLookAt`（@118800）：
+   * ```js
+   * resetLookAt() { this._state === Ni.STATE_AIM ? this._headCtl.resetSideLookAt()
+   *                                               : this._lookAtCtl.resetLookAt() }
+   * ```
+   * 而 `lookAtCtl.resetLookAt()` 就是：
+   * ```js
+   * resetLookAt() { const t = this._origin; return this.lookTo(t.x, t.z, !1) }
+   * ```
+   * ——**把注视点放回台面中心**（不是「把头转回某个 yaw」）。
    */
   resetLook(): void {
     if (this.state === FpcState.AIM) {
@@ -518,13 +721,8 @@ export class FirstPersonController {
       this.lookDist = PERSON_CONTROLLER.innerTrackRadius;
       return;
     }
-    // 站立态复位到「看着球桌中心」
-    const dx = this.tableCenter.x - this.poseOut.eye.x;
-    const dz = this.tableCenter.z - this.poseOut.eye.z;
-    const dy = this.tableCenter.y - this.poseOut.eye.y;
-    const flat = Math.sqrt(dx * dx + dz * dz) || 1;
-    this.lookYaw = Math.atan2(dz, dx);
-    this.lookPitch = Math.atan2(dy, flat);
+    this.lookTarget.x = this.lookOrigin.x;
+    this.lookTarget.z = this.lookOrigin.z;
   }
 
   // ------------------------------------------------------------ 输入：力度 / 仰角
@@ -674,16 +872,133 @@ export class FirstPersonController {
     };
   }
 
-  /** 瞄准态眼睛位置：母球后方 0.38 m、上方 0.12 m（原版 `Ui` 的 `(-innerTrackRadius, .12, 0)`） */
-  private aimEye(cueBall: CueBallState | null): Point3 {
-    const cueX = cueBall?.x ?? this.tableCenter.x;
-    const cueY = cueBall?.y ?? this.tableCenter.y;
-    const cueZ = cueBall?.z ?? this.tableCenter.z;
+  /**
+   * 相机 / 球杆**共用**的朝向基（原版那套矩阵的三列）。
+   *
+   * 🔴 逐字来自 `1.chunk.js` @114200 的 `Ui.update()`（相机头）与 @111436 的
+   * `Ei.render()`（球杆）——**两者用的是同一个公式、同一组角度**：
+   *
+   * ```js
+   * // Ui.update() 的 TRANSFORM 段（H = _angleH，V = _angleV）
+   * t[0]=cos(H)cos(V); t[1]=sin(V); t[2]=-cos(V)sin(H)
+   * t[4]=-cos(H)sin(V); t[5]=cos(V); t[6]=sin(H)sin(V)
+   * t[8]=sin(H);       t[9]=0;      t[10]=cos(H)
+   * // Ei.render() —— 同一套（y = rotation.y, z = rotation.z）
+   * e[0]=cos(y)cos(z); e[1]=sin(z); e[2]=-cos(z)sin(y)
+   * e[4]=-cos(y)sin(z); e[5]=cos(z); e[6]=sin(z)sin(y)
+   * e[8]=sin(y);       e[9]=0;      e[10]=cos(y)
+   * ```
+   *
+   * 而 `Ei.update()`（@110400）用
+   * `a.setAngles(this._stickCtl.angleH1, this._stickCtl.rotationZ1)` 把球杆的这两个角
+   * **原样灌给相机头**，所以「球杆的局部 +X == 相机的视线方向」是**构造性成立**的，
+   * 不是巧合。这正是主人要的「球杆垂直于视角屏幕」。
+   *
+   * ## 换算到本工程的角度
+   *
+   * `Ci._updateKissProps`（@105000）里 `_angleH = atan2(-a, r) + π`，
+   * 其中 `r = ctl.x − target.x`、`a = ctl.z − target.z`、`target` = 母球、`ctl` = 人的站位
+   * → 记 `aimYaw = atan2(dir.z, dir.x)`，则 **`_angleH = −aimYaw`**；
+   * `_rotation.z = asin(kissDir.y)` 且球杆抬杆（仰角）越大 `_angleV` 越大，
+   * 于是 **`_angleV = −elevation`**（杆头指向球，杆尾抬高 ⇒ 局部 +X 朝下）。
+   *
+   * 代入得：
+   * - `forward` = 球杆局部 +X 在世界里的像 = `(cos(aimYaw)cos(e), −sin(e), sin(aimYaw)cos(e))`
+   * - `up`      = 局部 +Y = `(cos(aimYaw)sin(e), cos(e), sin(aimYaw)sin(e))`
+   * - `side`    = 局部 +Z = `(−sin(aimYaw), 0, cos(aimYaw))`
+   *
+   * 已用原版线上实测反查：`aimYaw = 0.004133`、`elevation = 0.03503` 时
+   * 实测球杆 +X = `(0.99938, −0.03502, 0.00413)`，本公式给出
+   * `(0.999378, −0.035023, 0.004130)`——逐位吻合。
+   */
+  aimBasis(): { forward: Point3; up: Point3; side: Point3 } {
+    const ax = Math.cos(this.aimYaw);
+    const az = Math.sin(this.aimYaw);
+    const ce = Math.cos(this.elevation);
+    const se = Math.sin(this.elevation);
     return {
-      x: cueX - PERSON_CONTROLLER.innerTrackRadius * Math.cos(this.aimYaw),
-      y: cueY + FPC_TUNING.aimEyeUp,
-      z: cueZ - PERSON_CONTROLLER.innerTrackRadius * Math.sin(this.aimYaw),
+      forward: { x: ax * ce, y: -se, z: az * ce },
+      up: { x: ax * se, y: ce, z: az * se },
+      side: { x: -az, y: 0, z: ax },
     };
+  }
+
+  /**
+   * 瞄准态眼睛位置。
+   *
+   * 🔴 逐字来自 `Ui._updateLocs` + `Ui.update`（@114200）：
+   * ```js
+   * _updateLocs(t) { let e = t / wi;           // wi = -.9
+   *   e > 1 ? e = 1 : e < 0 && (e = 0);
+   *   this._locX = this._locOrigX + Ri * e;    // Ri = -.3, _locOrigX = -innerTrackRadius
+   *   this._locY = this._locOrigY;             // .12
+   *   this._locZ = this._locOrigZ;             // 0
+   *   this.lookAtOffset.y = 0;
+   *   e > Li && (e -= Li, this._locY += Pi * e, this._locZ += ki * e,
+   *              this.lookAtOffset.y = Di * e) }        // Li=.35 Pi=-.2 ki=.08 Di=.3
+   * // update() 里：
+   * position = translate(母球) + t[0..2]*_locX + t[4..6]*_locY + t[8..10]*_locZ
+   * ```
+   * 实测反查（`elevation = 0.03503`）：本公式给出
+   * `eye − cue = (−0.387230, 0.133642, −0.001600)`，
+   * 原版线上读到 `(−0.38723, 0.13364, −0.0016)` ✔
+   */
+  private aimEye(cueBall: CueBallState | null): Point3 {
+    const cue = this.aimAnchor(cueBall);
+    const b = this.aimBasis();
+    const locX = FPC_TUNING.aimEyeBack + AIM_HEAD.locXPerElevation * this.aimElevationRatio();
+    const locY = FPC_TUNING.aimEyeUp;
+    return {
+      x: cue.x + b.forward.x * locX + b.up.x * locY,
+      y: cue.y + b.forward.y * locX + b.up.y * locY,
+      z: cue.z + b.forward.z * locX + b.up.z * locY,
+    };
+  }
+
+  /** `Ui._updateLocs` 里的 `e = clamp(angleV / wi, 0, 1)`（`wi = −0.9`） */
+  private aimElevationRatio(): number {
+    return clamp(this.elevation / AIM_HEAD.elevationToLocRatio, 0, 1);
+  }
+
+  /**
+   * 瞄准态「注视点」相对母球球心的偏移（原版 `Ui.lookAtOffset`）。
+   *
+   * ```js
+   * let i = e[0].crt /* sideLook *\/, s = e[1].crt /* lookDist *\/
+   *   , n = Math.cos(i) * s + this._locOrigX
+   *   , r = Math.sin(i) * s;
+   * this.lookAtOffset.x = n * t[0] + r * t[8];
+   * this.lookAtOffset.z = n * t[2] + r * t[10];
+   * ```
+   * `sideLook = 0` 时 `n = innerTrackRadius + (−innerTrackRadius) = 0` ⇒ 偏移为零，
+   * 也就是**正好看着母球球心**（实测：`lockedTarget = 母球 (x,z) + 0.03 高度`）。
+   */
+  private aimLookOffset(): Point3 {
+    const b = this.aimBasis();
+    const n = Math.cos(this.sideLook) * this.lookDist + FPC_TUNING.aimEyeBack;
+    const r = Math.sin(this.sideLook) * this.lookDist;
+    const ratio = this.aimElevationRatio();
+    const y = ratio > AIM_HEAD.lookAtYKnee ? AIM_HEAD.lookAtYPerElevation * (ratio - AIM_HEAD.lookAtYKnee) : 0;
+    return { x: n * b.forward.x + r * b.side.x, y, z: n * b.forward.z + r * b.side.z };
+  }
+
+  /**
+   * 瞄准期用的母球锚点。
+   *
+   * ⚠️ **出杆后锁定**：一旦 `holdAimAt()` 记下了球位，这里就返回那个**冻结点**，
+   *    而不是活着的母球。否则起身补间的那 1.2 s 里母球已经在滚，
+   *    相机会「粘在母球后面」跟着走（主人报的最大问题）。
+   */
+  private aimAnchor(cueBall: CueBallState | null): Point3 {
+    if (this.aimHold) return this.aimHold;
+    const live = cueBall ?? this.lastCueBall;
+    if (!live) return this.tableCenter;
+    return { x: live.x, y: live.y, z: live.z };
+  }
+
+  /** 注视点所在的世界高度（原版 `_origin.y = playArea.y + ballRadius + .03`） */
+  lookAtHeight(): number {
+    return this.tableCenter.y + this.lastCueRadius + FPC_TUNING.lookAtHeight;
   }
 
   /** 当前（可能正在过渡中的）眼睛位置 */
@@ -694,7 +1009,19 @@ export class FirstPersonController {
     return { x: lerp(a.x, b.x, t), y: lerp(a.y, b.y, t), z: lerp(a.z, b.z, t) };
   }
 
-  /** 由轨道角/瞄准角算出眼睛与注视点 */
+  /**
+   * 由轨道角 / 瞄准角 / 注视点算出眼睛与注视点。
+   *
+   * | 态 | 眼睛 | 注视点 |
+   * |---|---|---|
+   * | STAND | 绕桌椭圆轨道 + 眼高 | **台面上的一个点**（`lookTarget`，由拖动平移、`R` 复位到台心） |
+   * | AIM | 母球后方 0.38 m、上方 0.12 m（见 `aimEye`） | 母球球心（+0.03 高度）+ 侧向偏移 |
+   *
+   * 这对应原版 `Ci.update` 的
+   * `Vector3.LerpToRef(bodyPosition, headCtl.position, stateRatio, camera.position)`
+   * 与 `camera.lockedTarget.copyFromFloats(lockedTarget + lookAtOffset*stateRatio)`
+   * （@157348）——**相机永远盯着一个「空间中的点」，不是盯着母球**。
+   */
   private updatePose(cueBall: CueBallState | null): void {
     this.rememberCueRadius(cueBall);
 
@@ -708,38 +1035,19 @@ export class FirstPersonController {
     eye.z = lerp(stand.z, aim.z, r);
 
     // ---- 注视点 ----
-    //
-    // 站立态：自由看（把 yaw/pitch 变成注视点，距离取 10 m——够远，方向即视线）
-    const cp = Math.cos(this.lookPitch);
-    const freeX = eye.x + Math.cos(this.lookYaw) * cp * 10;
-    const freeY = eye.y + Math.sin(this.lookPitch) * 10;
-    const freeZ = eye.z + Math.sin(this.lookYaw) * cp * 10;
+    const y = this.lookAtHeight();
 
-    /*
-     * 瞄准态：看着母球 + 侧向偏移。
-     *
-     * 逐字对应原版 `Ui.update()` 的 LOOKAT 段：
-     * ```js
-     * let i = e[0].crt /* sideLook *\/, s = e[1].crt /* lookDist *\/
-     *   , n = Math.cos(i) * s + this._locOrigX
-     *   , r = Math.sin(i) * s;
-     * this.lookAtOffset.x = n * t[0] + r * t[8];
-     * this.lookAtOffset.z = n * t[2] + r * t[10];
-     * ```
-     * 其中 `t[0..2]` 是局部 +X（= 瞄准方向）在世界里的像，
-     * `t[8..10]` 是局部 +Z（在 Babylon 左手系里 = 观察者的**左**方 = (−sinA, 0, cosA)）。
-     * `this._locOrigX = -innerTrackRadius`，所以 `sideLook = 0` 时注视点正好是球心。
-     */
-    const cueX = cueBall?.x ?? this.tableCenter.x;
-    const cueY = cueBall?.y ?? this.tableCenter.y;
-    const cueZ = cueBall?.z ?? this.tableCenter.z;
-    const cosA = Math.cos(this.aimYaw);
-    const sinA = Math.sin(this.aimYaw);
-    const nOff = Math.cos(this.sideLook) * this.lookDist + FPC_TUNING.aimEyeBack;
-    const rOff = Math.sin(this.sideLook) * this.lookDist;
-    const aimLookX = cueX + nOff * cosA + rOff * -sinA;
-    const aimLookY = cueY;
-    const aimLookZ = cueZ + nOff * sinA + rOff * cosA;
+    // 站立态：台面上的固定点（`lookAtCtl._eyeTarget`）
+    const freeX = this.lookTarget.x;
+    const freeY = y;
+    const freeZ = this.lookTarget.z;
+
+    // 瞄准态：锚点（= 冻结的母球或活着的母球）+ lookAtOffset
+    const anchor = this.aimAnchor(cueBall);
+    const off = this.aimLookOffset();
+    const aimLookX = anchor.x + off.x;
+    const aimLookY = y + off.y;
+    const aimLookZ = anchor.z + off.z;
 
     const look = this.poseOut.lookAt;
     look.x = lerp(freeX, aimLookX, r);
@@ -770,6 +1078,38 @@ export class FirstPersonController {
     };
   }
 
+  /** 站立态的注视点（台面上的一个点，原版 `lookAtCtl._eyeTarget`） */
+  get lookTargetPoint(): Readonly<{ x: number; z: number }> {
+    return this.lookTarget;
+  }
+
+  /** 站立态注视点的世界坐标（含高度） */
+  get lookTargetWorld(): Point3 {
+    return { x: this.lookTarget.x, y: this.lookAtHeight(), z: this.lookTarget.z };
+  }
+
+  /** 瞄准期使用的母球锚点（`holdAimAt` 之后就固定不变） */
+  get aimAnchorPoint(): Point3 {
+    return this.aimAnchor(this.lastCueBall);
+  }
+
+  /**
+   * 出杆瞬间冻结母球位置（**修复「相机/球杆粘着母球跑」的关键**）。
+   *
+   * 调用点：`gview.submitShot()` 一被接受就调。
+   * 效果：从那之后 `aimAnchor()` 一直返回这个冻结点，起身补间期间
+   * 相机与球杆都用它——母球滚到哪儿都与它们无关。
+   */
+  holdAimAt(cueBall: CueBallState | null): void {
+    if (!cueBall) return;
+    this.aimHold = { x: cueBall.x, y: cueBall.y, z: cueBall.z };
+  }
+
+  /** 解除锚点冻结（进入瞄准态时调用，让镜头重新以真实母球为中心） */
+  releaseAimHold(): void {
+    this.aimHold = null;
+  }
+
   /**
    * 进入/离开瞄准态时把 `aimYaw` 初始化成「当前站位 → 母球」的方向。
    *
@@ -785,10 +1125,38 @@ export class FirstPersonController {
     this.aimYaw = Math.atan2(dz, dx);
   }
 
-  /** 离开瞄准态时把自由看的角度对齐到当前瞄准方向 */
+  /**
+   * 离开瞄准态时把**注视点**挪到瞄准期的锚点。
+   *
+   * 逐字对应原版 `Fi.gotoState0`：它**不**重置 `_lookAtCtl`，
+   * 而 `gotoState1` 里那句 `this._lookAtCtl.lookTo(e.x, e.y, !1)`（@118000）
+   * 已经把站立态注视点写成了「母球位置」。所以站起来之后，
+   * 玩家仍然看着（进瞄准那一刻的）母球所在处——**不会**改成看着桌面中心。
+   */
   alignLookWithAim(): void {
-    this.lookYaw = this.aimYaw;
-    this.lookPitch = -0.35;
+    const a = this.aimAnchor(this.lastCueBall);
+    this.lookTarget.x = a.x;
+    this.lookTarget.z = a.z;
+  }
+
+  /**
+   * 进瞄准时把站立态注视点写到母球位置。
+   *
+   * 逐字对应原版 `gotoState1`（@117800）：
+   * ```js
+   * gotoState1(t) { const e = this._horizonCtl.getAimPoint();
+   *   … t ? (i.end(), this._lookAtCtl.lookTo(e.x, e.y, !0), …)
+   *       : (i.play(), this._lookAtCtl.lookTo(e.x, e.y, !1), …) }
+   * ```
+   * `getAimPoint()` = `tracks[1].center` = **母球中心**。
+   */
+  lookToAimPoint(cueBall: CueBallState | null): void {
+    if (!cueBall) return;
+    this.lookTarget.x = cueBall.x;
+    this.lookTarget.z = cueBall.z;
+    // `gotoState1` 会 `resetSideLookAt()`：侧向转头归零、距离回到 innerTrackRadius
+    this.sideLook = 0;
+    this.lookDist = PERSON_CONTROLLER.innerTrackRadius;
   }
 
   /**
@@ -860,6 +1228,9 @@ export class FirstPersonController {
   /** 最近一次读到的球半径（`update()` 里刷新；没读到就用物理内核默认值） */
   private lastCueRadius = 0.02625;
 
+  /** 最近一次读到的母球状态（`aimAnchor` 在没有冻结锚点时的兜底） */
+  private lastCueBall: CueBallState | null = null;
+
   /** 把塞杆偏移缩回半径 `maxTipOffset` 的圆内（原版 `_updateKissProps` 的 LOC_TIP 段） */
   private clampSpin(): void {
     const max = this.maxTipOffset();
@@ -876,6 +1247,7 @@ export class FirstPersonController {
   /** 记下球半径（`clampSpin` 与归一化都要用） */
   private rememberCueRadius(cueBall: CueBallState | null): void {
     if (cueBall && cueBall.radius > 0) this.lastCueRadius = cueBall.radius;
+    this.lastCueBall = cueBall;
   }
 
   /** 供外部（`gview`）在每帧 `update()` 之前把球半径灌进来 */

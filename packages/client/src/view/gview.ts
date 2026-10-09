@@ -32,8 +32,11 @@ import {
   ballOnNumbers,
   CAMERA,
   COLOUR_ALL,
+  getParams,
   PLAY_AREA,
+  STICK_SPECS,
   type CollisionMeshJson,
+  type ShotParams,
 } from '@pcol/sim-core';
 import { COLLISION_MESH_URL, hdrUrl, MAIN_SCENE_URL } from '../assets/manifest.js';
 import { BABYLON, createEngine, vec3, type BabylonNS } from '../engine/babylon.js';
@@ -52,7 +55,7 @@ import type { HudState } from './hud.js';
 import { LocalMatch, MatchPhase, type ShotRecord } from './localMatch.js';
 import { beautifyScene, type BeautifyReport } from './sceneBeautify.js';
 import { applyTableMaterials, type TableMaterialReport } from './tableMaterials.js';
-import { loadStick, type StickHandle } from './stick.js';
+import { loadStick, slowDownDistance, STROKE_ANIM, type StickHandle } from './stick.js';
 
 /** 视图加载状态（docs/04 §4.2 的 `Ct` 状态机） */
 export const ViewState = {
@@ -184,6 +187,9 @@ export class GView {
   /** 每帧回调（HUD） */
   private onFrame: ((state: HudState) => void) | undefined;
 
+  /** 上一帧是否在瞄准态（用于在「切进瞄准」的那一刻复位出杆动画） */
+  private wasAiming = false;
+
   /**
    * 上一次画瞄准线用的「瞄准参数指纹」。
    *
@@ -251,6 +257,31 @@ export class GView {
   /** 球杆句柄 */
   get stickHandle(): StickHandle | null {
     return this.stick;
+  }
+
+  /**
+   * 当前生效的相机（**自检/探针用**）。
+   *
+   * FPC 模式下是 `fpc-camera`（`TargetCamera`），观察模式下是 `orbit-camera`。
+   * 出杆后「相机不跟母球」的取证就靠读它的 `position` 与 `getTarget()`。
+   */
+  get activeCamera(): BabylonNS.Camera | null {
+    return this.scene?.activeCamera ?? null;
+  }
+
+  /** 球杆出杆动画是否在播（自检探针用） */
+  get stickStroking(): boolean {
+    return this.stick?.stroking ?? false;
+  }
+
+  /** 出杆动画的 `leadingSpace`（自检探针用；静止时是 −0.015） */
+  get stickLeadingSpace(): number {
+    return this.stick?.leadingSpace ?? STROKE_ANIM.restLead;
+  }
+
+  /** 是否已经按了出杆、但物理还没发杆（出杆动画期间，自检探针用） */
+  get shotPending(): boolean {
+    return this.pendingShot !== null;
   }
 
   /** 台面/木框过渡材质的结果 */
@@ -517,6 +548,32 @@ export class GView {
 
     const cue = match.cueBallState();
 
+    /*
+     * ---- 3b. 出杆动画 → 到点才真的发杆 ----
+     *
+     * 逐字对应原版 `_updateWithTipMotion` 里的：
+     * ```js
+     * -1 !== this._phxStrokeDelay && (this._phxStrokeDelay <= t
+     *   ? (n += t - this._phxStrokeDelay, …, i.stroke(s.launchingController.getStrokeVars()),
+     *      this._evtManager.enabled = !0, this._phxStrokeDelay = -1)
+     *   : this._phxStrokeDelay -= t)
+     * ```
+     * 动画本身在这里推进（原版也是每帧 `s.tick(n)` + `s.updateLength(ball0)`）。
+     */
+    if (cue) {
+      this.stick?.advanceStroke(dt, cue, cue.radius);
+    }
+    const pending = this.pendingShot;
+    if (pending) {
+      pending.delay -= dt;
+      if (pending.delay <= 0) {
+        this.pendingShot = null;
+        if (!match.shoot(pending.params)) {
+          this.setMessage('出杆被物理层拒绝', 'warn');
+        }
+      }
+    }
+
     // ---- 4. 相机 ----
     fpc.update(dt, cue);
     if (this.camMode === CameraMode.FPC && this.fpcCamera) {
@@ -533,32 +590,49 @@ export class GView {
     this.onFrame?.(this.hudState());
   }
 
-  /** 瞄准预测线 + 球杆姿态 */
+  /** 瞄准线 + 球杆姿态 */
   private tickAim(
     match: LocalMatch,
     fpc: FirstPersonController,
     cue: CueBallState | null,
   ): void {
-    /*
-     * 原版球杆的可见性是跟**状态过渡比例**走的（`Ci.render`）：
-     * ```js
-     * render(t) { 0 === this._stateRatio ? t.isVisible = !1 : (t.isVisible = !0, ...手写 _worldMatrix...) }
-     * ```
-     * 即**站着时看不到球杆**，蹲下瞄准时才出现。
-     * 但 `tools/smoke_render.py` 的球堆特写要靠 `focusOnBalls()` 一帧里同时看到
-     * 母球、彩球、红球堆与整根球杆来核对姿态——所以那个取证入口会显式把杆打开
-     * （见 `focusOnBalls`），游戏内仍按原版规则。
-     */
-    const aiming = fpc.isAiming;
-    const stickVisible = aiming || this.camMode === CameraMode.OBSERVER;
-    this.stick?.setVisible(stickVisible);
+    const stroking = this.stick?.stroking ?? false;
 
+    /*
+     * 刚从站立切进瞄准 → 复位出杆动画。
+     *
+     * 原版在控制组 `activate()` 里调 `this._tipMotion.reset()`；不做这一步的话，
+     * 上一杆随挥留下的 `leadingSpace`（正值 ≈ 0.13 m）会让杆头出现在球的**前面**。
+     */
+    if (fpc.isAiming && !this.wasAiming) this.stick?.resetStroke();
+    this.wasAiming = fpc.isAiming;
+
+    // ---- 球杆（**每帧**由 FPC 的角度 + 站立位姿混合出来）----
+    //
+    // 依据：原版 `Ei.update()`（@110400）把球杆的两个角
+    // `angleH1` / `rotationZ1` 原样灌给相机头（`Ui.setAngles`），
+    // 于是「球杆局部 +X == 相机视线方向」是构造性成立的。
+    // 所以这里**不给球杆单独的朝向输入**，只喂 FPC 的瞄准角，
+    // 由 `stick.render()` 用与原版 `Ei.render` 相同的公式摆姿。
+    const axes = fpc.stanceAxes();
     if (cue) {
-      const yaw = fpc.currentAimYaw;
-      this.stick?.aimAt(vec3(cue.x, cue.y, cue.z), vec3(Math.cos(yaw), 0, Math.sin(yaw)));
+      this.stick?.render({
+        cue,
+        body: fpc.standBodyPoint(),
+        side: axes.side,
+        aimYaw: fpc.currentAimYaw,
+        elevation: fpc.currentElevation,
+        stateRatio: fpc.aimTransition,
+        leadingSpace: stroking ? this.stick.leadingSpace : STROKE_ANIM.restLead,
+      });
     }
 
-    const showAim = aiming && this.camMode === CameraMode.FPC && match.phase === MatchPhase.READY;
+    const showAim =
+      fpc.isAiming &&
+      !stroking &&
+      this.pendingShot === null &&
+      this.camMode === CameraMode.FPC &&
+      match.phase === MatchPhase.READY;
     if (!showAim) {
       this.aimOverlay?.setVisible(false);
       this.lastAimKey = '';
@@ -594,6 +668,26 @@ export class GView {
   // ------------------------------------------------------------ 出杆
 
   /**
+   * 待发杆（**出杆动画**期间）。
+   *
+   * 🔴 原版 `_launchShot`（`1.chunk.js` @130443）：
+   * ```js
+   * _launchShot(t) { const e = this._tipMotion;
+   *   t.isReadyToStroke() && e.isReady() && this._model.reportPlayerStroke(t.gPlayerIndex) && (
+   *     this._evtBus.emit(Ge.SHOTTING_START),
+   *     t === this._fpc && (this._evtManager.enabled = !1, t.follow(this._simulator.getBallAtIndex(0))),
+   *     this._strokToStandUpDelay = .5,
+   *     this._phxStrokeDelay = e.launch(t),        // ← 物理出杆被推迟这么多秒
+   *     this.update = this._updateWithTipMotion,
+   *     this._startRecording(t)) }
+   * ```
+   * 也就是：**先播杆的动画（回拉 → 送杆），接触那一刻才真的把冲量交给物理**。
+   * 本工程照做——`submitShot()` 只负责启动动画并记下延迟，
+   * 到点在 `tick()` 里才调 `match.shoot()`。
+   */
+  private pendingShot: { params: ShotParams; delay: number } | null = null;
+
+  /**
    * 用当前的 FPC 瞄准参数出杆。
    *
    * ⚠️ **不自己造 `strokeVars`**：`ShotParams` 交给 `LocalMatch.shoot()`，
@@ -607,10 +701,56 @@ export class GView {
       return { accepted: false, reason: fpc.isAiming ? '现在不是你的回合' : '先按 W 蹲下瞄准' };
     }
     if (match.phase !== MatchPhase.READY) return { accepted: false, reason: '球还在滚动' };
-    const ok = match.shoot(fpc.shotParams());
-    if (!ok) return { accepted: false, reason: '出杆被物理层拒绝' };
+    if (this.pendingShot || this.stick?.stroking) return { accepted: false, reason: '正在出杆' };
+
+    const cue = match.cueBallState();
+    if (!cue) return { accepted: false, reason: '母球不在台面上' };
+
+    const params = fpc.shotParams();
+
+    /*
+     * 🔴 冻结母球锚点（本轮对「出杆后相机/球杆粘着母球跑」的正面修复）。
+     *
+     * 起身补间要走 1.2 s，这期间母球早就滚出去好几米。锚点一冻，
+     * `fpc.pose` 与球杆就都用出杆那一刻的球位，不再读活着的母球。
+     */
+    fpc.holdAimAt(cue);
+
+    // ---- 启动球杆的出杆动画，并拿到「物理延迟」----
+    const ballRadius = getParams().ball.radius;
+    const tipRadius = STICK_SPECS.stickAlpha.tipRadius;
+    const basis = fpc.aimBasis();
+    const delay =
+      this.stick?.beginStroke(
+        {
+          power: params.power,
+          // 原版 `getStickTouchSpd()` = `getTouchSpdWithPower(power)` = `0.5 + 11 * power`
+          touchSpeed: 0.5 + 11 * params.power,
+          slowDownDistance: slowDownDistance(
+            params.power,
+            ballRadius,
+            tipRadius,
+            fpc.currentElevation,
+          ),
+          tipRadius,
+          ballRadius,
+          kissDir: basis.forward,
+        },
+        cue,
+      ) ?? 0;
+
+    this.pendingShot = { params, delay };
     return { accepted: true };
   }
+
+  /**
+   * 随挥减速距离（原版 `Ei.getSlowDownDistance`，@111100）：
+   *
+   * ```js
+   * getSlowDownDistance(t, e) { let i = .015 + t * e * .9, s = this._state1.kissToTable; return i > s ? s : i }
+   * ```
+   * 具体实现在 `view/stickStroke.ts` 的 `slowDownDistance()`（纯逻辑，可单测）。
+   */
 
   /** 最近一杆的记录（自检探针用） */
   get lastShot(): ShotRecord | null {
@@ -669,6 +809,11 @@ export class GView {
 
   private applyCameraMode(): void {
     if (!this.scene) return;
+    /*
+     * 观察模式强制显示球杆（渲染自检要看清杆的姿态）；
+     * 回到 FPC 后交还给原版规则：`stateRatio === 0`（站立）就隐藏。
+     */
+    this.stick?.setForceVisible(this.camMode === CameraMode.OBSERVER);
     if (this.camMode === CameraMode.FPC && this.fpcCamera) {
       this.camera?.detachControl(this.canvas);
       this.scene.activeCamera = this.fpcCamera;
@@ -699,7 +844,11 @@ export class GView {
       verticalSpin: fpc?.verticalSpin ?? 0,
       elevationDeg: ((fpc?.currentElevation ?? 0) * 180) / Math.PI,
       isMyTurn,
-      canShoot: (fpc?.canSubmitShot(isMyTurn) ?? false) && phase === MatchPhase.READY,
+      canShoot:
+        (fpc?.canSubmitShot(isMyTurn) ?? false) &&
+        phase === MatchPhase.READY &&
+        this.pendingShot === null &&
+        !(this.stick?.stroking ?? false),
       phase,
       ballOnText: describeBallOn(match?.ballOnMask ?? 0),
       scores: [frame?.players[0]?.score ?? 0, frame?.players[1]?.score ?? 0],
@@ -725,16 +874,12 @@ export class GView {
   /**
    * 把球杆摆到开球前的姿态。
    *
-   * 开球时母球朝 +X（红球堆方向）。真实出杆前球杆是**贴着母球后方**的，
-   * 这里就摆成那个「准备好但还没出杆」的样子——M4a 接管瞄准后，
-   * `aimAt()` 会跟着鼠标实时更新。
+   * ⚠️ 现在球杆由 `tickAim()` **每帧**按「FPC 角度 + 站立位姿」重摆
+   * （见 `stick.render()` 的注释）。场景刚加载完、FPC 还没建时，
+   * 这里先把杆强制显示出来，画面里至少能看到一根杆。
    */
   private aimStickAtOpeningPose(): void {
-    const cue = this.balls?.meshes[0];
-    if (!cue || !this.stick) return;
-
-    const aimDir = vec3(1, 0, 0);
-    this.stick.aimAt(cue.position, aimDir);
+    this.stick?.setForceVisible(true);
   }
 
   /**
@@ -782,8 +927,8 @@ export class GView {
    */
   focusOnBalls(radius = 2.7): void {
     this.setCameraMode(CameraMode.OBSERVER);
-    // 取证需要看到球杆姿态；游戏内 STAND 是看不到杆的（原版 `Ci.render` 的规则）
-    this.stick?.setVisible(true);
+    // 取证需要看到球杆姿态；游戏内 STAND 是看不到杆的（原版 `Ei.render` 的规则）
+    this.stick?.setForceVisible(true);
     const target = vec3(PLAY_AREA.position.x, PLAY_AREA.position.y + 0.05, PLAY_AREA.position.z);
     // 从球台一角斜俯视，一帧里同时看到母球、彩球、红球堆与整根球杆
     this.setCameraPose(target, radius, Math.PI * 1.25, Math.PI / 3.2);
