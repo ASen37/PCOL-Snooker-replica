@@ -57,6 +57,16 @@ describe('原版按键表（1.chunk.js @126066 的主控制组）', () => {
     expect(codesOf(FpcIntent.PLACE_BALL)).toEqual([80]);
   });
 
+  it('ESC（27）= 取消摆位（原版 inHand 子控制组的 "80|27" 绑定）', () => {
+    /*
+     * 原版 `je`（inHand 子控制组，@84838）里 `"80|27"` 是**一个**绑定：
+     * `P` 与 `Esc` 都退出摆位回 gaming。但主控制组（gaming）里 `Esc` 没有任何绑定，
+     * 所以本工程把它拆成独立的 `CANCEL` 意图，由宿主按「当前是否摆位态」决定反应
+     * （不在摆位态 ⇒ 什么都不做，等价于原版的「按了没反应」）。
+     */
+    expect(codesOf(FpcIntent.CANCEL)).toEqual([27]);
+  });
+
   it('SPACE（32）= 出杆', () => {
     expect(codesOf(FpcIntent.SHOT)).toEqual([32]);
   });
@@ -96,8 +106,8 @@ describe('buildKeyMap', () => {
     expect(map.get(37)?.intent).toBe(map.get(65)?.intent);
     expect(map.get(38)?.intent).toBe(map.get(87)?.intent);
     expect(map.get(83)?.intent).toBe(map.get(40)?.intent);
-    // 68 / 65 / 87 / 40 / 88 / 82 / 67 / 80 / 32 / 191 + 39 / 37 / 38 / 83
-    expect(map.size).toBe(14);
+    // 68 / 65 / 87 / 40 / 88 / 82 / 67 / 80 / 32 / 191 / 27（Esc） + 39 / 37 / 38 / 83
+    expect(map.size).toBe(15);
   });
 
   it('未知键码查不到（返回 undefined，不抛错）', () => {

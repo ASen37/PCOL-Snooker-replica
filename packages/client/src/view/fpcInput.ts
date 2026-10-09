@@ -53,7 +53,8 @@
  * | `X` | 按住蹲下（松开站起） |
  * | `R` | 复位视角 |
  * | `C` | 清塞（只在瞄准态有效） |
- * | `P` | 手中球摆位（本期未实现摆位交互，只留按键与提示） |
+ * | `P` | 手中球摆位（`inHand > 0` 时进入摆位态；再按一次退出） |
+ * | `Esc` | 退出摆位态（原版 inHand 子控制组里 `P` 与 `Esc` 是**同一个绑定** `"80|27"`） |
  * | `Space` | 出杆 |
  * | `/` | 帮助面板 |
  * | 鼠标拖动 | 转头（瞄准态下是**侧向转头**，不改杆的方向） |
@@ -82,6 +83,19 @@
  * 本工程按 docs/10 §6.2 主人拍板的方案：**维度 A（STAND ↔ AIM）永远可动**，
  * 只有「提交出杆」受 `canSubmitShot(isMyTurn)` 管。
  * 出杆被拒时 HUD 会显示原因（而不是静默不响应）。
+ *
+ * ## 🔴 摆位态（`isPlacing()`）下的门控 —— 逐字对齐原版 inHand 子控制组
+ *
+ * 原版进摆位时**整组键表换掉**（`_subControl.inHand` 的 `_evtManager`，@84838）：
+ *
+ * | 键 | 摆位态下的行为 | 本实现 |
+ * |---|---|---|
+ * | `P` / `Esc`（`"80\|27"`） | 退出摆位回 gaming | ✅ `onPlaceBall` / `onCancel` |
+ * | `A/D` 绕桌 | **保留**（`orbit` 仍在绑定表里） | ✅ 保留 |
+ * | `W` | **退出摆位 + 进瞄准**（`SWITCH "gaming"` + `gotoState1()`） | ✅ 退出摆位后照常进瞄准 |
+ * | 鼠标拖动 | **保留**（`moveLookAt(0.0025t, 0.0025e)`） | ✅ 保留 |
+ * | `Space` 出杆 / 滚轮力度 / `C` 清塞 / `S` 站起 / `X` 蹲 / `R` 复位 | **没有绑定** ⇒ 一律无效 | ✅ 一律忽略 |
+ * | 左键 | `press` 分支：合法落点则放下母球 | ✅ `view/placeBallView.ts` 自己收 `pointerdown` |
  */
 
 import {
@@ -101,6 +115,7 @@ export const FpcIntent = {
   RESET_LOOK: 'reset-look',
   CLEAR_SPIN: 'clear-spin',
   PLACE_BALL: 'place-ball',
+  CANCEL: 'cancel',
   SHOT: 'shot',
   HELP: 'help',
 } as const;
@@ -139,6 +154,13 @@ export const FPC_KEY_BINDINGS: readonly FpcKeyBinding[] = [
   { codes: [82], intent: FpcIntent.RESET_LOOK, phase: KeyPhase.DOWN, label: 'R' },
   { codes: [67], intent: FpcIntent.CLEAR_SPIN, phase: KeyPhase.DOWN, label: 'C' },
   { codes: [80], intent: FpcIntent.PLACE_BALL, phase: KeyPhase.DOWN, label: 'P' },
+  /*
+   * ⚠️ `Esc`(27) 在原版里**只**出现在 inHand 子控制组的 `"80|27"` 绑定上（`P` 与 `Esc`
+   * 同一个意图：退出摆位回 gaming）。主控制组（gaming）里 `Esc` 没有任何绑定，
+   * 所以本工程把它单列成 `CANCEL`，由宿主自己决定「当前是不是摆位态」——
+   * 不在摆位态时 `onCancel` 什么都不做，等价于原版「按了没反应」。
+   */
+  { codes: [27], intent: FpcIntent.CANCEL, phase: KeyPhase.DOWN, label: 'ESC' },
   { codes: [32], intent: FpcIntent.SHOT, phase: KeyPhase.DOWN, label: 'SPACE' },
   { codes: [191], intent: FpcIntent.HELP, phase: KeyPhase.DOWN, label: '/' },
 ];
@@ -172,8 +194,21 @@ export interface FpcInputHost {
   submitShot(): ShotAttempt;
   /** 按了 `/`（弹出帮助） */
   onHelp?(): void;
-  /** `P`：手中球摆位（本期只在 HUD 上提示） */
-  onPlaceBall?(): void;
+  /**
+   * `P`：手中球摆位开关。
+   *
+   * @param shift 是否按住 `Shift`（本工程新增的**摆球编辑器**入口 `Shift+P`，原版没有）
+   */
+  onPlaceBall?(shift: boolean): void;
+  /** `Esc`：取消摆位（只有摆位态下宿主才该有反应，理由见键表注释） */
+  onCancel?(): void;
+  /**
+   * 是否正处在**摆位态**。
+   *
+   * 为 true 时本层按原版 inHand 子控制组的键表门控（见文件头那张表）：
+   * 只放行绕桌 / 瞄准（退出摆位）/ 摆位 / 取消 / 帮助，其余一律无效。
+   */
+  isPlacing?(): boolean;
 }
 
 export interface FpcInputOptions {
@@ -240,6 +275,39 @@ export function installFpcInput(options: FpcInputOptions): FpcInputHandle {
     if (ev.repeat) return;
     pressed.add(ev.keyCode);
 
+    /*
+     * ---- 摆位态的门控（逐字对齐原版 inHand 子控制组的键表，见文件头）----
+     *
+     * 只有四类键有意义：绕桌（按住）/ `P` 退出 / `Esc` 取消 / `W` 退出并进瞄准。
+     * 其余（出杆、站起、蹲下、复位、清塞、帮助以外的任何东西）原版根本没有绑定，
+     * 这里一律**忽略**——尤其不能放行 `Space`，否则摆位时会误发杆。
+     */
+    if (host.isPlacing?.() === true) {
+      switch (binding.intent) {
+        case FpcIntent.ORBIT_LEFT:
+          held.left = true;
+          syncOrbit();
+          return;
+        case FpcIntent.ORBIT_RIGHT:
+          held.right = true;
+          syncOrbit();
+          return;
+        case FpcIntent.PLACE_BALL:
+          host.onPlaceBall?.(ev.shiftKey);
+          return;
+        case FpcIntent.CANCEL:
+          host.onCancel?.();
+          return;
+        case FpcIntent.AIM:
+          // 原版 `"87|38"`：`SWITCH "gaming"` + `gotoState1()`
+          host.onCancel?.();
+          if (!host.fpc.isAiming) host.fpc.setLocalState(FpcState.AIM, false, host.cueBall());
+          return;
+        default:
+          return;
+      }
+    }
+
     switch (binding.intent) {
       case FpcIntent.ORBIT_LEFT:
         held.left = true;
@@ -268,7 +336,12 @@ export function installFpcInput(options: FpcInputOptions): FpcInputHandle {
         feedback = '已清除杆法（Clear Spin）';
         return;
       case FpcIntent.PLACE_BALL:
-        host.onPlaceBall?.();
+        // `Shift+P` = 摆球编辑器（本工程新增；裸 `P` = 原版的手中球摆位）
+        host.onPlaceBall?.(ev.shiftKey);
+        return;
+      case FpcIntent.CANCEL:
+        // 非摆位态下原版没有这个绑定 ⇒ 什么也不做
+        host.onCancel?.();
         return;
       case FpcIntent.HELP:
         host.onHelp?.();
@@ -355,6 +428,11 @@ export function installFpcInput(options: FpcInputOptions): FpcInputHandle {
   const onWheel = (ev: WheelEvent): void => {
     // 原版 wheel 分支：`i.state !== Ni.STATE_STAND && (...)` + `ss: READY`
     if (!host.fpc.isAiming) return;
+    // 摆位态下原版 inHand 子控制组**没有** wheel 绑定 ⇒ 力度/仰角都不该动
+    if (host.isPlacing?.() === true) {
+      ev.preventDefault();
+      return;
+    }
     ev.preventDefault();
     const delta = normalizeWheelDelta(ev.deltaY, ev.deltaMode);
     if (ev.altKey || ev.metaKey) {
@@ -413,6 +491,7 @@ export function installFpcInput(options: FpcInputOptions): FpcInputHandle {
         verticalSpin: Number(f.verticalSpin.toFixed(4)),
         isMyTurn: host.isMyTurn(),
         canShoot: f.canSubmitShot(host.isMyTurn()),
+        placing: host.isPlacing?.() === true,
       };
     },
     dispose(): void {

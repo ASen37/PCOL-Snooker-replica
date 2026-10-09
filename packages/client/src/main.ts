@@ -25,6 +25,7 @@
 import { GView } from './view/gview.js';
 import { GameHud } from './view/hud.js';
 import { installFpcInput, type FpcInputHandle } from './view/fpcInput.js';
+import { createPlaceBallView, type PlaceBallHandle } from './view/placeBallView.js';
 import { NetClient } from './net/connection.js';
 
 /** WebSocket 地址：同源（生产由服务端托管）或 Vite 代理（开发） */
@@ -109,18 +110,44 @@ async function main(): Promise<void> {
 
   // ---- 第一步：渲染 + M4a 玩法装配 ----
   let input: FpcInputHandle | null = null;
+  /** 母球摆位交互层（`P` / `Shift+P`；见 view/placeBallView.ts） */
+  let placeBall: PlaceBallHandle | null = null;
   try {
     await view.launch({
       onProgress: setProgress,
-      onFrame: (state) => hud.update(state),
+      /*
+       * 每帧：HUD → 摆位预览。
+       *
+       * ⚠️ 摆位预览必须**每帧**重算（相机一动，鼠标指着的台面点就变了），
+       *    所以挂在这里而不是只在 `pointermove` 里算。`placeBall` 还没装配时
+       *    这一行是空操作（闭包读的是外层 `let`）。
+       */
+      onFrame: (state) => {
+        hud.update({ ...state, placing: placeBall?.active ?? false });
+        placeBall?.update();
+      },
     });
     hideBoot();
     console.info('[pcol] 场景加载完成，网格数 =', view.meshNames.length, view.meshNames);
 
-    // ---- 第二步：FPC 输入层（原版键表）----
+    // ---- 第二步：FPC 输入层（原版键表）+ 母球摆位交互 ----
     const fpc = view.firstPersonController;
     const match = view.localMatch;
-    if (fpc && match) {
+    const scene = view.babylonScene;
+    if (fpc && match && scene) {
+      // 摆位层：鼠标射线 → 预览球 → 左键放下（原版 inHand 子控制组的等价物）
+      placeBall = createPlaceBallView({
+        scene,
+        canvas,
+        match,
+        fpc,
+        onMessage: (text, kind) => view.setMessage(text, kind),
+        isFpcCamera: () => view.cameraMode === 'fpc',
+      });
+      // 让 HUD/探针能看到「是否在摆位态」（GView 自己不持有摆位层）
+      const placeHandle = placeBall;
+      view.setPlacingSource(() => placeHandle.active);
+
       input = installFpcInput({
         pointerTarget: canvas,
         host: {
@@ -133,12 +160,13 @@ async function main(): Promise<void> {
             return res;
           },
           onHelp: () => hud.toggleHelp(),
-          onPlaceBall: () => {
-            view.setMessage(
-              '手中球摆位交互尚未实现（M4b）：本轮只会自动把母球放回 D 区',
-              'info',
-            );
+          // `P` = 手中球摆位（原版）；`Shift+P` = 摆球编辑器（本工程新增的调试入口）
+          onPlaceBall: (shift) => {
+            if (shift) placeHandle.toggleEditor();
+            else placeHandle.toggleInHand();
           },
+          onCancel: () => placeHandle.cancel(),
+          isPlacing: () => placeHandle.active,
         },
       });
       canvas.focus?.();
@@ -147,7 +175,7 @@ async function main(): Promise<void> {
     }
 
     // ---- 一杆结束：把判罚结果写到 HUD ----
-    view.setMessage('按 W 蹲下瞄准，滚轮调力度，空格出杆', 'info');
+    view.setMessage('按 W 蹲下瞄准，滚轮调力度，空格出杆；P 摆母球（Shift+P 摆任意球）', 'info');
   } catch (err) {
     const detail = err instanceof Error ? (err.stack ?? err.message) : String(err);
     showError('球桌场景加载失败', detail);
@@ -296,6 +324,46 @@ async function main(): Promise<void> {
         phase: () => view.localMatch?.phase ?? -1,
         /** 局面（比分 / 目标球 / 击球方） */
         frame: () => view.localMatch?.frame ?? null,
+        /**
+         * 维度 B 的完整状态（**「只能打一杆」那条链的探针入口**）。
+         *
+         * `hotseat` / `mySeat` / `playerIndex` / `isMyTurn` 四个字段一次给全，
+         * 端到端脚本可以直接把它们贴进报告。
+         */
+        match: () => {
+          const m = view.localMatch;
+          if (!m) return null;
+          return {
+            hotseat: m.hotseat,
+            mySeat: m.mySeat,
+            playerIndex: m.playerIndex,
+            isMyTurn: m.isMyTurn,
+            inHand: m.inHand,
+            inHandLevel: m.inHandLevel,
+            phase: m.phase,
+            shotCount: m.shotCount,
+          };
+        },
+        /** 母球摆位态的完整快照（预览位置 / 合法性 / 被拒原因） */
+        placeBallState: () => placeBall?.state() ?? null,
+        /** D 区与台面几何（探针算目标点用；就是 placeBall.ts 推导出来的那一份） */
+        placeBallRegion: () => placeBall?.validRegion ?? null,
+        /** 世界坐标 → 画布 CSS 坐标（端到端脚本用真实鼠标点某个世界点） */
+        worldToScreen: (x: number, y: number, z: number) =>
+          placeBall?.worldToScreen(x, y, z) ?? null,
+        /** 画布 CSS 坐标 → 台面落点（自检「投影 ↔ 反投影」是否一致） */
+        pickTable: (screenX: number, screenY: number) => placeBall?.pickTable(screenX, screenY) ?? null,
+        /** 直接切换摆位态（探针用；正常玩法请用真实按键 P / Shift+P / Esc） */
+        placeBallToggle: (mode: 'in-hand' | 'editor') => {
+          if (!placeBall) return false;
+          if (mode === 'editor') placeBall.toggleEditor();
+          else placeBall.toggleInHand();
+          return placeBall.active;
+        },
+        /** 直接退出摆位态 */
+        placeBallCancel: () => placeBall?.cancel(),
+        /** 直接设置母球手中球等级（0/1/2；造「台面任意位置」那一档用） */
+        setInHandLevel: (level: 0 | 1 | 2) => view.localMatch?.setInHandLevel(level),
         /** HUD 状态 */
         hudState: () => view.hudState(),
         /**

@@ -50,9 +50,60 @@
  * | 判罚（`evaluateJump` + `adjudicateShot`） | ✅ 完整 |
  * | 局面推进（`advanceFrame`：比分/续杆/换边/清彩/局终） | ✅ 完整 |
  * | 彩球重摆落点（`RespotOrder.target`） | ✅ 用 `advanceFrame` 给的落点直接摆 |
- * | 母球手中球（`P` 键摆位交互） | ⚠️ **降级**：只把母球自动放回 D 区初始点并在 HUD 标注，不做「点桌面选位置」那条交互 |
+ * | 母球手中球（`P` 键摆位交互） | ✅ **本轮实现**：纯校验在 `view/placeBall.ts`，交互在 `view/placeBallView.ts`，写回物理在本文件的 `placeCueBall()` |
  * | 自由球提名 / 犯规后选择权（A1–A4） | ❌ 未实现，接口已按 docs/10 §7.1 预留（`DecisionState`） |
  * | 关键帧 `Trace` 产出与回放 | ❌ 未实现（M4b），`GView.applyFrame()` 会抛「未实现」 |
+ *
+ * ## 🔴 维度 B（回合）的两种模式：**本地热座** vs **固定座位**
+ *
+ * ### 原版事实（回包核实）
+ *
+ * 原版单机有两种玩法，**玩家与轮次的对应关系不一样**：
+ *
+ * ```js
+ * // Model.asyncLaunch（@73956）—— 单机只建「自己」这一位玩家（practice）或「自己 + AI」
+ * s.push(new GPlayer(p.getLocalUserInfo(), PLAYER_TYPE_USER));
+ * const n = te.getSelectedAIInfo();
+ * n && s.push(new GPlayer(n, PLAYER_TYPE_AI));
+ *
+ * // Game.enter（@164118）—— 每个 USER 座位都 reset 同一个本地 FPC
+ * case PLAYER_TYPE_USER: this._fpc.reset(this._gView, this._simulator, this._model, s, …), i.push(this._fpc)
+ *
+ * // 主控制组 `_onModelResponseHandler`（@127996）——「轮到谁」的判据
+ * let e = t.getContext("playerIndex") === this._fpc.gPlayerIndex;       // ← isMyTurn 的等价物
+ * this._shortcutsBar.allowAim(e).allowPickUp(e && i > 0)
+ *
+ * // 子控制组切换（@168090）—— 只有「轮到本人 且 inHand === 2」才自动进摆位
+ * a === n.gPlayerIndex && 2 === l ? this._activateSubControl("inHand") : this._activateSubControl("gaming")
+ * ```
+ *
+ * - **practice**：`_players` 只有 1 位（USER），`playerIndex` 恒为 0 ⇒ 本地玩家**永远**能打
+ *   ——这就是「谁在台上，本地就操控谁」的最简形态；
+ * - **single（vs AI）**：`playerIndex` 在 0/1 之间换，`gPlayerIndex === 0` 的那个控制器才被
+ *   `activate()`，轮到 AI 时本地玩家**不能**出杆（`allowAim(false)`）。
+ *
+ * ### 本工程的两档
+ *
+ * | 模式 | `isMyTurn` | 用途 |
+ * |---|---|---|
+ * | **本地热座**（`hotseat: true`，**当前单机的默认值**） | **恒为真** | 两个人共用一台机器轮流打：`playerIndex` 变成谁，本地就操控谁（相机/FPC 不变，因为就是同一台机器）。等价于原版 practice 的语义，只是把它推广到「所有座位都是本地人」 |
+ * | **固定座位**（`hotseat: false`） | `frame.playerIndex === mySeat` | **M4b 联机必须走这条**：`mySeat` 由服务端下发，只有一个座位是自己的 |
+ *
+ * ⚠️ 两种模式**必须分开**（任务书要求）：把 `mySeat` 无条件跟着 `playerIndex` 走，
+ *    联机时就会「把对手的杆也替人家打了」——那是灾难性的作弊/串号。
+ *
+ * > 「热座」这个做法在参考插件里也有（`reference/pcol-snooker-enhancements/extension.js`
+ * > 的 `syncHotseat()`：把本地 FPC 的 `_gPlayerIndex` 改成当前 `playerIndex`，
+ * > 并把 `_playerCtls` 收敛成只剩本地 FPC）。本实现的开关与它同义，
+ * > 但写在 `LocalMatch` 这一层（不 patch 内部字段），且**默认只对单机开启**。
+ *
+ * ## 🔴 母球手中球的 `inHand` 三态（逐字对齐原版，细节见 `view/placeBall.ts` 文件头）
+ *
+ * | 取值 | 含义 | 本工程的来源 |
+ * |---|---|---|
+ * | `0` | 不在手中 | `advanceFrame().inHand === false` |
+ * | `2` | 在手中 + **仅 D 区** | `advanceFrame().inHand === true`（开球 / 母球落袋；原版 `ctx.inHand = result.requiresInHand ? 2 : 0`） |
+ * | `1` | 在手中（台面任意位置） | 放好一次之后自动降档——逐字复刻原版 `_onRespotCueballResponse` 的 `inHand > 1 && (inHand = 1)` |
  */
 import {
   adaptBalls,
@@ -150,13 +201,33 @@ export interface LocalMatchOptions {
   mesh: CollisionMeshJson;
   /** 22 个球的渲染 actor（下标与 `World.balls` 一一对应） */
   actors: readonly BallActor[];
-  /** 我的座位（单机恒为 0；联机由服务端下发） */
+  /** 我的座位（**固定座位模式**下由服务端下发；单机默认 0） */
   mySeat?: number;
+  /**
+   * **本地热座**开关（默认 `true` = 单机）。
+   *
+   * `true`：谁轮到现在，本地就操控谁（`isMyTurn` 恒为真）——两个人共用一台机器轮流打。
+   * `false`：只有 `playerIndex === mySeat` 时才轮到自己——**M4b 联机必须走这条**。
+   * 语义出处与两档的区别见文件头。
+   */
+  hotseat?: boolean;
   /** 球位数据（默认 `BALL_SET`；测试可换成自定义球位） */
   ballSet?: readonly number[];
   /** 每次「一杆结束」的回调（HUD/日志用） */
   onShotFinished?: (record: ShotRecord) => void;
 }
+
+/** 母球手中球等级（与原版 `_gContext.inHand` 的三态一一对应） */
+export const InHandLevel = {
+  /** 0：不在手中——不可移动 */
+  NONE: 0,
+  /** 1：在手中——台面任意合法位置 */
+  ANYWHERE: 1,
+  /** 2：在手中 + 限定区域——开球 / 母球落袋，只能放 D 区 */
+  D_AREA: 2,
+} as const;
+
+export type InHandLevelValue = (typeof InHandLevel)[keyof typeof InHandLevel];
 
 /**
  * 本地权威对局。
@@ -170,6 +241,7 @@ export class LocalMatch {
 
   private readonly _actors: readonly BallActor[];
   private readonly _mySeat: number;
+  private readonly _hotseat: boolean;
   private readonly _onShotFinished: ((record: ShotRecord) => void) | undefined;
 
   private _phase: MatchPhaseValue = MatchPhase.READY;
@@ -180,8 +252,8 @@ export class LocalMatch {
   /** 击球**前**的球组快照（判罚要用「击球前那一刻」的球位，见 `adjudicateShot` 的注释） */
   private _ballsBefore: BallView[] = [];
 
-  /** 本杆是否还需要把母球放回手中球位（`advance.inHand`） */
-  private _pendingInHand = false;
+  /** 母球手中球等级（`InHandLevel`；0 = 不在手中，1 = 台面任意，2 = 仅 D 区） */
+  private _inHand: InHandLevelValue = InHandLevel.NONE;
 
   /** 站立/瞄准切换的自动回站计时（原版 `ts._strokToStandUpDelay = .5`） */
   private _autoStandCountdown = -1;
@@ -192,6 +264,8 @@ export class LocalMatch {
     this.world = createWorld({ mesh: options.mesh, ...(options.ballSet ? { ballSet: options.ballSet } : {}) });
     this._actors = options.actors;
     this._mySeat = options.mySeat ?? 0;
+    // 默认「本地热座」= 单机（两个人共用一台机器）；联机由服务端下发座位时传 false
+    this._hotseat = options.hotseat ?? true;
     this._onShotFinished = options.onShotFinished;
     this._frame = createFrameState();
 
@@ -211,9 +285,40 @@ export class LocalMatch {
     return this._phase;
   }
 
-  /** 是否轮到本人（维度 B 的**本地权威**版本；联机时改由服务端下发） */
+  /**
+   * 是否轮到本人。
+   *
+   * ## 🔴 两种模式（这正是「只能打一杆」那个 bug 的根因所在）
+   *
+   * | 模式 | 判据 |
+   * |---|---|
+   * | **本地热座**（`hotseat === true`） | **恒为真**——谁在台上，本地就操控谁 |
+   * | **固定座位**（`hotseat === false`） | `frame.playerIndex === mySeat` |
+   *
+   * 原版 `_onModelResponseHandler` 的等价物是 `playerIndex === fpc.gPlayerIndex`；
+   * 单机 practice 里玩家只有一位（`playerIndex` 恒为 0），所以那条判据在单机下
+   * **永远成立**——热座模式就是把这个语义推广到「所有座位都在本机」。
+   *
+   * ⚠️ **绝不能**写成「`mySeat` 无条件跟着 `playerIndex` 走」：M4b 联机时
+   *    `mySeat` 是服务端给的固定座位，跟着走就等于替对手出杆。
+   */
   get isMyTurn(): boolean {
-    return this._frame.playerIndex === this._mySeat;
+    return this._hotseat || this._frame.playerIndex === this._mySeat;
+  }
+
+  /** 是否处于「本地热座」模式（单机默认） */
+  get hotseat(): boolean {
+    return this._hotseat;
+  }
+
+  /** 固定座位模式下「我」的座位号（热座模式下无意义，HUD 仍可用它标注） */
+  get mySeat(): number {
+    return this._mySeat;
+  }
+
+  /** 当前该谁打（0 / 1） */
+  get playerIndex(): number {
+    return this._frame.playerIndex;
   }
 
   /** 当前局面（只读） */
@@ -272,6 +377,8 @@ export class LocalMatch {
 
     this._seq++;
     this._phase = MatchPhase.SIMULATING;
+    // 杆已经出去了，母球不再「在手中」（原版 `checkResult` 里 `t.inHand = 0`）
+    this._inHand = InHandLevel.NONE;
     // 原版出杆后 0.5 s 自动站起来（见 consumeAutoStand 的说明）
     this._autoStandCountdown = 0.5;
     this._autoStandPending = false;
@@ -384,19 +491,26 @@ export class LocalMatch {
       respotNotes.push(order.note);
     }
 
-    // ---- 母球手中球（降级实现：自动放回 D 区初始点，见文件头的边界表） ----
-    this._pendingInHand = advance.inHand;
+    // ---- 母球手中球：进入 `inHand = 2`（仅 D 区），**由玩家自己点台面摆位** ----
+    //
+    // 原版出处：
+    //  - `SnookerRules.checkResult`（@279868）：`t.inHand = 0`，母球不在台面上时改成 `2`；
+    //  - 插件宿主的口径（`reference/.../extension.js` @1409）：`ctx.inHand = result.requiresInHand ? 2 : 0`；
+    //  - `_onRespotCueballResponse`（@75386）：放好一次之后 `inHand > 1 ⇒ inHand = 1`。
+    //
+    // ⚠️ 安全网（**保留**）：母球真的落袋时它在物理世界里是 `active = false`，
+    //    此时 `cueBallState()` 返回 null —— 瞄准、球杆、出杆全都拿不到锚点。
+    //    为了「绝不会卡死在没有母球的局面」，这里先把母球放回 D 区开球点，
+    //    但**保留 `inHand = 2`**，玩家可以再用 `P` 把它摆到 D 区里任何地方。
+    this._inHand = advance.inHand ? InHandLevel.D_AREA : InHandLevel.NONE;
     if (advance.inHand) {
       const cue = this.world.cueBall;
       const spawn = parseBallSet(BALL_SET)[0];
-      if (cue && spawn) {
-        this.world.placeBall(
-          cue,
-          spawn.x,
-          PLAY_AREA.position.y + cue.radius,
-          spawn.z,
-        );
-        respotNotes.push('母球手中球：本轮降级为自动放回 D 区初始点（P 键摆位交互未实现）');
+      if (cue && spawn && !cue.active) {
+        this.world.placeBall(cue, spawn.x, PLAY_AREA.position.y + cue.radius, spawn.z);
+        respotNotes.push('母球手中球：先自动放回 D 区开球点（按 P 可在 D 区内自由摆位）');
+      } else if (cue && spawn) {
+        respotNotes.push('母球手中球：按 P 在 D 区内摆放母球');
       }
     }
 
@@ -571,9 +685,80 @@ export class LocalMatch {
     return this._frame.ballOn;
   }
 
-  /** 是否处于「母球手中球」 */
+  /** 母球手中球等级（0 / 1 / 2；语义见文件头与 `view/placeBall.ts`） */
+  get inHandLevel(): InHandLevelValue {
+    return this._inHand;
+  }
+
+  /** 是否处于「母球手中球」（等级 > 0，即可以摆位） */
   get inHand(): boolean {
-    return this._frame.requiresInHand || this._pendingInHand;
+    return this._inHand > 0;
+  }
+
+  /**
+   * 直接设置手中球等级（**仅供探针/测试**；正常流程由 `finishShot()` 与 `placeCueBall()` 维护）。
+   *
+   * 存在的理由：`advanceFrame` 只给布尔（`requiresInHand`），而「台面任意位置」
+   * 那一档（等级 1）在正常流程里只在「已经放好一次」之后出现——
+   * 端到端验收需要一个能直接造出等级 1 的入口。
+   */
+  setInHandLevel(level: InHandLevelValue): void {
+    this._inHand = level;
+  }
+
+  // ------------------------------------------------------------ 手中球摆位
+
+  /**
+   * 把母球放到 `(x, z)`（**写回物理世界 + 同步渲染网格**）。
+   *
+   * ## 校验在哪
+   *
+   * **合法性判定不在这里**：`view/placeBall.ts` 的 `validatePlacement()` 是纯函数
+   * （台面内 / 不重叠 / `inHand===2` 时在 D 区内），由调用方先跑一遍再把结果拿给用户看。
+   * 本方法只负责「状态 + 写物理」，并在写之前**再查一次手中球等级**（纵深防御：
+   * 状态不符就拒绝，绝不静默接受）。
+   *
+   * ## 逐字对齐的原版行为
+   *
+   * ```js
+   * // Model._onRespotCueballResponse（@75386）
+   * t.respotIndexXYZ(0,e,i,s);            // 摆球（i = spotY = 台面 + 半径）
+   * this._gContext.inHand > 1 && (this._gContext.inHand = 1);   // 放完降档
+   * ```
+   *
+   * @returns 是否真的写进去了
+   */
+  placeCueBall(x: number, z: number): boolean {
+    return this.placeBallAtIndex(0, x, z);
+  }
+
+  /**
+   * 把**任意一颗球**放到 `(x, z)`（摆球编辑器用；母球走 `placeCueBall()`）。
+   *
+   * ⚠️ 除母球外的球不检查手中球等级（原版没有「摆任意球」这个功能，
+   *    这是参考插件 `PCOLPractice` 的自由摆球思路，见
+   *    `reference/pcol-snooker-enhancements/extension.js` 的 `placeSelectedBall()`），
+   *    但仍然要求这一杆已经结束（`phase === READY`）。
+   */
+  placeBallAtIndex(index: number, x: number, z: number): boolean {
+    if (this._phase !== MatchPhase.READY) return false;
+    const ball = this.world.balls[index];
+    if (!ball) return false;
+    if (ball.number === 0 && this._inHand <= 0) return false;
+    if (!Number.isFinite(x) || !Number.isFinite(z)) return false;
+
+    this.world.placeBall(ball, x, PLAY_AREA.position.y + ball.radius, z);
+    // 放好一次之后把「限定区域」这一层约束降掉（原版 `_onRespotCueballResponse`）
+    if (ball.number === 0 && this._inHand > InHandLevel.ANYWHERE) {
+      this._inHand = InHandLevel.ANYWHERE;
+    }
+    this.settleAfterBookkeeping();
+    return true;
+  }
+
+  /** 台面上球心的高度（= 台面 + 半径；与 `sim-core` 的 `createWorld` 同源） */
+  centreY(radius: number): number {
+    return PLAY_AREA.position.y + radius;
   }
 }
 

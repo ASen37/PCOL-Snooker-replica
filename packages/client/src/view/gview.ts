@@ -260,6 +260,20 @@ export class GView {
   }
 
   /**
+   * Babylon 场景（**摆位交互层用**）。
+   *
+   * `view/placeBallView.ts` 要用它做两件原版 `GView` 本来就有的事：
+   * 1. `scene.createPickingRayToRef(...)`（原版 `GView.mouseCameraRay()`）；
+   * 2. `scene.activeCamera`（拾取射线要用的相机）。
+   *
+   * ⚠️ 刻意只加这一个 getter：`GView` 自己**不认识摆位**（那套逻辑与新模块在
+   *    `view/placeBall*.ts`），这样 `gview.ts` 的改动面保持最小。
+   */
+  get babylonScene(): BabylonNS.Scene | null {
+    return this.scene;
+  }
+
+  /**
    * 当前生效的相机（**自检/探针用**）。
    *
    * FPC 模式下是 `fpc-camera`（`TargetCamera`），观察模式下是 `orbit-camera`。
@@ -687,6 +701,54 @@ export class GView {
         elevation: fpc.currentElevation,
         stateRatio: fpc.aimTransition,
         leadingSpace: stroking ? this.stick.leadingSpace : STROKE_ANIM.restLead,
+        /*
+         * ⚠️⚠️ **2026-11：这里**故意**不接线**（`spin` + `balls` 两项都撤了）。
+         *
+         * ## 为什么撤（实测，不是猜）
+         *
+         * 「杆身扫过挡在路上的其它球」这条限制的**检测**已经修对了
+         * （`stickStroke.ts` 的 `cylinderTouches`：`sideDir` 必须是过杆轴的水平法向、
+         * 距离要相对杆头；回归护栏见 `test/stickConstraint.test.ts`）。
+         * 但**让位做不对**，而且不是「差一点」，是**几何上做不到**：
+         *
+         * - 球杆网格的朝向被**死锁为相机视线**（`tools/verify_fpc.py` 要求
+         *   「球杆 +X 与相机 forward 的水平夹角 = 0.000°」，这是硬红线）；
+         * - 于是杆身的**实际朝向 = 瞄准方向**，能动的只有位置，
+         *   而位置只能在「等效杆尖」周围动 `_tipMaxEscape = 0.01575 m`（原版上限，不能超）；
+         * - 阻塞球大多在**母球后方**（杆身从杆尖向后方延伸 1.4657 m），
+         *   而杆身与「母球球心」在同一水平线上、只差 `0.5R + midRadius = 0.0231 m`
+         *   ⇒ 杆身必然从球的上半部穿过去。
+         *
+         * 实测（`_x_scan` 一次性诊断，母球台心、7 个瞄准角 × 7 个距离 × 6 个横向偏移）：
+         * ```
+         * 「不限制会撞」的位形共 98；修好 0 / 没修好 98
+         * 残余间隙分位（负=还穿）：min=-0.0205 p50=+0.0237 max=+0.1638
+         * ```
+         * 也就是**一个都没修好**。（`p50` 为正的那些是「球心离杆轴本来就 > 0.03625」，
+         * 本来就不算穿。）
+         *
+         * ## 接上会怎样
+         *
+         * 那个 0.0157 m 的让位量**沿竖直方向**加在杆尖上（实测 `shift.y = +0.01574`）：
+         * 杆尖从 0.90625 抬到 0.92199、杆尾抬到 ≈ 1.6 m ——
+         * **杆身仍然穿球，但整根杆看起来被凭空抬了一大截**。
+         * 也就是说：接上 = 「穿模照旧 + 姿势变怪」，纯亏。
+         *
+         * ## 结论
+         *
+         * 按任务书的**兜底**处理：**检测的两个数学修正 + 单测保留，接线撤掉**，
+         * 宁可回到「球会穿模」的现状，也不留一个「球杆被莫名抬起 / 扎向台面」的版本。
+         *
+         * 要恢复接线只需把下面两行放回来（`StickPose` 的字段都还在）：
+         * ```ts
+         * spin: fpc.spinTipLocal,
+         * balls: match.world.balls
+         *   .filter((b) => b.number !== 0 && b.active)
+         *   .map((b) => ({ position: b.position, radius: b.radius })),
+         * ```
+         * 前提是先把「让位」做成**能真正落地的自由度**（例如让网格朝向也可以用受限方向，
+         * 但那会动到 0.000° 那条红线，必须先和主人确认）。
+         */
       });
     }
 
@@ -915,6 +977,20 @@ export class GView {
 
   // ------------------------------------------------------------ HUD 状态
 
+  /** 切回正常瞄准态时用（`main.ts` 装配摆位层时注入，见 `setPlacingSource`） */
+  private placingSource: (() => boolean) | undefined;
+
+  /**
+   * 注入「当前是否摆位态」的只读来源。
+   *
+   * 摆位逻辑住在 `view/placeBall*.ts`（由 `main.ts` 装配），`GView` **不持有**它——
+   * 这个回调只是让 `hudState()` 能如实报出 `placing`，从而让 HUD 文案与探针
+   * （`__pcol.api.hudState()`）看到同一份真相。
+   */
+  setPlacingSource(source: (() => boolean) | undefined): void {
+    this.placingSource = source;
+  }
+
   /** 把当前状态打包成 HUD 要的形状（`view/hud.ts` 只读它） */
   hudState(): HudState {
     const fpc = this.fpc;
@@ -934,6 +1010,9 @@ export class GView {
       verticalSpin: fpc?.verticalSpin ?? 0,
       elevationDeg: ((fpc?.currentElevation ?? 0) * 180) / Math.PI,
       isMyTurn,
+      // 本地热座（单机默认）：谁轮到现在，本地就操控谁（见 localMatch.ts 文件头）
+      hotseat: match?.hotseat ?? true,
+      placing: this.placingSource?.() ?? false,
       canShoot:
         (fpc?.canSubmitShot(isMyTurn) ?? false) &&
         phase === MatchPhase.READY &&
@@ -944,7 +1023,7 @@ export class GView {
       scores: [frame?.players[0]?.score ?? 0, frame?.players[1]?.score ?? 0],
       currentBreak: frame?.players[frame.playerIndex]?.break ?? 0,
       playerIndex: frame?.playerIndex ?? 0,
-      mySeat: 0,
+      mySeat: match?.mySeat ?? 0,
       inHand: match?.inHand ?? false,
       message: this.lastMessage,
       messageKind: this.lastMessageKind,

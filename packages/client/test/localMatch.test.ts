@@ -20,6 +20,7 @@ import {
 } from '@pcol/sim-core';
 import meshJson from '../../../assets/config/tiger-club-sno-rgb.json';
 import {
+  InHandLevel,
   LocalMatch,
   MatchPhase,
   rotationVectorToQuaternion,
@@ -279,5 +280,193 @@ describe('落袋 / 出界的球在渲染侧被隐藏（原版 syncBalls 的 isVi
     expect(actors[5].isVisible).toBe(false);
     // 其它球不受影响
     expect(actors[4].isVisible).toBe(true);
+  });
+});
+
+describe('🔴 维度 B：本地热座 vs 固定座位（「只能打一杆」的根因）', () => {
+  /**
+   * 打一杆**必定换手**的开局：母球 (−0.5, 0) 正对 0.3 m 外的一颗红球。
+   *
+   * 为什么不用标准开局：标准开球要从 D 区走 1.96 m 才碰到红球堆，
+   * 这一杆又慢又容易变成「空杆犯规」（会连带触发自由球评估）。
+   * 近距离红球 ⇒ 合法击中红球、不得分 ⇒ 一定换手，而且几百毫秒就停。
+   */
+  const HANDOVER_BALL_SET = [0, -0.5, 0, 1, -0.2, 0];
+
+  function shootUntilReady(match: LocalMatch): number {
+    expect(
+      match.shoot({ aimYaw: 0, aimPitch: 0, power: 0.2, sideSpin: 0, verticalSpin: 0 }),
+    ).toBe(true);
+    let frames = 0;
+    while (match.phase === MatchPhase.SIMULATING && frames < 60 * 60) {
+      match.update(1 / 60);
+      frames++;
+    }
+    expect(match.phase).toBe(MatchPhase.READY);
+    return frames;
+  }
+
+  it('热座模式（默认）：换手后 isMyTurn 仍为真，本地继续操控当前该打的人', () => {
+    const actors = makeActors(2);
+    const match = new LocalMatch({ mesh: MESH, actors, ballSet: HANDOVER_BALL_SET });
+    expect(match.hotseat).toBe(true);
+    expect(match.isMyTurn).toBe(true);
+    expect(match.frame.playerIndex).toBe(0);
+
+    shootUntilReady(match);
+
+    // 确实换了手（不得分 ⇒ 换边）
+    expect(match.frame.playerIndex).toBe(1);
+    expect(match.lastShot?.judge.foulCode).toBe(0);
+    // 🔴 这就是「只能打一杆」的修复点：热座下仍然轮得到本地玩家
+    expect(match.isMyTurn).toBe(true);
+  });
+
+  it('固定座位模式（联机形态）：换手后 isMyTurn 为假，直到轮回自己的座位', () => {
+    const actors = makeActors(2);
+    const fixed = new LocalMatch({
+      mesh: MESH,
+      actors,
+      ballSet: HANDOVER_BALL_SET,
+      hotseat: false,
+      mySeat: 0,
+    });
+    expect(fixed.hotseat).toBe(false);
+    expect(fixed.mySeat).toBe(0);
+    expect(fixed.isMyTurn).toBe(true);
+
+    shootUntilReady(fixed);
+
+    expect(fixed.frame.playerIndex).toBe(1);
+    expect(fixed.isMyTurn).toBe(false); // 轮到对手 ⇒ 本地不能出杆
+  });
+
+  it('固定座位模式下 mySeat=1 时同理（不是把 mySeat 跟着 playerIndex 走）', () => {
+    const actors = makeActors(2);
+    const seat1 = new LocalMatch({
+      mesh: MESH,
+      actors,
+      ballSet: HANDOVER_BALL_SET,
+      hotseat: false,
+      mySeat: 1,
+    });
+    expect(seat1.isMyTurn).toBe(false); // 开局轮到 P1，P2 还轮不到
+
+    shootUntilReady(seat1);
+    expect(seat1.frame.playerIndex).toBe(1);
+    expect(seat1.isMyTurn).toBe(true); // 换到自己 ⇒ 能打
+  });
+});
+
+describe('母球手中球：inHand 三态与写回物理（原版 0/1/2）', () => {
+  it('不在手中（0）时拒绝摆放，且球位一点不动', () => {
+    const actors = makeActors(BALL_COUNT);
+    const match = new LocalMatch({ mesh: MESH, actors });
+    const cue = match.world.cueBall!;
+    const before = { x: cue.position.x, z: cue.position.z };
+
+    expect(match.inHandLevel).toBe(InHandLevel.NONE);
+    expect(match.inHand).toBe(false);
+    expect(match.placeCueBall(-1.2, 0.1)).toBe(false);
+    expect(cue.position.x).toBe(before.x);
+    expect(cue.position.z).toBe(before.z);
+  });
+
+  it('等级 2 放好一次 ⇒ 自动降档到 1（逐字复刻 _onRespotCueballResponse）', () => {
+    const actors = makeActors(BALL_COUNT);
+    const match = new LocalMatch({ mesh: MESH, actors });
+    match.setInHandLevel(InHandLevel.D_AREA);
+    expect(match.inHand).toBe(true);
+
+    expect(match.placeCueBall(-1.2, 0.1)).toBe(true);
+    const cue = match.world.cueBall!;
+    expect(cue.position.x).toBeCloseTo(-1.2, 12);
+    expect(cue.position.z).toBeCloseTo(0.1, 12);
+    expect(cue.position.y).toBeCloseTo(0.88 + cue.radius, 12);
+    expect(cue.active).toBe(true);
+    expect(match.inHandLevel).toBe(InHandLevel.ANYWHERE);
+
+    // 渲染侧同步（`maxMeshPhysicsDelta` 必须回到 0）
+    expect(match.maxMeshPhysicsDelta()).toBe(0);
+    expect(actors[0].position.x).toBeCloseTo(-1.2, 12);
+
+    // 等级 1 = 台面任意位置（比原版宽松的那一档，见 localMatch 文件头）
+    expect(match.placeCueBall(0.8, 0.3)).toBe(true);
+    expect(cue.position.x).toBeCloseTo(0.8, 12);
+    expect(match.maxMeshPhysicsDelta()).toBe(0);
+  });
+
+  it('模拟中（SIMULATING）拒绝摆位', () => {
+    const actors = makeActors(BALL_COUNT);
+    const match = new LocalMatch({ mesh: MESH, actors });
+    match.setInHandLevel(InHandLevel.D_AREA);
+    expect(
+      match.shoot({ aimYaw: 0, aimPitch: 0, power: 0.2, sideSpin: 0, verticalSpin: 0 }),
+    ).toBe(true);
+    expect(match.placeCueBall(-1.2, 0)).toBe(false);
+  });
+
+  it('摆球编辑器：非母球的球不需要「在手中」，但同样要等这一杆结束', () => {
+    const actors = makeActors(BALL_COUNT);
+    const match = new LocalMatch({ mesh: MESH, actors });
+    const red = match.world.balls[1];
+    expect(red.number).toBe(1);
+
+    expect(match.placeBallAtIndex(1, 0.4, 0.2)).toBe(true);
+    expect(red.position.x).toBeCloseTo(0.4, 12);
+    expect(red.position.z).toBeCloseTo(0.2, 12);
+    expect(match.maxMeshPhysicsDelta()).toBe(0);
+    // 母球仍然拒绝（它没有在手中）
+    expect(match.placeCueBall(-1.2, 0)).toBe(false);
+  });
+
+  it('出杆会把母球从「手中」清掉（原版 checkResult 的 t.inHand = 0）', () => {
+    const actors = makeActors(BALL_COUNT);
+    const match = new LocalMatch({ mesh: MESH, actors });
+    match.setInHandLevel(InHandLevel.D_AREA);
+    expect(match.inHand).toBe(true);
+    match.shoot({ aimYaw: 0, aimPitch: 0, power: 0.05, sideSpin: 0, verticalSpin: 0 });
+    expect(match.inHand).toBe(false);
+  });
+
+  it('🔴 母球真的落袋 ⇒ 本杆结束自动进入 inHand = 2，且母球被放回台面（不会卡死）', () => {
+    /*
+     * 这一条盯的是「advanceFrame 的布尔 inHand → 本工程的 0/1/2 等级」这条链：
+     * `finishShot()` 里 `_inHand = advance.inHand ? 2 : 0`，并且把落袋后
+     * `active = false` 的母球放回 D 区开球点（安全网）——否则 `cueBallState()`
+     * 会返回 null，瞄准/球杆/出杆全都拿不到锚点。
+     *
+     * 球位：母球 (0, 0.5) 正对南中袋直推（`aimYaw = −π/2`）——
+     * 这是 `packages/sim-core/test/physics/offTable.test.ts` 里已经钉死的
+     * 「中袋直推必定落袋」位形，不是自己猜的。
+     */
+    const actors = makeActors(2);
+    const match = new LocalMatch({ mesh: MESH, actors, ballSet: [0, 0, 0.5, 1, -0.9, -0.5] });
+    const cue = match.world.cueBall;
+
+    expect(
+      match.shoot({ aimYaw: -Math.PI / 2, aimPitch: 0, power: 0.5, sideSpin: 0, verticalSpin: 0 }),
+    ).toBe(true);
+    let frames = 0;
+    while (match.phase === MatchPhase.SIMULATING && frames < 60 * 60) {
+      match.update(1 / 60);
+      frames++;
+    }
+    expect(match.phase).toBe(MatchPhase.READY);
+
+    // 母球进袋
+    expect(match.lastShot?.pottedIndices).toContain(0);
+    // 进入「手中球 + 仅 D 区」那一档
+    expect(match.inHandLevel).toBe(InHandLevel.D_AREA);
+    expect(match.inHand).toBe(true);
+    // 安全网：母球仍然在台面上（被放回 D 区开球点），不会出现「没有母球」的死局
+    expect(cue.active).toBe(true);
+    expect(match.cueBallState()).not.toBeNull();
+    expect(match.maxMeshPhysicsDelta()).toBe(0);
+
+    // 而且可以把它摆到 D 区里任意合法位置
+    expect(match.placeCueBall(-1.2, 0.12)).toBe(true);
+    expect(cue.position.x).toBeCloseTo(-1.2, 12);
+    expect(match.inHandLevel).toBe(InHandLevel.ANYWHERE);
   });
 });

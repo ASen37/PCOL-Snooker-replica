@@ -94,6 +94,16 @@ export interface HudState {
   readonly elevationDeg: number;
   /** 维度 B：是否轮到本人 */
   readonly isMyTurn: boolean;
+  /**
+   * 维度 B 的**模式**：`true` = 本地热座（谁轮到现在，本地就操控谁）。
+   *
+   * `TURN` 那一行的文案由它决定：
+   * - 热座：`轮到 P2（本地热座）`——绝不能显示 `WAITING`，那会让主人以为卡住了；
+   * - 固定座位（联机）：`YOURS (P1)` / `WAITING (P2)`。
+   */
+  readonly hotseat: boolean;
+  /** 是否正处在母球摆位态（`P`）或摆球编辑态（`Shift+P`） */
+  readonly placing: boolean;
   /** 是否可以出杆（= AIM && MY_TURN && READY） */
   readonly canShoot: boolean;
   /** 对局阶段 */
@@ -155,7 +165,8 @@ export const HELP_SECTIONS: readonly { title: string; rows: readonly ShortcutSpe
     rows: [
       { key: 'W / ↑', label: 'AIM' },
       { key: 'X', label: 'CROUCH (HOLD)' },
-      { key: 'P', label: 'PLACE BALL' },
+      { key: 'P', label: 'PLACE BALL（摆位态下点台面放下，Esc 取消）' },
+      { key: 'Shift + P', label: 'BALL EDITOR 摆任意一颗球（本工程新增的调试入口）' },
       { key: 'A / ←  D / →', label: 'WALK AROUND THE TABLE' },
     ],
   },
@@ -344,19 +355,38 @@ export class GameHud {
     this.aimGroup.classList.toggle('hidden', !aiming);
 
     // ---- 状态 ----
-    this.stateText.textContent = aiming
-      ? state.squatted
-        ? 'AIM (CROUCHING)'
-        : 'AIM'
-      : state.squatted
-        ? 'STAND (CROUCHING)'
-        : 'STAND';
+    //
+    // ⚠️ `PLACING` 必须在最前面：摆位态下 FPC 已经被强制站直（原版 `gotoState0()`），
+    //    继续显示 `STAND` 会让人以为「按 P 没反应」。
+    this.stateText.textContent = state.placing
+      ? 'PLACING BALL'
+      : aiming
+        ? state.squatted
+          ? 'AIM (CROUCHING)'
+          : 'AIM'
+        : state.squatted
+          ? 'STAND (CROUCHING)'
+          : 'STAND';
     this.stateText.classList.toggle('ok', state.canShoot);
-    this.turnText.textContent = state.isMyTurn
-      ? state.phase === 0
-        ? `YOURS (P${state.playerIndex + 1})`
-        : 'YOURS — BALLS ROLLING'
-      : `WAITING (P${state.playerIndex + 1})`;
+
+    /*
+     * ---- TURN：说清「现在轮到谁」 ----
+     *
+     * 🔴 热座模式下**绝不显示 WAITING**：单机就是「谁在台上，本地就操控谁」，
+     *    显示 WAITING 会让主人以为卡住了（这就是问题 1 的表象）。
+     */
+    if (state.hotseat) {
+      this.turnText.textContent =
+        state.phase === 0
+          ? `轮到 P${state.playerIndex + 1}（本地热座）`
+          : `P${state.playerIndex + 1} 击球中（本地热座）`;
+    } else {
+      this.turnText.textContent = state.isMyTurn
+        ? state.phase === 0
+          ? `YOURS (P${state.playerIndex + 1})`
+          : 'YOURS — BALLS ROLLING'
+        : `WAITING (P${state.playerIndex + 1})`;
+    }
     this.turnText.classList.toggle('ok', state.isMyTurn);
     this.ballOnText.textContent = `${state.ballOnText}${state.inHand ? ' · IN HAND' : ''}`;
     this.elevationText.textContent = `${state.elevationDeg.toFixed(1)}°`;
@@ -392,9 +422,11 @@ export class GameHud {
 
   private playerChip(index: number, state: HudState): HTMLElement {
     const chip = el('div', 'player');
+    // 热座模式下「(YOU)」跟着**当前该打的人**走（同一台机器，谁上桌谁就是「你」）
+    const isMe = state.hotseat ? index === state.playerIndex : index === state.mySeat;
     chip.classList.toggle('active', index === state.playerIndex);
-    chip.classList.toggle('me', index === state.mySeat);
-    chip.appendChild(el('span', 'name', `P${index + 1}${index === state.mySeat ? ' (YOU)' : ''}`));
+    chip.classList.toggle('me', isMe);
+    chip.appendChild(el('span', 'name', `P${index + 1}${isMe ? ' (YOU)' : ''}`));
     chip.appendChild(el('span', 'pts', String(state.scores[index] ?? 0)));
     return chip;
   }
