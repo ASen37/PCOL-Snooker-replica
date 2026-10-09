@@ -127,7 +127,13 @@ export interface StickOptions {
 
 /** 球杆位姿（一帧内的全部输入） */
 export interface StickPose {
-  /** 母球球心（世界坐标） */
+  /**
+   * 母球球心（世界坐标）。
+   *
+   * ⚠️ **出杆动画期间（`beginStroke()` 之后、`resetStroke()` 之前）本字段会被忽略**，
+   *    改用「出杆瞬间锁存的那颗球的球心」——理由见 `loadStick()` 里 `lockedCue`
+   *    的大段注释（主人报的「出杆后球杆跟着母球走」就是这个）。
+   */
   readonly cue: Vec3Like;
   /** 站立态「人的站位」（绕桌椭圆上的点） */
   readonly body: Vec3Like;
@@ -242,6 +248,47 @@ export async function loadStick(
   mesh.isPickable = false;
 
   let forceVisible = false;
+  /*
+   * ---- 出杆后锁存的「几何基准」母球球心（`null` = 没锁，用每帧传进来的活母球）----
+   *
+   * 🔴 修的就是主人报的这条：「出杆后球杆还会向前跟随母球移动一段距离」。
+   *
+   * ### 原来的链路（谁把活母球喂给了谁）
+   *
+   * ```
+   * gview.tick()   : const cue = match.cueBallState()      // ① 活母球：物理每帧在推它
+   * gview.tickAim(): this.stick.render({ cue, … })         // ② 同一个活母球塞进 pose
+   * 本文件 render() : const aimX = pose.cue.x + fx * back  // ③ 杆头 = 母球 + 常数
+   * ```
+   *
+   * `back = leadingSpace − (ballRadius + tipRadius)`，静止时 `leadingSpace = −0.015`
+   * ⇒ `back = −0.04625`。所以**瞄准态**（球不动）算出来的杆位是正确的；
+   * 可一旦母球被击走，③ 就是个「杆头跟着母球平移」的公式——球走 1 m，杆走 1 m。
+   *
+   * 逐帧取证（`tools/stick_follow_probe.py`，页面内 rAF 逐帧记
+   * 球杆世界矩阵平移 与 母球球心）：修复前连读 7 个帧对里
+   * `Δ杆sx == Δ母球cx` **逐位相同**（`dx = sx − cx` 恒为 −0.04625），
+   * 那 7 帧球杆跟着母球走了 1.45 m，而球杆自己的送杆动画总位移只有 0.1275 m。
+   *
+   * ### 修法：锁存几何基准
+   *
+   * `beginStroke()` 把**出杆瞬间**的母球球心记下来（那一刻物理还没发杆，球还在原地），
+   * `render()` 一律用它；直到 `resetStroke()` 才解锁。
+   *
+   * ⚠️ 锁存必须发生在**本文件内部**：`StickPose.cue` 是 `gview.tickAim()` 每帧
+   *    现构造的，`render(pose)` 是唯一的收口点，在这里换掉基准就不用动 `gview.ts`。
+   *
+   * ⚠️ 解锁时机与 `gview.ts` 的调用点配合得上：
+   *    `if (fpc.isAiming && !this.wasAiming) this.stick?.resetStroke();`
+   *    出杆后 FPC 会先自动起身（`isAiming` 变 false），玩家再进瞄准时就是
+   *    「false → true」的上升沿 ⇒ `resetStroke()` 被调用 ⇒ 锁存解除，
+   *    杆头重新跟着（已经静止的）活母球走。
+   *
+   * 行为对齐原版：`Ei.updateAnimation` 里同样写
+   * `position = kissPoint + kissDir·leadingSpace`，而那个 `kissPoint` 是
+   * `$i.launch()` 时 `_kissPoint.copy(...)` **锁存**下来的，出杆后不再跟球。
+   */
+  let lockedCue: Vec3Like | null = null;
   const tipMotion = new TipMotion();
   const standHeight = options.standHeight ?? STROKE_ANIM.standHeight;
   const ballRadius = getParams().ball.radius;
@@ -265,10 +312,14 @@ export async function loadStick(
       const fy = -se;
       const fz = az * ce;
       // `position = kissPoint + kissDir · leadingSpace`，kissPoint ≈ 球心 − (R + tipR)·dir
+      //
+      // ⚠️ 出杆动画期间用**锁存**的球心（`lockedCue`），不是 `pose.cue`（活母球）：
+      //    否则母球一被击走，这个 `aimX` 就跟着它平移（见 `lockedCue` 的注释）。
+      const base = lockedCue ?? pose.cue;
       const back = pose.leadingSpace - (ballRadius + tipRadius);
-      const aimX = pose.cue.x + fx * back;
-      const aimY = pose.cue.y + fy * back;
-      const aimZ = pose.cue.z + fz * back;
+      const aimX = base.x + fx * back;
+      const aimY = base.y + fy * back;
+      const aimZ = base.z + fz * back;
       const aimRotY = -pose.aimYaw;
       const aimRotZ = -pose.elevation;
 
@@ -311,10 +362,31 @@ export async function loadStick(
     },
 
     beginStroke(spec: StrokeSpec, cue: Vec3Like): number {
+      /*
+       * 锁存几何基准（此刻物理还没发杆，`cue` 就是静止的母球球心）。
+       *
+       * 用副本而不是引用：`gview.tick()` 里的 `cue` 是
+       * `match.cueBallState()` 每帧新建的对象，但锁存成引用仍然是坏习惯
+       * ——万一将来换成复用同一个 Vec3，这里就会跟着变。
+       */
+      lockedCue = { x: cue.x, y: cue.y, z: cue.z };
       return tipMotion.launch(spec, cue);
     },
 
     advanceStroke(dt: number, cue: Vec3Like, cueRadius: number): boolean {
+      /*
+       * ⚠️ 这里**照旧传活母球**（刻意不锁存），不是漏改：
+       *
+       * `TipMotion.updateLength` 的**随挥阶段**要用「母球现在离触球点多远」来算
+       * 「杆头不许穿进球」的上限（原版 `raySphere` 那条）。球被推走后上限才放开、
+       * 杆才送得出去——`test/stickStroke.test.ts` 的
+       * 「60 fps + 母球按真实速度离开 → 随挥真的送出去」钉的就是这条。
+       * 若这里也塞锁存的球心，上限恒为 0，**随挥会被完全抑制**（杆头卡在触球点）。
+       *
+       * 位置基准的锁存只发生在 `render()` 里，两者互不干扰：
+       * `advanceStroke` 决定 `leadingSpace`（动画进度，**该动就动**），
+       * `render` 决定这个位移从**哪个锚点**出发（锚点锁死，不被母球拖走）。
+       */
       return tipMotion.advance(dt, cue, cueRadius);
     },
 
@@ -327,6 +399,15 @@ export async function loadStick(
     },
 
     resetStroke(): void {
+      /*
+       * 解除锁存：下一次进瞄准时，杆头又要跟着**活**母球走
+       * （母球可能已经被摆到别处，比如手中球重摆）。
+       *
+       * gview 的调用点是「重新进瞄准」的上升沿
+       * （`if (fpc.isAiming && !this.wasAiming) this.stick?.resetStroke();`），
+       * 所以出杆→自动起身→再按 W 这条路一定会走到这里。
+       */
+      lockedCue = null;
       tipMotion.reset();
     },
 

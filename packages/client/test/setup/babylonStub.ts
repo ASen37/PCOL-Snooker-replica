@@ -18,8 +18,12 @@
  * **只负责让模块求值通过**：
  *
  * - `BaseTexture`：`PcolHdrCubeTexture extends BABYLON.BaseTexture` 需要一个可继承的类；
- * - `Texture.CUBIC_MODE` / `Engine.TEXTUREFORMAT_*` / `Tools.LoadFile`：
- *   模块级或构造函数里会读到的常量/函数。
+ * - `Effect.ShadersStore` / `IncludesShadersStore`：`registerPcolDyIBLShaders()` 会往这两个
+ *   全局表写 GLSL（在 `engine/index.ts` 求值时执行）；
+ * - `MaterialDefines` / `PushMaterial`：`PcolDyIBLMaterial` 的 `extends` 目标；
+ * - `Mesh` / `Vector3` / `Color3` / `Texture` / `StandardMaterial` / `SceneLoader`：
+ *   `view/stick.ts` 的**摆姿算术**要能被测（`test/stick.test.ts` 读
+ *   `mesh.position` 断言「出杆后球杆不被母球拖走」）。
  *
  * **不负责提供任何真实渲染能力**：本工程的 GPU 相关路径（真的创建纹理、
  * 编译着色器、上传 uniform）一律**不写单元测试**，而是靠
@@ -61,18 +65,150 @@ class StubBaseTexture {
   }
 }
 
+/**
+ * `Vector3` / `Color3` 的最小实现（只需要 `x/y/z` 与 `set()`）。
+ *
+ * `view/stick.ts` 会写 `mesh.position.set(...)` / `mesh.rotation.set(...)`，
+ * 单元测试靠读这几个分量断言「球杆摆到哪了」。
+ */
+class StubVector3 {
+  constructor(
+    public x = 0,
+    public y = 0,
+    public z = 0,
+  ) {}
+  set(x: number, y: number, z: number): this {
+    this.x = x;
+    this.y = y;
+    this.z = z;
+    return this;
+  }
+  clone(): StubVector3 {
+    return new StubVector3(this.x, this.y, this.z);
+  }
+}
+
+/**
+ * `Mesh` 的最小实现。
+ *
+ * ⚠️ `view/stick.ts` 用 `m instanceof BABYLON.Mesh` 挑网格，
+ *    所以它必须是**可继承的类**，不能是普通对象。
+ */
+class StubMesh {
+  position = new StubVector3();
+  rotation = new StubVector3();
+  scaling = new StubVector3(1, 1, 1);
+  isVisible = true;
+  isPickable = true;
+  material: unknown = null;
+  name: string;
+
+  constructor(name = 'stub-mesh') {
+    this.name = name;
+  }
+  dispose(): void {
+    /* noop */
+  }
+}
+
+/** `Texture` 的最小实现（能 `new`、能 `dispose`，并带三个被读到的静态常量） */
+class StubTexture {
+  static CUBIC_MODE = 3;
+  static TRILINEAR_SAMPLINGMODE = 3;
+  static BILINEAR_SAMPLINGMODE = 2;
+
+  name = '';
+  url = '';
+  constructor(
+    url = '',
+    public scene: unknown,
+  ) {
+    this.url = url;
+  }
+  dispose(): void {
+    /* noop */
+  }
+}
+
+/** `StandardMaterial` 的最小实现（球杆的降级材质路径会写这几个字段） */
+class StubStandardMaterial {
+  diffuseTexture: unknown = null;
+  specularTexture: unknown = null;
+  specularColor: unknown = null;
+  specularPower = 64;
+  ambientColor: unknown = null;
+  constructor(
+    public name = '',
+    public scene: unknown,
+  ) {}
+  dispose(): void {
+    /* noop */
+  }
+}
+
+/**
+ * `MaterialDefines` / `PushMaterial` 的空壳。
+ *
+ * `engine/materials/PcolDyIBLMaterial.ts` 在**模块求值阶段**只会 `extends` 它们
+ * （类体里的字段初始化与方法体要到 `new` 时才跑），所以空类就够让
+ * `import { PcolDyIBLMaterial } from '../engine/index.js'` 这条链通过。
+ */
+class StubMaterialDefines {
+  constructor(_?: unknown) {}
+}
+class StubPushMaterial {
+  constructor(
+    public name = '',
+    public scene: unknown,
+  ) {}
+  freeze(): void {
+    /* noop */
+  }
+  dispose(): void {
+    /* noop */
+  }
+}
+
 const stub = {
   BaseTexture: StubBaseTexture,
-  Texture: {
-    CUBIC_MODE: 3,
-    TRILINEAR_SAMPLINGMODE: 3,
-    BILINEAR_SAMPLINGMODE: 2,
+  Vector3: StubVector3,
+  Color3: StubVector3,
+  Mesh: StubMesh,
+  Texture: StubTexture,
+  StandardMaterial: StubStandardMaterial,
+  MaterialDefines: StubMaterialDefines,
+  PushMaterial: StubPushMaterial,
+  SceneLoader: {
+    /**
+     * `view/stick.ts` 的 `loadStick()` 会等这个回调。
+     *
+     * 同步回调一个假网格即可——它只用来验证「出杆后球杆锚点锁存」这段**摆姿逻辑**，
+     * 真实的 `.babylon` 解析交给 `tools/smoke_render.py`。
+     */
+    ImportMesh: (
+      _name: string,
+      _rootUrl: string,
+      _filename: string,
+      _scene: unknown,
+      onSuccess: (meshes: unknown[]) => void,
+    ): void => {
+      onSuccess([new StubMesh('stickAlpha')]);
+    },
   },
   Engine: {
     TEXTUREFORMAT_RGBA: 5,
     TEXTUREFORMAT_RGB: 4,
     TEXTURETYPE_FLOAT: 1,
     TEXTURETYPE_UNSIGNED_INT: 0,
+  },
+  /*
+   * `engine/shaders/pcolDyIBL.ts` 的 `registerPcolDyIBLShaders()` 会在
+   * `engine/index.ts` 求值时往这两个全局表里写 GLSL（键名与原版一字不差）。
+   * 只要有两个可写对象即可——真编译着色器是 GPU 路径，不在单测范围内。
+   */
+  Effect: {
+    ShadersStore: Object.create(null) as Record<string, string>,
+    IncludesShadersStore: Object.create(null) as Record<string, string>,
   },
   Tools: {
     LoadFile: (): void => {
