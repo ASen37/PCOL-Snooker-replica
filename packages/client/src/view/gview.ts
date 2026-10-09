@@ -42,7 +42,7 @@ import { COLLISION_MESH_URL, hdrUrl, MAIN_SCENE_URL } from '../assets/manifest.j
 import { BABYLON, createEngine, vec3, type BabylonNS } from '../engine/babylon.js';
 import { PcolLightProbeManager } from '../engine/index.js';
 import { loadScene, splitSceneUrl } from '../engine/sceneLoader.js';
-import { createAimOverlay, type AimOverlay } from './aimOverlay.js';
+import { aimLineRamp, createAimOverlay, type AimOverlay } from './aimOverlay.js';
 import { createBalls, type BallMeshSet } from './balls.js';
 import { createBallShadows, type BallShadowSet } from './ballShadows.js';
 import {
@@ -701,6 +701,33 @@ export class GView {
       this.lastAimKey = '';
       return;
     }
+
+    /*
+     * ---- 🔴 问题 A 的修复：整条准星的 alpha 由补间门控（原版 `_onStickRendered`）----
+     *
+     * 原版 @157612（逐字）：
+     * ```js
+     * _onStickRendered() {
+     *   let t = this._gView.powerUI, e = this._gView.gunsight,
+     *       i = (1 - this._uiFactor) * this._stateTransitionTween.renderedRatio;
+     *   i = i > .8 ? (i - .8) / .2 : 0;
+     *   t.autoAlpha = i, e.alpha = .6 * i
+     * }
+     * ```
+     * 也就是说**进瞄准后前 ~0.82 s（缓动比例 ≤ 0.8 的那一段）准星 alpha 恒为 0**，
+     * 只在 1.2 s 补间的最后 20% 里淡入到 0.6 —— 这正是主人说的
+     * 「球杆还没落下，瞄准线已经出来了」的原版行为对照。
+     *
+     * ⚠️ 三个容易搞错的点：
+     * 1. `renderedRatio` 是**缓动后**比例；本工程 `fpc.aimTransition` 是**线性**比例
+     *    （原版 `stateRatio` 也是线性的），所以这里要自己过一遍 `Power1.easeInOut`
+     *    ——`aimLineRamp()` 内部做（不要再套 `fpc` 的 smoothstep，两者不是同一条曲线）。
+     * 2. `_uiFactor` = `tipMotion.pullbackProgress` = **出杆动画进度**；出杆期间原版把准星
+     *    压到 0，本工程 `showAim` 已经用 `!stroking` 挡住了，所以这里传 1 表示「压到底」。
+     * 3. 球杆姿势混合用的是**线性**比例（原版 `Ei.syncPersonCtl` ← `stateRatio`，
+     *    见 @109948），所以上面 `stick.render({ stateRatio: fpc.aimTransition })` 不动。
+     */
+    this.aimOverlay?.setGlobalAlpha(aimLineRamp(fpc.aimTransition, stroking ? 1 : 0));
 
     // 「参数变过没有」的指纹（原版 `nPhysicsChanged`）
     const params = fpc.shotParams();

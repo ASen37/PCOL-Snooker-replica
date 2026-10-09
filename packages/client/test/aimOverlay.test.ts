@@ -19,6 +19,7 @@ import {
   GUNSIGHT_FRAMES,
   PREDICT_MAX_DISTANCE,
   TARGET_FAN_FACTOR,
+  aimLineRamp,
   aimMeshName,
   aimSegmentMetrics,
   clampToFeltRect,
@@ -26,6 +27,7 @@ import {
   cueAfterDistance,
   frameUv,
   frameUvs,
+  power1EaseInOut,
   segmentOpen,
   stripHalfWidths,
   stripIndices,
@@ -415,5 +417,92 @@ describe('常量（原版 H 颜色表 / 抬升量）', () => {
 
   it('gunsight 总 alpha = 0.6（原版 `e.alpha = .6 * i`，满瞄准 i = 1）', () => {
     expect(GUNSIGHT_ALPHA).toBe(0.6);
+  });
+});
+
+/**
+ * 问题 A 的回归：**瞄准线不许在进瞄准的第一帧就出来**。
+ *
+ * 原版 `_onStickRendered`（@157612）：
+ * ```js
+ * let i = (1 - this._uiFactor) * this._stateTransitionTween.renderedRatio;
+ * i = i > .8 ? (i - .8) / .2 : 0;
+ * e.gunsight.alpha = .6 * i;
+ * ```
+ * 本工程对应 `aimLineRamp(fpc.aimTransition)`（`aimTransition` 是**未缓动**比例）。
+ */
+describe('准星 alpha 的补间门控（原版 `_onStickRendered`，@157612）', () => {
+  it('缓动函数 = 原版 `q.Power1.easeInOut`（@10341 逐字）', () => {
+    // t<.5 → 2t²
+    expect(power1EaseInOut(0)).toBeCloseTo(0, 12);
+    expect(power1EaseInOut(0.25)).toBeCloseTo(2 * 0.0625, 12);
+    expect(power1EaseInOut(0.499)).toBeCloseTo(2 * 0.499 * 0.499, 12);
+    // t≥.5 → 4t − 2t² − 1
+    expect(power1EaseInOut(0.5)).toBeCloseTo(0.5, 12);
+    expect(power1EaseInOut(0.75)).toBeCloseTo(4 * 0.75 - 2 * 0.5625 - 1, 12);
+    expect(power1EaseInOut(1)).toBeCloseTo(1, 12);
+    // 越界夹取（原版 tween 的 ratio 本来就在 0..1）
+    expect(power1EaseInOut(-1)).toBe(0);
+    expect(power1EaseInOut(2)).toBe(1);
+    // ⚠️ 与 `view/fpc.ts` 的 smoothstep `x²(3−2x)` **不是同一条曲线**，别混用
+    expect(power1EaseInOut(0.25)).not.toBeCloseTo(0.25 * 0.25 * (3 - 0.5), 6);
+  });
+
+  it('第一帧（transition = 0）alpha 乘子 = 0 —— 这就是「瞄准线出来太早」的回归', () => {
+    expect(aimLineRamp(0)).toBe(0);
+  });
+
+  it('门控阈值 = `Power1.easeInOut(t) = 0.8` ⇒ t = 1 − √0.1 ≈ 0.6838', () => {
+    const t = 1 - Math.sqrt(0.1);
+    expect(power1EaseInOut(t)).toBeCloseTo(0.8, 12);
+    // 阈值之下（含端点）恒为 0
+    expect(aimLineRamp(t)).toBe(0);
+    expect(aimLineRamp(t - 1e-6)).toBe(0);
+    expect(aimLineRamp(0.6)).toBe(0);
+    expect(aimLineRamp(0.68)).toBe(0);
+    // 刚过阈值就开始淡入
+    expect(aimLineRamp(0.69)).toBeGreaterThan(0);
+    expect(aimLineRamp(0.69)).toBeLessThan(0.05);
+  });
+
+  it('补间走完（transition = 1）才到满值 1', () => {
+    expect(aimLineRamp(1)).toBeCloseTo(1, 12);
+    expect(aimLineRamp(0.9)).toBeCloseTo((power1EaseInOut(0.9) - 0.8) / 0.2, 12);
+    expect(aimLineRamp(0.9)).toBeLessThan(1);
+  });
+
+  it('单调不减（补间是单向的，alpha 不许回跳）', () => {
+    let prev = -1;
+    for (let i = 0; i <= 200; i++) {
+      const v = aimLineRamp(i / 200);
+      expect(v).toBeGreaterThanOrEqual(prev);
+      prev = v;
+    }
+  });
+
+  it('`_uiFactor`（= 出杆动画进度）非 0 时整条准星被压暗', () => {
+    // `i = (1 − _uiFactor) × eased`；eased = 1 时 `i > 0.8` ⇔ `_uiFactor < 0.2`
+    expect(aimLineRamp(1, 0)).toBeCloseTo(1, 12);
+    expect(aimLineRamp(1, 0.19)).toBeCloseTo((0.81 - 0.8) / 0.2, 12);
+    expect(aimLineRamp(1, 0.2)).toBe(0);
+    expect(aimLineRamp(1, 0.5)).toBe(0);
+    // 出杆动画一开始（`pullbackProgress = 1`）整条准星归零 —— 原版 `e.alpha = 0`
+    expect(aimLineRamp(1, 1)).toBe(0);
+  });
+
+  it('headless 低帧率下（补间每帧推进 1/9）第一次可见发生在第 7 帧、而非第 0 帧', () => {
+    // `fpc.updateStateTween` 的 `step = frames/(1.2*60)`，`frames` 被夹到 ≤ 8
+    // ⇒ 最低帧率下每帧推进 8/72 = 1/9。这正是探针实测的步长。
+    const step = 1 / 9;
+    let firstVisible = -1;
+    for (let f = 0; f <= 12; f++) {
+      if (aimLineRamp(Math.min(1, f * step)) > 0) {
+        firstVisible = f;
+        break;
+      }
+    }
+    expect(firstVisible).toBe(7);
+    expect(aimLineRamp(6 * step)).toBe(0);
+    expect(aimLineRamp(7 * step)).toBeGreaterThan(0);
   });
 });

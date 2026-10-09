@@ -128,6 +128,60 @@
  * 见 `computeAimSegments()` 的逐步注释（逐字照抄，含 `p = .5·|cue−p1|²` 这种
  * 「平方量 + 速度平方」的原版口径，以及「母球行程 < 2R 时改用 `impactV1` 定方向」的兜底）。
  *
+ * ### 1.9 🔴 整条准星的 alpha 门控 ＝ `_onStickRendered`（**问题 A 的答案**）
+ *
+ * 主人报的「球杆还没落下，瞄准线已经出来了」在原版**是被门控住的**，
+ * 而且门控它的**不是** `_tipMotion.isReady()`（见 1.10），是这一行（@157612，逐字）：
+ *
+ * ```js
+ * _onStickRendered() {
+ *   let t = this._gView.powerUI, e = this._gView.gunsight,
+ *       i = (1 - this._uiFactor) * this._stateTransitionTween.renderedRatio;
+ *   i = i > .8 ? (i - .8) / .2 : 0;
+ *   t.autoAlpha = i, e.alpha = .6 * i, …
+ * }
+ * ```
+ *
+ * 三个量的口径（都已在包里核对）：
+ *
+ * | 量 | 出处 | 值 |
+ * |---|---|---|
+ * | `_stateTransitionTween` | @116128 `(new W).resetBase(q.Power1.easeInOut, 1.2)` | 1.2 s 补间 |
+ * | `renderedRatio` | @13426 `this.render(this.ease(this.uneaseRenderedRatio))` | **缓动后**比例 |
+ * | `uneaseRenderedRatio` | 同上 | **线性**比例（= 原版 `stateRatio`） |
+ * | `_uiFactor` | @156957 `syncTipMotion(t){… this._uiFactor = t.pullbackProgress}` | 出杆动画进度 |
+ * | `q.Power1.easeInOut` | @10341 `t<.5 ? 2*t*t : 4*t-2*t*t-1` | 二次缓入缓出 |
+ *
+ * 所以 **`gunsight.alpha = 0.6 × ramp`**，而
+ * `ramp = clamp(((1−pullback)·eased − 0.8) / 0.2, 0, 1)`：
+ * **瞄准线在「缓动后比例 ≤ 0.8」时 alpha 恒为 0**，只在补间最后 20% 里淡入。
+ * 解 `Power1.easeInOut(t) = 0.8` 得 `t = 1 − √0.1 ≈ 0.6838`
+ * ⇒ 1.2 s 补间里**前 ~0.82 s 完全不画**，最后 ~0.38 s 淡入到 0.6。
+ *
+ * ⚠️ 注意这里用的是**缓动后**比例（原版 `stateRatio` 是**未缓动**的线性值，
+ * 见 @115676 的 `get stateRatio(){return this._stateTransitionTween.uneaseRenderedRatio}`，
+ * 而 `Ei.syncPersonCtl` 喂给球杆姿态混合的正是这个线性值）。
+ * 两者不能混用：球杆姿势用线性比例（本工程 `stick.render({stateRatio: fpc.aimTransition})` ✓），
+ * 准星 alpha 用缓动后比例。
+ *
+ * ### 1.10 关于 `_tipMotion.isReady()`（**它不是可见性门控**）
+ *
+ * @132050 的原文是：
+ * ```js
+ * s.state === Ni.STATE_AIM && 0 !== s.nPhysicsChanged && this._tipMotion.isReady() &&
+ *   (s.nPhysicsChanged = 0, t = i.predict(s.getStrokeVars(), 1.6),
+ *    e.gunsight.syncPrediction(t, this._model.getContext("ballOn"), 1.6))
+ * ```
+ * 而 `isReady()` 的定义（@124226，逐字）是：
+ * ```js
+ * isReady(){ return !this._needsUpdate && 0 === this._pullbackProgress }
+ * ```
+ * 它门控的是**「这一帧要不要重算预测」**——`pullbackProgress` 只在出杆动画
+ * （`updateLength` 里 `_pullbackProgress = _tick/_dura_s1`）期间非 0，
+ * 也就是「球杆正在回拉/送杆时不要重算预测」。**与「准星什么时候开始可见」无关。**
+ * 本工程对应的等价物是 `gview.tickAim()` 里的 `showAim` 条件（含 `!stroking`），
+ * 而**可见性**的等价物是 1.9 的 `aimLineRamp()`。
+ *
  * ### 1.8 材质（批处理 `it` @20580 + `assets/shader/planebatch.*.fx`）
  *
  * ```js
@@ -289,6 +343,49 @@ export const TARGET_FAN_FACTOR = 2.8;
  * 都被那张半透明的 "BASIC CONTROLS" 面板挡住/压暗了，看不见。
  */
 export const GUNSIGHT_ALPHA = 0.6;
+
+/**
+ * 原版缓动 `q.Power1.easeInOut`（@10341，逐字）：
+ * ```js
+ * Power1: { easeIn: t => t*t, easeOut: t => 2*t - t*t, easeInOut: t => t < .5 ? 2*t*t : 4*t - 2*t*t - 1 }
+ * ```
+ *
+ * ⚠️ 这是 `_stateTransitionTween` 的缓动函数。它与 `view/fpc.ts` 里的 `easeInOut`
+ * （`x²(3−2x)`，smoothstep）**不是同一条曲线**——那条用在本工程的相机/姿态上，
+ * 这一条只用于复刻原版准星 alpha 的门控，所以单独放在这里，别混用。
+ */
+export function power1EaseInOut(t: number): number {
+  const x = t < 0 ? 0 : t > 1 ? 1 : t;
+  return x < 0.5 ? 2 * x * x : 4 * x - 2 * x * x - 1;
+}
+
+/**
+ * 🔴 **整条准星的可见度**（原版 `_onStickRendered` @157612，逐字）：
+ * ```js
+ * let i = (1 - this._uiFactor) * this._stateTransitionTween.renderedRatio;
+ * i = i > .8 ? (i - .8) / .2 : 0;
+ * e.gunsight.alpha = .6 * i
+ * ```
+ *
+ * **问题 A 的修复点**：`gunsight.alpha` 不是一进瞄准态就 0.6，而是要等
+ * 「缓动后的 STAND→AIM 补间比例」冲过 **0.8** 才开始淡入，在补间末尾（比例 1）到 0.6。
+ * 1.2 s 的 `Power1.easeInOut` 下阈值落在 **t ≈ 0.684**（≈ 0.82 s）——
+ * 这正是「球杆快落下了，瞄准线才出来」的来源。
+ *
+ * @param uneaseRatio 原版 `stateRatio`，即**未缓动**的 STAND↔AIM 线性比例（本工程 `fpc.aimTransition`）
+ * @param uiFactor 原版 `_uiFactor`（= `tipMotion.pullbackProgress`）：出杆动画进度，
+ *                 非 0 时把准星整条压暗；本工程出杆期间直接隐藏，故传 1
+ * @returns 0..1（乘到 `GUNSIGHT_ALPHA` 上）
+ */
+export function aimLineRamp(uneaseRatio: number, uiFactor = 0): number {
+  const i = (1 - clamp01(uiFactor)) * power1EaseInOut(uneaseRatio);
+  return i > 0.8 ? (i - 0.8) / 0.2 : 0;
+}
+
+/** 夹到 0..1 */
+function clamp01(v: number): number {
+  return v < 0 ? 0 : v > 1 ? 1 : v;
+}
 
 /**
  * 瞄准线相对**台面**的抬升量（米）。
@@ -809,6 +906,14 @@ export function computeAimSegments(
 /** 对外接口（**与几何简化版逐字一致**，`gview.tickAim` 无需改动） */
 export interface AimOverlay {
   setVisible(visible: boolean): void;
+  /**
+   * 整条准星的全局 alpha 乘子（原版 `gunsight.alpha / 0.6`，见 `aimLineRamp`）。
+   *
+   * 与 `setVisible` 分开是**故意的**：`setVisible` 是「这一帧该不该有准星」的
+   * 离散开关（原版 `_onDeactive` 把 alpha 直接归零），而 `globalAlpha` 是
+   * 每帧都在变的补间量。`tickAim` 每帧调它一次，参数没变时内部直接返回。
+   */
+  setGlobalAlpha(alpha: number): void;
   /** 用一次预测结果刷新；`prediction` 为 null 时全部隐藏 */
   update(prediction: AimPrediction | null, targetIsLegal: boolean): void;
   dispose(): void;
@@ -983,6 +1088,15 @@ export function createAimOverlay(scene: BabylonNS.Scene, ballRadius: number): Ai
   }
 
   let overlayVisible = false;
+  /**
+   * 整条准星的全局 alpha 乘子（原版 `gunsight.alpha / 0.6`，见 `aimLineRamp`）。
+   *
+   * 初值 1 = 「不额外压暗」，与原版「`stateRatio` 已经到 1 之后才第一次 `syncPrediction`」
+   * 的稳态一致；`tickAim()` 每帧都会把它刷成当前补间量。
+   */
+  let globalAlpha = 1;
+  /** 最近一次 `update()` 算出来的 5 段状态（`setGlobalAlpha` 变号时要重刷） */
+  let lastSegments: readonly AimSegmentFrame[] | null = null;
 
   /**
    * 局部 (x, z) → 世界 (x, z) → **夹进台面遮罩白区** → 再回到局部。
@@ -1085,13 +1199,18 @@ export function createAimOverlay(scene: BabylonNS.Scene, ballRadius: number): Ai
       const s = segments[i];
       if (!s) continue;
 
-      const on = overlayVisible && s.visible && s.alpha > 0;
+      /*
+       * 🔴 `globalAlpha` 是**问题 A 的修复点**：原版 `gunsight.alpha = .6 × ramp`
+       * （见 `aimLineRamp`），补间没过 0.8 时整条准星 `alpha = 0` ⇒ 一个顶点都不画。
+       * 这里把 0 也当「关掉」处理（`setEnabled(false)`），省掉一次全透明绘制。
+       */
+      const on = overlayVisible && globalAlpha > 0 && s.visible && s.alpha > 0;
       /*
        * 节点 alpha = `gunsight.alpha × segAlpha`（原版 `update()`：
        * `t[s].alpha = i * e[s]`，i = 全局 alpha、e = segAlphas）。
        * 本工程映射到逐网格的 `visibility`（`vDiffuseColor.a = material.alpha × mesh.visibility`）。
        */
-      const vAlpha = GUNSIGHT_ALPHA * s.alpha;
+      const vAlpha = GUNSIGHT_ALPHA * globalAlpha * s.alpha;
       handle.mesh.setEnabled(on);
       if (handle.mesh.visibility !== vAlpha) handle.mesh.visibility = vAlpha;
       if (!on) continue;
@@ -1123,15 +1242,29 @@ export function createAimOverlay(scene: BabylonNS.Scene, ballRadius: number): Ai
   return {
     setVisible(next: boolean): void {
       overlayVisible = next;
-      if (!next) for (const h of handles) h.mesh.setEnabled(false);
+      if (!next) {
+        lastSegments = null;
+        for (const h of handles) h.mesh.setEnabled(false);
+      }
+    },
+
+    setGlobalAlpha(next: number): void {
+      const v = next < 0 ? 0 : next > 1 ? 1 : next;
+      if (v === globalAlpha) return;
+      globalAlpha = v;
+      // 参数没变时 `apply` 里的 `lastX/lastDistance/lastRgb` 会挡住重复写顶点，
+      // 所以这里重建一遍只是重算 `visibility` / `setEnabled`，代价是 5 次比较。
+      if (lastSegments) apply(lastSegments);
     },
 
     update(prediction: AimPrediction | null, targetIsLegal: boolean): void {
       if (!overlayVisible || !prediction) {
+        lastSegments = null;
         for (const h of handles) h.mesh.setEnabled(false);
         return;
       }
-      apply(computeAimSegments(prediction, targetIsLegal, metrics, PREDICT_MAX_DISTANCE));
+      lastSegments = computeAimSegments(prediction, targetIsLegal, metrics, PREDICT_MAX_DISTANCE);
+      apply(lastSegments);
     },
 
     dispose(): void {
