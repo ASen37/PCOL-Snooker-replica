@@ -103,6 +103,29 @@ def fmt(v, n=5):
     return [round(float(x), n) for x in v]
 
 
+def wait_aim(page, target: int, timeout_ms: int = 60_000) -> None:
+    """等 STAND↔AIM 补间**真的**走完（`aimTransition === target`）。
+
+    ⚠️ 这里**不能**用固定的 `page.wait_for_timeout` 代替。
+    `stateTweenSeconds = 1.2 s` 的补间是**按 `dt` 累积**推进的，而每帧最多推进
+    `8/72 = 11%`（`frames = clamp(dt * 60, 0, 8)` 的防大跳钳位）。headless 软件渲染
+    只有 ~5 fps 时，墙钟 2 s 内补间根本走不完（实测按 `s` 之后 2 s，
+    `aimTransition` 还停在 0.333 或 0.222）。
+
+    不修这一步的后果：② 的「相机位置位移」会把**补间残余的漂移**记进去——
+    同一个脚本在同一个提交上曾随机给出 `0.00000`（补间已走完）到 `0.48323 m`
+    （补间还剩 1/3）的读数，看起来像「拖动把相机挪了半米」。
+
+    取证脚本 `tools/_cam_drag_probe.py` 做了四组对照（稳态+拖动、补间后+拖动、
+    补间中+拖动、补间中+**完全不碰鼠标**）：最后那组在残留 1/3 时同样得到
+    **0.48323 m**，而它的注视点位移是 `0.00000` —— 证明那半米与拖动无关。
+    """
+    page.wait_for_function(
+        f"() => globalThis.__pcol.view.firstPersonController.aimTransition === {target}",
+        timeout=timeout_ms,
+    )
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="本工程 FPC 专项取证")
     ap.add_argument("--url", default="http://127.0.0.1:5173/")
@@ -127,6 +150,9 @@ def main() -> int:
         print("=" * 74)
         page.keyboard.press("w")
         page.wait_for_timeout(1800)
+        # ⚠️ 补间走完才测量：否则 ③ 的球杆夹角会读到「半蹲下」的中间态
+        #    （实测见过 stateRatio = 0.444 ⇒ 三维夹角 30.9° 而不是 12.977°）。
+        wait_aim(page, 1)
         snap = page.evaluate(SNAPSHOT)
         fwd = sub(snap["pose"]["lookAt"], snap["pose"]["position"])
         sx = snap["stick"]["xAxis"]
@@ -174,6 +200,9 @@ def main() -> int:
         # ⚠️ 瞄准态下拖动 = 侧向转头（`moveSideLookAt`），所以先站起来量「平移注视点」
         page.keyboard.press("s")
         page.wait_for_timeout(2000)
+        # ⚠️ 必须等 STAND 补间真的走完：否则这一段采样窗口里相机还在从
+        #    「瞄准眼」退回「站立轨道」，那半米漂移会被算成 cameraMoved。
+        wait_aim(page, 0)
         d1 = drag(100, 0)
         dl = sub(d1["after"]["lookAt"], d1["before"]["lookAt"])
         dpos = sub(d1["after"]["position"], d1["before"]["position"])
@@ -208,6 +237,7 @@ def main() -> int:
             page.wait_for_timeout(300)
             page.keyboard.press("w")
             page.wait_for_timeout(2000)
+            wait_aim(page, 1)  # 同上：出杆前必须已经在瞄准稳态
             pre = page.evaluate(SNAPSHOT)
             print(f"  出杆前：pos={fmt(pre['pose']['position'], 5)} lookAt={fmt(pre['pose']['lookAt'], 5)}")
             page.evaluate(RECORDER)
@@ -300,6 +330,7 @@ def main() -> int:
         page.click("#render-canvas")
         page.keyboard.press("w")
         page.wait_for_timeout(1800)
+        wait_aim(page, 1)  # 瞄准线要在瞄准稳态下量
         pick = page.evaluate(
             """() => {
               const m = globalThis.__pcol.view.localMatch;
