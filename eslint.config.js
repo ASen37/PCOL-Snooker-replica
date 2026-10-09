@@ -30,6 +30,16 @@ export default tseslint.config(
       // 它是被打包过的 JS，既不属于任何 tsconfig 工程，也没有检查价值；
       // 漏掉这一条会让 `pnpm lint` 因「文件不在任何 project 内」而整体解析失败。
       'tools/.params-editor-out/**',
+      // 取证/逆向的**中间产物**（探针脚本写出的截图、JSON、以及从原版 bundle 里抠出来的
+      // 大块 prettified JS）。`.gitignore` 里本来就有 `tools/.smoke-out*/`，但 eslint 的
+      // ignores 是**独立的一份**，漏了就同样会「文件不在任何 project 内」而整体解析失败。
+      // ⚠️ 教训（第三次同类）：`assets/**` / `reverse/**` / `reference/**` / 这一条
+      //    都属于「新增一个不在 tsconfig 工程里的目录」时必须同步的地方。
+      'tools/.smoke-out*/**',
+      // 一次性取证/逆向探针（约定 `_` 前缀，语言不限：`_*.py` / `_*.mjs` …）。
+      // 它们是**会话遗留物**，不进版本库、也没有检查价值；但 `tools/**/*.mjs` 有专门的
+      // 配置块，所以 `.mjs` 探针会被当成受检文件 ⇒ 全仓 lint 报一百多个 `no-unsafe-*`。
+      'tools/_*',
       // Python 侧的 uv 虚拟环境。里面装着 Playwright 自带的 Node 驱动
       // （成千上万个打包过的 .js），既不该检查也解析不了。
       '.venv/**',
