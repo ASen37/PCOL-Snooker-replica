@@ -726,15 +726,24 @@ export class World {
     this.shoot(cueBall, strokeVars);
     ctx.impactV1.copy(cueBall.v);
 
-    // ---- 4. 模拟循环（最多 maxSteps 步 / maxTime 秒，或撞到东西就停）----
+    // ---- 4. 模拟循环 ----
+    //
+    // 🔴 循环条件逐字对齐原版（`1.chunk.js` @331537 附近）：
+    //    `while (travelled < maxTime && ++steps < maxSteps && !(cue.getMotion() < 1))`
+    //
+    // ⚠️ 本工程原来多了一条 `!ctx.impactOccured`（撞到就退出）—— **原版没有这一条**。
+    //    原版撞到之后**继续推进**（此时母球/目标球的碰撞掩码已被收窄成
+    //    `PREDICTOR.collisionMask`，所以后续只可能撞库边/袋道），直到母球几乎静止。
+    //
+    //    差别是决定性的：早退会让下列这些量**全部停留在撞前**——
+    //      · `cue`（母球末位置）≈ 撞击点 ⇒ `|cue − p1|` 只剩毫米级 ⇒ 撞后段的**方向成了噪声**；
+    //      · `cueVSq` = 撞前速度平方；`targetVSq` = **0**（目标球这一步还没被积分）。
+    //    ⇒ 瞄准线里「母球撞后路线」与「目标球轨迹范围（扇形）」的长度
+    //      `min(.5·vSq, .4)` 会在 0 与非 0 之间跳 ⇒ 主人看到的**概率性闪没**，
+    //      以及「不同力度下母球轨迹差别过大」。
     let travelled = 0;
     let steps = 0;
-    while (
-      travelled < maxTime &&
-      ++steps < maxSteps &&
-      !ctx.impactOccured &&
-      cueBall.getMotion() > 1
-    ) {
+    while (travelled < maxTime && ++steps < maxSteps && cueBall.getMotion() > 1) {
       this.solver.interrupt = false;
       this.internalStep();
       travelled += ctx.onStepped();
