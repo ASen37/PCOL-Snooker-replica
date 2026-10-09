@@ -58,6 +58,7 @@ import { LocalMatch, MatchPhase, type ShotRecord } from './localMatch.js';
 import { beautifyScene, type BeautifyReport } from './sceneBeautify.js';
 import { applyTableMaterials, type TableMaterialReport } from './tableMaterials.js';
 import { loadStick, slowDownDistance, STROKE_ANIM, type StickHandle } from './stick.js';
+import { createTableMarkings } from './tableMarkings.js';
 
 /** 视图加载状态（docs/04 §4.2 的 `Ct` 状态机） */
 export const ViewState = {
@@ -361,6 +362,9 @@ export class GView {
         usePcolCarpetMaterial: usePcolCarpet,
         skipTextures,
       });
+      // 台呢上的开球线 / D 形区（原版烘在 carpet-overlay 贴图里，本工程用静态几何复刻；
+      // 这块网格随场景 dispose，不需要单独持有引用 —— 见 view/tableMarkings.ts 文件头）
+      createTableMarkings(this.scene);
 
       // ---- 6. 光照探针管理器（球与球杆的 IBL 光源）----
       //
