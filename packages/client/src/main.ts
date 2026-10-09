@@ -298,6 +298,13 @@ async function main(): Promise<void> {
         frame: () => view.localMatch?.frame ?? null,
         /** HUD 状态 */
         hudState: () => view.hudState(),
+        /**
+         * FPC 相机子系统的内部状态（只读）。
+         *
+         * 逐帧探针（`tools/_cam_probe.py`）用它把「相机位姿」拆成
+         * 「轨道角 / 角速度 / 注视点目标」逐个观察，判断跳变来自哪一环。
+         */
+        fpcDebug: () => view.firstPersonController?.cameraDebug() ?? null,
       },
     };
   }

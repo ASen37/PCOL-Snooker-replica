@@ -313,6 +313,42 @@ export const FPC_TUNING = {
    * 其中 `e` = 台面高度、`r` = 球半径。实测原版：`0.88 + 0.02625 + 0.03 = 0.93625` ✔
    */
   lookAtHeight: 0.03,
+  /**
+   * 注视点阻尼的**时间常数**（秒）。
+   *
+   * ## 为什么注视点必须过一层阻尼（M4b 问题 B 的修复）
+   *
+   * 原版 `lookAtCtl._eyeTarget.x/y/z` 是三个 `Ze(.5,.25,.5,3e-4)`（@95300）——
+   * 一类**每帧积分**的二阶阻尼量：`crt` 是渲染值、`tgt` 是目标，
+   * `moveLookAt()` 只改 `tgt`（`_directMove`），`update()` 每帧把 `crt` 朝 `tgt` 推。
+   * 于是**画面更新率与鼠标事件率解耦**：事件多密多疏，注视点都是每帧走一小步。
+   *
+   * 本工程原来是「在 `moveLook()` 里直接写注视点，`updatePose()` 直接读」，
+   * 于是屏幕上的视角**只有鼠标事件来的时候才动**——一边按 D 走（位置逐帧积分、平滑）
+   * 一边拖鼠标（注视点逐事件阶跃）时两路输入的时间粒度不一致，就是主人看到的顿挫。
+   *
+   * ## 数值怎么定的
+   *
+   * 原版 `Ze` 的 `gain = .25` 语义是「每帧吃掉误差的 25%」（见该类的 `update`：
+   * `_v = bias*_v + (1-bias)*(_v + t*gain)`）。本工程用**一阶指数阻尼**
+   * `crt += (tgt - crt) * (1 - exp(-dt/tau))`——同样的每帧收敛率，但没有原版那套
+   * 临界稳定（|λ|≈1）的过冲振荡。取 `tau = 0.058 s`，即 60 fps 下每帧收敛
+   * `1 - exp(-1/(60*0.058)) = 25.0%`，与原版 `gain = .25` 逐位对齐。
+   */
+  lookSpringTau: 0.058,
+  /**
+   * 进场时的站立轨道角（弧度）。
+   *
+   * 🔴 逐字来自 `1.chunk.js` @165150 附近的玩家控制器进场：
+   * ```js
+   * s[i].gPlayerIndex === a ? s[i].syncEnter(e, Math.PI) : s[i].syncEnter(e, t.position)
+   * ```
+   * **本地玩家恒为 `Math.PI`**（别的玩家才用「相机当前位置」投影）。这个值一路传到
+   * `ni.reset(..., r = 0, a = angle)` 的 `_tracks[0].angle = Math.PI`。
+   * 也就是原版走进 PRACTICE 时相机在椭圆的 **−X 端点** `(−3.1775, 1.7, 0)`，
+   * 而不是 +X 端点——这正是「进场的那次 reset」里我们原来缺的一项。
+   */
+  enterTrackAngle: Math.PI,
 } as const;
 
 /** 三维点（**故意不用 Babylon 的 `Vector3`**：本模块要保持零渲染依赖，见文件头 §6） */
@@ -363,8 +399,8 @@ export class FirstPersonController {
   /** 维度 C：决策等待态 */
   private decision: DecisionStateValue = DecisionState.NONE;
 
-  /** 站立态轨道角（弧度） */
-  private trackAngle = 0;
+  /** 站立态轨道角（弧度）；进场时对齐原版 `syncEnter(..., Math.PI)` */
+  private trackAngle: number = FPC_TUNING.enterTrackAngle;
   /** 轨道角速度（弧度/帧 @60fps，对应原版 `_angularSpd`） */
   private angularSpeed = 0;
   /** 平滑后的轨道角速度目标（对应原版 `_orbitSpd`），仍是「每帧」单位 */
@@ -395,8 +431,20 @@ export class FirstPersonController {
   /** 塞杆的局部偏移（对应原版 `_locTipPoint`）；`.z` 是横向，`.y` 是纵向 */
   private readonly spinTip = { side: 0, vertical: 0 };
 
-  /** 站立态：**注视点**（台面上的一个点；原版 `lookAtCtl._eyeTarget`） */
+  /**
+   * 站立态：**注视点的目标**（台面上的一个点；原版 `lookAtCtl._eyeTarget` 的 `tgt`）。
+   *
+   * 鼠标拖动（`moveLook`）、`R` 复位、进出瞄准的对齐都只改这个**目标**；
+   * 真正喂给相机的是 `lookCurrent`（每帧朝目标阻尼收敛）。
+   */
   private readonly lookTarget: { x: number; z: number } = { x: 0, z: 0 };
+  /**
+   * 站立态：**注视点的当前值**（原版 `lookAtCtl._eyeTarget.crt`）。
+   *
+   * 每帧由 `updateLookSpring()` 朝 `lookTarget` 积分一步——**这一层就是「丝滑」的来源**：
+   * 屏幕上的视角更新率等于帧率，而不是鼠标事件率。
+   */
+  private readonly lookCurrent: { x: number; z: number } = { x: 0, z: 0 };
   /** 注视点复位原点（台面中心；原版 `lookAtCtl._origin`） */
   private readonly lookOrigin: { x: number; z: number } = { x: 0, z: 0 };
   /** 瞄准态：侧向转头角（弧度，原版 `_locLookAtOffset[0]`） */
@@ -432,8 +480,14 @@ export class FirstPersonController {
     // 注视点复位原点 = 台面中心（原版 `lookAtCtl.reset(playArea.x, playArea.y, playArea.z, …)`）
     this.lookOrigin.x = tableCenter.x;
     this.lookOrigin.z = tableCenter.z;
+    // 进场那一刻：当前值 = 目标值 = 台面中心。
+    // 逐字对应原版 `reset()` 里的 `_eyeTarget.x.reset(l.x)`——`Xe._directReset`
+    // 是「同时写 `crt` 与 `tgt`」的瞬移，而不是设个目标让弹簧慢慢爬，
+    // 所以进游戏第一帧就端端正正看着台面中心。
     this.lookTarget.x = tableCenter.x;
     this.lookTarget.z = tableCenter.z;
+    this.lookCurrent.x = tableCenter.x;
+    this.lookCurrent.z = tableCenter.z;
   }
 
   // ------------------------------------------------------------ 维度查询
@@ -627,6 +681,8 @@ export class FirstPersonController {
 
     const { forward, side } = this.stanceAxes();
     const d = e * FPC_TUNING.lookVerticalGain;
+    // ⚠️ 这里写的是**目标**（原版 `_directMove` 的 `tgt += delta`），
+    //    当前值由 `updateLookSpring()` 每帧追上去。
     this.lookTarget.x = clamp(
       this.lookTarget.x + d * forward.x + t * side.x,
       this.lookOrigin.x - 0.5 * PLAY_AREA.width,
@@ -648,11 +704,16 @@ export class FirstPersonController {
    * ⚠️ 原版 `Fi.update` 里 `r.setSlope(n.x - s.x, n.z - s.z)` 的 `s` 是
    *    `_bodyPosition`——`ni.update()` 的输出，也就是**绕桌轨道上的位置**，
    *    不是瞄准态那颗「贴着母球的眼」。这里同样用站立轨道点。
+   *
+   * ⚠️ 第二个入参 `n`（注视点）原版取的是 `lookAtCtl.update()` 的输出 `crt`，
+   *    也就是**弹簧的当前值**、不是目标值。这里同样用 `lookCurrent`：
+   *    若用目标值，一次大拖动会让 `forward/side` 立刻旋转，
+   *    而画面上的注视点还在慢慢追——两者不同步会产生「拖到一半方向变了」的怪手感。
    */
   stanceAxes(): { forward: Point3; side: Point3 } {
     const body = this.standEye();
-    const dx = this.lookTarget.x - body.x;
-    const dz = this.lookTarget.z - body.z;
+    const dx = this.lookCurrent.x - body.x;
+    const dz = this.lookCurrent.z - body.z;
     const a = Math.atan2(dz, dx);
     const c = Math.cos(a);
     const s = Math.sin(a);
@@ -714,6 +775,10 @@ export class FirstPersonController {
    * resetLookAt() { const t = this._origin; return this.lookTo(t.x, t.z, !1) }
    * ```
    * ——**把注视点放回台面中心**（不是「把头转回某个 yaw」）。
+   *
+   * ⚠️ 原版 `lookTo(t, e, !1)` 的第三个参数是 `i`（immediate）：
+   *    `i ? (s.x.reset(t), …) : (s.x.to(t), …)`——`false` 走的是**设目标 + 弹簧**，
+   *    所以按 `R` 之后镜头是「转回去」，不是「瞬移回去」。这里如实保留。
    */
   resetLook(): void {
     if (this.state === FpcState.AIM) {
@@ -723,6 +788,21 @@ export class FirstPersonController {
     }
     this.lookTarget.x = this.lookOrigin.x;
     this.lookTarget.z = this.lookOrigin.z;
+  }
+
+  /**
+   * 把注视点**瞬移**到 `(x, z)`：同时写目标与当前值。
+   *
+   * 逐字对应原版 `Xe._directReset(t, e)`——`this.tgt = e, this.crt = t`，
+   * 也就是 `lookTo(..., !0)` / `reset(...)` 的 immediate 语义（无过渡）。
+   * 用在「切轨那一刻」：此时相机正在做 1.2 s 的姿态补间，
+   * 注视点若再叠一层弹簧，站起来/蹲下去的过程里会看到两次不同步的运动。
+   */
+  private snapLook(x: number, z: number): void {
+    this.lookTarget.x = x;
+    this.lookTarget.z = z;
+    this.lookCurrent.x = x;
+    this.lookCurrent.z = z;
   }
 
   // ------------------------------------------------------------ 输入：力度 / 仰角
@@ -791,7 +871,33 @@ export class FirstPersonController {
     this.updateStateTween(frames);
     this.updateSquatTween(frames);
     this.updateOrbit(frames);
+    this.updateLookSpring(dt);
     this.updatePose(cueBall);
+  }
+
+  /**
+   * 注视点的**每帧阻尼积分**（原版 `ai.update()` 里 `_eyeTarget[s].update()` 那一段）。
+   *
+   * ```js
+   * // 1.chunk.js @96650，`ai.update(t, e)`（t = dt，e = 输出对象）
+   * this._followSpd.needsUpdate && this._followSpd.update(t),
+   * for (s in i) i[s].needsUpdate && i[s].update() && (n = !0), e[s] = i[s].crt
+   * ```
+   * 也就是**每帧推一步，输出的是 `crt`（当前值）而不是 `tgt`（目标值）**。
+   * 这一步让「屏幕上的视角」与「鼠标事件率」彻底解耦：事件来得再密，
+   * 一帧也只走一步；事件断了，弹簧也会把剩下的行程走完（连续收尾，不是急刹）。
+   *
+   * 阻尼核用一阶指数（`1 - exp(-dt/tau)`）而**不是**原版 `Ze` 的二阶形式：
+   * `Ze` 的离散特征值模长 ≈ 0.99998（临界稳定、几乎不衰减），
+   * 大位移时会出现肉眼可见的过冲振荡；指数核单调收敛，手感更接近
+   * 「跟手但不断层」。帧率无关（`dt` 进了指数），高刷屏与 60 Hz 一致。
+   */
+  private updateLookSpring(dt: number): void {
+    if (!(dt > 0)) return;
+    const k = 1 - Math.exp(-dt / FPC_TUNING.lookSpringTau);
+    const c = this.lookCurrent;
+    c.x += (this.lookTarget.x - c.x) * k;
+    c.z += (this.lookTarget.z - c.z) * k;
   }
 
   /** STAND ↔ AIM 过渡（原版 `_stateTransitionTween`，1.2 s easeInOut） */
@@ -1037,10 +1143,10 @@ export class FirstPersonController {
     // ---- 注视点 ----
     const y = this.lookAtHeight();
 
-    // 站立态：台面上的固定点（`lookAtCtl._eyeTarget`）
-    const freeX = this.lookTarget.x;
+    // 站立态：台面上的固定点（`lookAtCtl._eyeTarget` 的**当前值** `crt`）
+    const freeX = this.lookCurrent.x;
     const freeY = y;
-    const freeZ = this.lookTarget.z;
+    const freeZ = this.lookCurrent.z;
 
     // 瞄准态：锚点（= 冻结的母球或活着的母球）+ lookAtOffset
     const anchor = this.aimAnchor(cueBall);
@@ -1063,6 +1169,48 @@ export class FirstPersonController {
   }
 
   /**
+   * 相机子系统的**内部状态快照**（只读，供 `tools/` 逐帧探针取证用）。
+   *
+   * ⚠️ 纯读取，不推进任何状态：探针可以每帧调它而不改变相机行为。
+   * 有了它，探针才能把「相机位姿怎么来的」拆成
+   * 「轨道角 / 轨道角速度 / 注视点目标 / 注视点当前值」逐个观察。
+   */
+  cameraDebug(): Record<string, number> {
+    return {
+      /** 站立轨道角（弧度） */
+      trackAngle: this.trackAngle,
+      /** 平滑后的轨道角速度目标 */
+      orbitSpeed: this.orbitSpeed,
+      /** 当前轨道角速度 */
+      angularSpeed: this.angularSpeed,
+      /** STAND→AIM 过渡比例 */
+      stateRatio: this.stateRatio,
+      /** 蹲下比例 */
+      squatRatio: this.squatRatio,
+      /** 站立态注视点目标 x */
+      lookTargetX: this.lookTarget.x,
+      /** 站立态注视点目标 z */
+      lookTargetZ: this.lookTarget.z,
+      /** 站立态注视点**当前值** x（每帧阻尼积分的结果） */
+      lookCurrentX: this.lookCurrent.x,
+      /** 站立态注视点**当前值** z */
+      lookCurrentZ: this.lookCurrent.z,
+      /** 注视点高度 */
+      lookTargetY: this.lookAtHeight(),
+      /** 瞄准态侧向转头 */
+      sideLook: this.sideLook,
+      /** 瞄准态眼睛到注视点距离 */
+      lookDist: this.lookDist,
+      /** 当前球半径 */
+      cueRadius: this.lastCueRadius,
+      /** 是否瞄准态（0/1） */
+      aiming: this.state === FpcState.AIM ? 1 : 0,
+      /** 是否已读到母球（0/1） */
+      hasCueBall: this.lastCueBall ? 1 : 0,
+    };
+  }
+
+  /**
    * 当前瞄准参数（**直接喂给 `sim-core` 的 `buildStrokeVars`**，不自己另造一套）。
    *
    * 塞杆映射的推导见文件头 §5 与 `sideSpin` / `verticalSpin` 的注释。
@@ -1078,14 +1226,25 @@ export class FirstPersonController {
     };
   }
 
-  /** 站立态的注视点（台面上的一个点，原版 `lookAtCtl._eyeTarget`） */
+  /**
+   * 站立态注视点的**目标**（台面上的一个点；原版 `lookAtCtl._eyeTarget.tgt`）。
+   *
+   * ⚠️ 这不是「相机此刻在看哪」——那是 `lookCurrentPoint`。拖动之后两者会差
+   *    一个阻尼行程（~0.2 s 内收敛）。需要「玩家想让镜头看哪」时用这个，
+   *    需要「镜头此刻在看哪」时用 `pose.lookAt`。
+   */
   get lookTargetPoint(): Readonly<{ x: number; z: number }> {
     return this.lookTarget;
   }
 
-  /** 站立态注视点的世界坐标（含高度） */
+  /** 站立态注视点的**当前值**（原版 `lookAtCtl._eyeTarget.crt`；每帧积分出来） */
+  get lookCurrentPoint(): Readonly<{ x: number; z: number }> {
+    return this.lookCurrent;
+  }
+
+  /** 站立态注视点当前的**世界坐标**（含高度；相机此刻真正对着的点） */
   get lookTargetWorld(): Point3 {
-    return { x: this.lookTarget.x, y: this.lookAtHeight(), z: this.lookTarget.z };
+    return { x: this.lookCurrent.x, y: this.lookAtHeight(), z: this.lookCurrent.z };
   }
 
   /** 瞄准期使用的母球锚点（`holdAimAt` 之后就固定不变） */
@@ -1135,8 +1294,7 @@ export class FirstPersonController {
    */
   alignLookWithAim(): void {
     const a = this.aimAnchor(this.lastCueBall);
-    this.lookTarget.x = a.x;
-    this.lookTarget.z = a.z;
+    this.snapLook(a.x, a.z);
   }
 
   /**
@@ -1152,8 +1310,7 @@ export class FirstPersonController {
    */
   lookToAimPoint(cueBall: CueBallState | null): void {
     if (!cueBall) return;
-    this.lookTarget.x = cueBall.x;
-    this.lookTarget.z = cueBall.z;
+    this.snapLook(cueBall.x, cueBall.z);
     // `gotoState1` 会 `resetSideLookAt()`：侧向转头归零、距离回到 innerTrackRadius
     this.sideLook = 0;
     this.lookDist = PERSON_CONTROLLER.innerTrackRadius;
@@ -1272,3 +1429,61 @@ export function normalizeWheelDelta(deltaY: number, deltaMode: number): number {
 
 /** 缓入缓出（导出给测试与 HUD 用） */
 export { easeInOut };
+
+/**
+ * 由「眼睛 → 注视点」算出 Babylon 相机的**欧拉角**（`rotation`）。
+ *
+ * ## 🔴 为什么必须有这个函数（M4b 问题 A 的修复 + 回归接缝）
+ *
+ * 本工程原来把注视点交给 `TargetCamera.setTarget()` 去反解朝向。Babylon 3.2 的实现是：
+ * ```js
+ * Matrix.LookAtLHToRef(this.position, t, this.upVector, this._camMatrix);
+ * this._camMatrix.invert();
+ * this.rotation.x = Math.atan(this._camMatrix.m[6] / this._camMatrix.m[10]);
+ * // …
+ * isNaN(this.rotation.x) && (this.rotation.x = 0);
+ * ```
+ * `m[6] / m[10]` 是「相机局部 Y 轴的 z 分量」除以「局部 Z 轴（= 视线）的 z 分量」。
+ * **当相机与注视点的 z 相同时两者同时为 0**，`atan(0/0) = NaN`，
+ * 被最后那行 `isNaN` 兜底改写成 **0** ⇒ 相机水平朝前看，俯角被整个丢掉。
+ *
+ * FPC 进场的位形正是这样（相机在椭圆长轴端点、注视点在台面中心，`z` 都是 0），
+ * 于是「进游戏时相机偏高 13.5°」；一旦鼠标拖动让 `z` 不同，`atan` 立刻算出真值，
+ * 画面就在**一帧之内**俯下来——主人的「视角稍微移动，相机位置有一瞬间的跳变」。
+ *
+ * ## 公式
+ *
+ * Babylon 是左手系，相机看向局部 `+Z`，且
+ * ```
+ * RotationYawPitchRoll(yaw, pitch, roll) 把局部 +Z 映到
+ *   (sin(yaw)·cos(pitch), -sin(pitch), cos(yaw)·cos(pitch))
+ * ```
+ * 所以（`d` 为归一化后的视线方向）：
+ * ```
+ * yaw   = atan2(d.x, d.z)
+ * pitch = asin(-d.y)
+ * roll  = 0
+ * ```
+ * 用逐帧实测反查：`rotation = (0.235885, -1.574730, 0)` 时本公式给出
+ * `(-0.972300, -0.233704, -0.003825)`，与相机世界矩阵读出的真实视线逐位吻合。
+ *
+ * ⚠️ 这个函数是**纯数学**（不碰 Babylon），所以问题 A 可以在 Node 里被单测钉死，
+ *    不必依赖浏览器。`gview.applyFpcPose()` 只是把它写进相机对象。
+ *
+ * @param eye   眼睛位置（相机 `position`）
+ * @param lookAt 注视点
+ * @returns Babylon 的 `rotation`（弧度）；`eye` 与 `lookAt` 重合时返回零角
+ */
+export function lookAtRotation(eye: Point3, lookAt: Point3): Point3 {
+  const dx = lookAt.x - eye.x;
+  const dy = lookAt.y - eye.y;
+  const dz = lookAt.z - eye.z;
+  const len = Math.sqrt(dx * dx + dy * dy + dz * dz);
+  if (!(len > 1e-9)) return { x: 0, y: 0, z: 0 };
+  const uy = dy / len;
+  return {
+    x: Math.asin(clamp(-uy, -1, 1)),
+    y: Math.atan2(dx, dz),
+    z: 0,
+  };
+}

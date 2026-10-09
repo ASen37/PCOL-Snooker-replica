@@ -48,7 +48,9 @@ import { createBallShadows, type BallShadowSet } from './ballShadows.js';
 import {
   FirstPersonController,
   FpcState,
+  lookAtRotation,
   type CueBallState,
+  type FpcPose,
   type FpcStateValue,
 } from './fpc.js';
 import type { HudState } from './hud.js';
@@ -197,9 +199,6 @@ export class GView {
    * 才重跑 70 步预测**，否则每帧白烧一次 CPU。
    */
   private lastAimKey = '';
-
-  /** 复用的注视点向量（避免每帧 new） */
-  private readonly lookAtVec = vec3(0, 0, 0);
 
   /**
    * 光照探针管理器（球与球杆的 IBL 光源，**必须先于这些材质创建**）。
@@ -503,7 +502,12 @@ export class GView {
     );
     cam.fov = CAMERA.fov;
     cam.minZ = CAMERA.minZ;
-    cam.setTarget(vec3(this.fpc.pose.lookAt.x, this.fpc.pose.lookAt.y, this.fpc.pose.lookAt.z));
+    /*
+     * ⚠️ **不用 `cam.setTarget(...)`**：那个方法在「相机与注视点 z 相同」的位形下
+     *    会把俯仰角算成 `atan(0/0) = NaN` 再兜底成 0（详见 `applyFpcPose` 的注释）。
+     *    进场第一帧恰好就是这个位形，用它等于进游戏先水平看一帧再跳。
+     */
+    this.applyFpcPose(cam, this.fpc.pose);
     /*
      * FPC 由我们自己的输入层驱动，**不挂 Babylon 的相机输入**。
      *
@@ -577,10 +581,7 @@ export class GView {
     // ---- 4. 相机 ----
     fpc.update(dt, cue);
     if (this.camMode === CameraMode.FPC && this.fpcCamera) {
-      const pose = fpc.pose;
-      this.fpcCamera.position.set(pose.eye.x, pose.eye.y, pose.eye.z);
-      this.lookAtVec.set(pose.lookAt.x, pose.lookAt.y, pose.lookAt.z);
-      this.fpcCamera.setTarget(this.lookAtVec);
+      this.applyFpcPose(this.fpcCamera, fpc.pose);
     }
 
     // ---- 5. 瞄准线 + 球杆 ----
@@ -588,6 +589,64 @@ export class GView {
 
     // ---- 6. HUD ----
     this.onFrame?.(this.hudState());
+  }
+
+  /**
+   * 把 FPC 的位姿写进 Babylon 相机。
+   *
+   * ## 🔴 为什么**不能**用 `TargetCamera.setTarget()`（M4b 问题 A 的根因）
+   *
+   * Babylon 3.2 的 `TargetCamera.setTarget()` 是这样求俯仰角的：
+   * ```js
+   * Matrix.LookAtLHToRef(this.position, t, this.upVector, this._camMatrix);
+   * this._camMatrix.invert();
+   * this.rotation.x = Math.atan(this._camMatrix.m[6] / this._camMatrix.m[10]);
+   * // …
+   * isNaN(this.rotation.x) && (this.rotation.x = 0);
+   * ```
+   * `invert()` 之后 `m[6] / m[10]` 是「相机局部 Y 轴的 z 分量」除以「局部 Z 轴（视线）的 z 分量」。
+   * **当相机与注视点的 z 相同时，这两个数同时为 0** —— 而 FPC 进场的位形恰好如此：
+   * 相机 `(−3.1775, 1.7, 0)`、注视点 `(0, 0.93625, 0)`，`atan(0/0) = NaN`，
+   * 被那行 `isNaN` 兜底**改写成 0** ⇒ 相机**水平朝前看**，13.515° 的俯角被整个丢掉。
+   *
+   * 实测（`uv run python tools/_cam_probe.py --case enter`，第 0–49 帧恒定）：
+   * ```
+   * pos=(3.177500,1.700000,0.000000) look=(0.000000,0.936250,0.000000)
+   * rot=(0.000000,-1.570796,0.000000)
+   * 实际视线=(-1.000000,-0.000000,0.000000) 期望视线=(-0.972307,-0.233706,0.000000) 夹角=13.515°
+   * ```
+   * 拖动鼠标让注视点的 z 不再为 0 之后，`atan` 立刻能算出正确俯角 ——
+   * 于是**画面在一帧之内俯下来 13.515°**（实测 `Δrot=0.235885`，而 `Δlook` 只有 0.0125 m）。
+   * 这正是主人报的「进游戏时相机位置比较靠上，视角稍微一动就有一瞬间的跳变」。
+   *
+   * ## 解法
+   *
+   * 不解方程，直接用位姿算 Babylon 的 `rotation`（左手系，相机看向局部 +Z）：
+   * ```
+   * 局部 +Z 的世界像 = (sin(yaw)·cos(pitch), -sin(pitch), cos(yaw)·cos(pitch))
+   * ⇒ yaw   = atan2(dir.x, dir.z)
+   *    pitch = asin(-dir.y)
+   * ```
+   * 已用逐帧实测反查：`rotation = (0.235885, -1.574730, 0)` 时本公式给
+   * `(-0.972300, -0.233704, -0.003825)`，与 `mesh.getWorldMatrix()` 读出的真实视线逐位吻合。
+   *
+   * ⚠️ 三个前提都要保住，否则会被 Babylon 自己覆盖回去：
+   * 1. `lockedTarget` 必须保持 `null`（`TargetCamera._getViewMatrix` 里有
+   *    `this.lockedTarget && this.setTarget(this._getLockedTargetPosition())`）；
+   * 2. `rotationQuaternion` 必须保持 `null`（否则 `_updateCameraRotationMatrix` 走四元数分支）；
+   * 3. **不能** `attachControl()`（`FreeCamera._checkInputs` 会在有输入时改 `rotation`）。
+   */
+  private applyFpcPose(cam: BabylonNS.TargetCamera, pose: FpcPose): void {
+    const eye = pose.eye;
+    const look = pose.lookAt;
+    cam.position.set(eye.x, eye.y, eye.z);
+
+    // 纯数学部分在 `fpc.lookAtRotation()` 里（可在 Node 里被单测钉死，见
+    // `test/fpcCamera.test.ts` 的「问题 A 回归」）。
+    const rot = lookAtRotation(eye, look);
+    cam.rotation.x = rot.x;
+    cam.rotation.y = rot.y;
+    cam.rotation.z = rot.z;
   }
 
   /** 瞄准线 + 球杆姿态 */
