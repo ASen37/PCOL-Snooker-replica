@@ -27,13 +27,29 @@
  * 6. BabylonJS 渲染
  * ```
  */
-import { CAMERA, PLAY_AREA } from '@pcol/sim-core';
-import { hdrUrl, MAIN_SCENE_URL } from '../assets/manifest.js';
+import {
+  ballNameZh,
+  ballOnNumbers,
+  CAMERA,
+  COLOUR_ALL,
+  PLAY_AREA,
+  type CollisionMeshJson,
+} from '@pcol/sim-core';
+import { COLLISION_MESH_URL, hdrUrl, MAIN_SCENE_URL } from '../assets/manifest.js';
 import { BABYLON, createEngine, vec3, type BabylonNS } from '../engine/babylon.js';
 import { PcolLightProbeManager } from '../engine/index.js';
 import { loadScene, splitSceneUrl } from '../engine/sceneLoader.js';
+import { createAimOverlay, type AimOverlay } from './aimOverlay.js';
 import { createBalls, type BallMeshSet } from './balls.js';
 import { createBallShadows, type BallShadowSet } from './ballShadows.js';
+import {
+  FirstPersonController,
+  FpcState,
+  type CueBallState,
+  type FpcStateValue,
+} from './fpc.js';
+import type { HudState } from './hud.js';
+import { LocalMatch, MatchPhase, type ShotRecord } from './localMatch.js';
 import { beautifyScene, type BeautifyReport } from './sceneBeautify.js';
 import { applyTableMaterials, type TableMaterialReport } from './tableMaterials.js';
 import { loadStick, type StickHandle } from './stick.js';
@@ -60,6 +76,46 @@ export const PlaybackState = {
 
 export type PlaybackStateValue = (typeof PlaybackState)[keyof typeof PlaybackState];
 
+/**
+ * 相机模式（M4a 新增）。
+ *
+ * ## 决议：FPC 是**游戏相机**，轨道相机保留为**观察模式**
+ *
+ * 原版只有一种相机：FPC（「眼睛即相机」，没有角色模型，docs/10 §6.3 的 R6）。
+ * M4a 起它是默认相机。但轨道相机**不删**——它对着原版基准截图标定过
+ * （台呢 ΔRGB (+0.7,+7.5,+1.7)、木框 (+7.0,+1.6,−4.8)），
+ * 而且 `tools/smoke_render.py` / `tools/sample_colors.py` 的取证流程依赖
+ * `focusOnBalls()` 那个固定机位。所以：
+ *
+ * | 模式 | 用途 | 进入方式 |
+ * |---|---|---|
+ * | `FPC` | 正常游戏（站/蹲、瞄准、出杆） | 默认；按 `V` 从观察模式切回 |
+ * | `OBSERVER` | 自由绕看、检查画面、跑自检 | 按 `V`；`focusOnBalls()` 会自动切到它 |
+ *
+ * `V` 是**本工程新增**的键（原版没有「相机模式」这个概念，因为它只有 FPC）。
+ * 这样既有原版的玩法，又不会让既有的渲染取证流程失效。
+ */
+export const CameraMode = {
+  FPC: 'fpc',
+  OBSERVER: 'observer',
+} as const;
+
+export type CameraModeValue = (typeof CameraMode)[keyof typeof CameraMode];
+
+/**
+ * 目标球掩码 → 中文说明（HUD 的 `BALL ON` 那一行）。
+ *
+ * 用的是 sim-core 的 `ballOnNumbers()` / `ballNameZh()`，**不自己维护一份球名表**。
+ * ⚠️ 用中文名而不是 `ballColorName()`（后者是给日志/协议用的英文标识）。
+ */
+export function describeBallOn(mask: number): string {
+  if (mask === 0) return '—（本局结束）';
+  const numbers = ballOnNumbers(mask);
+  if (numbers.length === 0) return '—';
+  if (numbers.length > 1) return `${numbers.map((n) => ballNameZh(n)).join(' / ')}（任选）`;
+  return ballNameZh(numbers[0] ?? 0);
+}
+
 export interface GViewOptions {
   canvas: HTMLCanvasElement;
 }
@@ -67,6 +123,13 @@ export interface GViewOptions {
 export interface LaunchOptions {
   /** 进度回调（0..1），用于页面上的加载提示 */
   onProgress?: (ratio: number) => void;
+  /**
+   * 每帧回调（M4a 新增）：把 HUD 需要的状态推给页面层。
+   *
+   * `GView` 自己**不碰 DOM**（HUD 在 `view/hud.ts`，由 `main.ts` 装好），
+   * 这样这个类仍然只有「场景 + 相机 + 网格」三件事。
+   */
+  onFrame?: (state: HudState) => void;
 }
 
 /**
@@ -104,6 +167,33 @@ export class GView {
   private ballShadows: BallShadowSet | null = null;
   private stick: StickHandle | null = null;
   private tableFill: BabylonNS.HemisphericLight | null = null;
+
+  // ------------------------------------------------------------ M4a 新增
+
+  /** 第一人称相机（原版唯一的相机；「眼睛即相机」） */
+  private fpcCamera: BabylonNS.TargetCamera | null = null;
+  /** 第一人称控制器（纯逻辑，见 `view/fpc.ts`） */
+  private fpc: FirstPersonController | null = null;
+  /** 本地权威对局（物理 + 判罚 + 球位同步） */
+  private match: LocalMatch | null = null;
+  /** 瞄准辅助线（**简化版**，见 `view/aimOverlay.ts` 文件头） */
+  private aimOverlay: AimOverlay | null = null;
+  /** 当前相机模式 */
+  private camMode: CameraModeValue = CameraMode.FPC;
+
+  /** 每帧回调（HUD） */
+  private onFrame: ((state: HudState) => void) | undefined;
+
+  /**
+   * 上一次画瞄准线用的「瞄准参数指纹」。
+   *
+   * 逐字对应原版的 `s.nPhysicsChanged !== 0`：**只在杆法/方向/力度/仰角真的变过
+   * 才重跑 70 步预测**，否则每帧白烧一次 CPU。
+   */
+  private lastAimKey = '';
+
+  /** 复用的注视点向量（避免每帧 new） */
+  private readonly lookAtVec = vec3(0, 0, 0);
 
   /**
    * 光照探针管理器（球与球杆的 IBL 光源，**必须先于这些材质创建**）。
@@ -281,11 +371,20 @@ export class GView {
       // StandardMaterial，只吃场景灯光）。现在两者都换成 `PcolDyIBLMaterial`——
       // 那个材质**不吃任何场景光源**（defines 里没有 LIGHT 系列、着色器也不引用
       // `vLightData*`），所以补光已经是空转，已移除；球/杆的光照全部来自 IBL 探针。
-      options.onProgress?.(0.9);
+      options.onProgress?.(0.85);
 
-      // ---- 9. 渲染循环 ----
+      // ---- 9. M4a：第一人称相机 + 本地权威对局 + 瞄准线 ----
+      if (options.onFrame) this.onFrame = options.onFrame;
+      await this.setupGameplay();
+      options.onProgress?.(0.95);
+
+      // ---- 10. 渲染循环 ----
       this.engine.runRenderLoop(() => {
-        // 阴影每帧跟随球（球的位置由关键帧播放/物理更新，任何时刻都可能变），
+        // ⚠️ 顺序有讲究（对照原版 `ts._defaultUpdateHandler`）：
+        //   物理推进 → 球位同步 → 相机 → 瞄准线 → 阴影 → 渲染
+        this.tick(this.engine ? this.engine.getDeltaTime() / 1000 : 1 / 60);
+
+        // 阴影每帧跟随球（球的位置由物理更新，任何时刻都可能变），
         // 对应原版渲染循环里的 `syncBalls` 那一段（`1.chunk.js` ≈37628）：
         //   `r.position.y < i ? n.shadow.alpha = 0
         //                     : (n.shadow.alpha = n.shadow.displayAlpha,
@@ -295,6 +394,9 @@ export class GView {
       });
       window.addEventListener('resize', this.onResize);
 
+      // ---- 11. 全局键盘：V 切相机模式（本工程新增，理由见 CameraMode）----
+      window.addEventListener('keydown', this.onGlobalKeyDown);
+
       this.state = ViewState.READY;
       options.onProgress?.(1);
     } catch (err) {
@@ -302,6 +404,322 @@ export class GView {
       this.dispose();
       throw err;
     }
+  }
+
+  /** 全局键（本工程新增的键都在这里，避免与 `fpcInput.ts` 的原版键表混在一起） */
+  private readonly onGlobalKeyDown = (ev: KeyboardEvent): void => {
+    // V = 在第一人称与观察相机之间切换
+    if (ev.keyCode === 86 && !ev.altKey && !ev.metaKey) {
+      ev.preventDefault();
+      this.setCameraMode(this.camMode === CameraMode.FPC ? CameraMode.OBSERVER : CameraMode.FPC);
+    }
+  };
+
+  /**
+   * M4a 的装配：建第一人称相机、本地权威对局与瞄准线。
+   *
+   * ⚠️ **球的渲染位置与物理位置同源**（本方法的 R4 断言就在这里）：
+   *    两者都用 `@pcol/sim-core` 的 `parseBallSet(BALL_SET)` 建，
+   *    所以 `ballMeshes[i]` 与 `world.balls[i]` 下标与坐标一一对应。
+   *    下面 `LocalMatch` 的构造会立刻 `syncBalls()`，并用
+   *    `maxMeshPhysicsDelta()` 断言这件事——不同源就当场抛错，而不是「打一杆才发现错位」。
+   */
+  private async setupGameplay(): Promise<void> {
+    if (!this.scene || !this.balls) return;
+
+    // ---- 碰撞网格：从原版同一个 URL 取（`/config/tiger-club-sno-rgb.json`）----
+    const res = await fetch(COLLISION_MESH_URL);
+    if (!res.ok) {
+      throw new Error(`碰撞网格加载失败：${res.status} ${COLLISION_MESH_URL}`);
+    }
+    const meshJson = (await res.json()) as CollisionMeshJson;
+
+    // ---- 本地权威对局：物理世界就在客户端这一侧（M4b 会搬到服务端）----
+    this.match = new LocalMatch({
+      mesh: meshJson,
+      actors: this.balls.meshes,
+      mySeat: 0,
+      onShotFinished: (record) => this.onShotResult(record),
+    });
+
+    const delta = this.match.maxMeshPhysicsDelta();
+    if (delta > 1e-9) {
+      throw new Error(
+        `球的渲染位置与物理位置不同源！最大偏差 ${delta} m。` +
+          '两处必须都用 sim-core 的 parseBallSet(BALL_SET)（见 view/localMatch.ts 文件头）。',
+      );
+    }
+    console.info(
+      `[pcol] 物理世界就绪：${this.match.world.balls.length} 球，` +
+        `渲染/物理球位最大偏差 = ${delta}`,
+    );
+
+    // ---- 第一人称相机 ----
+    this.fpc = new FirstPersonController({
+      x: PLAY_AREA.position.x,
+      y: PLAY_AREA.position.y,
+      z: PLAY_AREA.position.z,
+    });
+    // 先跑一帧把位姿算出来，再把视角摆正到「看着球桌中心」
+    const cue = this.match.cueBallState();
+    this.fpc.update(0, cue);
+    this.fpc.resetLook();
+
+    const cam = new BABYLON.TargetCamera(
+      'fpc-camera',
+      vec3(this.fpc.pose.eye.x, this.fpc.pose.eye.y, this.fpc.pose.eye.z),
+      this.scene,
+    );
+    cam.fov = CAMERA.fov;
+    cam.minZ = CAMERA.minZ;
+    cam.setTarget(vec3(this.fpc.pose.lookAt.x, this.fpc.pose.lookAt.y, this.fpc.pose.lookAt.z));
+    /*
+     * FPC 由我们自己的输入层驱动，**不挂 Babylon 的相机输入**。
+     *
+     * ⚠️ 这里刻意用基类 `TargetCamera` 而不是 `FreeCamera`：
+     *    `FreeCamera` 自带 `inputs` 输入管理器（键盘/鼠标会去改它的 rotation），
+     *    而我们的 `FirstPersonController` 已经算好了 `position` 与 `lookAt`，
+     *    两者同时写相机会互相打架。`TargetCamera` 没有 `inputs`，正好干净。
+     *    （原版也是 `new s.TargetCamera("defCam", …)` + 手写 `lockedTarget`。）
+     */
+    this.fpcCamera = cam;
+    this.applyCameraMode();
+
+    // ---- 瞄准辅助线（简化版）----
+    this.aimOverlay = createAimOverlay(this.scene, this.match.world.cueBall?.radius ?? 0.02625);
+  }
+
+  // ------------------------------------------------------------ 每帧逻辑
+
+  /**
+   * 每帧推进（M4a 的核心）。
+   *
+   * 顺序对照原版 `ts._defaultUpdateHandler`：
+   * ```
+   * 1. 物理推进（有球醒着才 step）          原版：if (0 !== i.nAwakened) i.step(n)
+   * 2. 球位同步到网格                       原版：e.syncBalls(i.getBalls(), i.evolution)
+   * 3. 出杆后 0.5 s 自动站起                原版：(this._strokToStandUpDelay -= n) < 0 && gotoState0()
+   * 4. 瞄准态且参数变过 → 重算预测并画线     原版：s.nPhysicsChanged !== 0 && i.predict(...)
+   * 5. 球杆跟随瞄准方向                     原版：_stickCtl.render(...)
+   * 6. 相机                                 原版：LerpToRef(bodyPosition, headCtl.position, stateRatio, camera.position)
+   * ```
+   */
+  private tick(dt: number): void {
+    const match = this.match;
+    const fpc = this.fpc;
+    if (!match || !fpc) return;
+
+    // ---- 1/2/3 ----
+    match.update(dt);
+    if (match.consumeAutoStand()) {
+      fpc.setLocalState(FpcState.STAND, false, match.cueBallState());
+    }
+
+    const cue = match.cueBallState();
+
+    // ---- 4. 相机 ----
+    fpc.update(dt, cue);
+    if (this.camMode === CameraMode.FPC && this.fpcCamera) {
+      const pose = fpc.pose;
+      this.fpcCamera.position.set(pose.eye.x, pose.eye.y, pose.eye.z);
+      this.lookAtVec.set(pose.lookAt.x, pose.lookAt.y, pose.lookAt.z);
+      this.fpcCamera.setTarget(this.lookAtVec);
+    }
+
+    // ---- 5. 瞄准线 + 球杆 ----
+    this.tickAim(match, fpc, cue);
+
+    // ---- 6. HUD ----
+    this.onFrame?.(this.hudState());
+  }
+
+  /** 瞄准预测线 + 球杆姿态 */
+  private tickAim(
+    match: LocalMatch,
+    fpc: FirstPersonController,
+    cue: CueBallState | null,
+  ): void {
+    /*
+     * 原版球杆的可见性是跟**状态过渡比例**走的（`Ci.render`）：
+     * ```js
+     * render(t) { 0 === this._stateRatio ? t.isVisible = !1 : (t.isVisible = !0, ...手写 _worldMatrix...) }
+     * ```
+     * 即**站着时看不到球杆**，蹲下瞄准时才出现。
+     * 但 `tools/smoke_render.py` 的球堆特写要靠 `focusOnBalls()` 一帧里同时看到
+     * 母球、彩球、红球堆与整根球杆来核对姿态——所以那个取证入口会显式把杆打开
+     * （见 `focusOnBalls`），游戏内仍按原版规则。
+     */
+    const aiming = fpc.isAiming;
+    const stickVisible = aiming || this.camMode === CameraMode.OBSERVER;
+    this.stick?.setVisible(stickVisible);
+
+    if (cue) {
+      const yaw = fpc.currentAimYaw;
+      this.stick?.aimAt(vec3(cue.x, cue.y, cue.z), vec3(Math.cos(yaw), 0, Math.sin(yaw)));
+    }
+
+    const showAim = aiming && this.camMode === CameraMode.FPC && match.phase === MatchPhase.READY;
+    if (!showAim) {
+      this.aimOverlay?.setVisible(false);
+      this.lastAimKey = '';
+      return;
+    }
+
+    // 「参数变过没有」的指纹（原版 `nPhysicsChanged`）
+    const params = fpc.shotParams();
+    const key = [
+      params.aimYaw.toFixed(5),
+      params.aimPitch.toFixed(4),
+      params.power.toFixed(4),
+      params.sideSpin.toFixed(3),
+      params.verticalSpin.toFixed(3),
+    ].join('|');
+
+    if (key !== this.lastAimKey) {
+      this.lastAimKey = key;
+      const prediction = match.predict(params);
+      this.aimOverlay?.setVisible(true);
+      this.aimOverlay?.update(prediction, this.isAimTargetLegal(prediction?.targetNumber ?? -1));
+    }
+  }
+
+  /** 预测命中的那颗球是不是当前目标球（对应原版 `setColorValid(Math.pow(2, targetNumber) & ballOn)`） */
+  private isAimTargetLegal(targetNumber: number): boolean {
+    if (!this.match || targetNumber < 0) return true;
+    const mask = this.match.ballOnMask;
+    if (mask === COLOUR_ALL) return targetNumber >= 2 && targetNumber <= 7;
+    return (mask & (1 << targetNumber)) !== 0;
+  }
+
+  // ------------------------------------------------------------ 出杆
+
+  /**
+   * 用当前的 FPC 瞄准参数出杆。
+   *
+   * ⚠️ **不自己造 `strokeVars`**：`ShotParams` 交给 `LocalMatch.shoot()`，
+   *    由它调 `sim-core` 的 `buildStrokeVars()`（任务书硬要求）。
+   */
+  submitShot(): { accepted: boolean; reason?: string } {
+    const match = this.match;
+    const fpc = this.fpc;
+    if (!match || !fpc) return { accepted: false, reason: '对局尚未就绪' };
+    if (!fpc.canSubmitShot(match.isMyTurn)) {
+      return { accepted: false, reason: fpc.isAiming ? '现在不是你的回合' : '先按 W 蹲下瞄准' };
+    }
+    if (match.phase !== MatchPhase.READY) return { accepted: false, reason: '球还在滚动' };
+    const ok = match.shoot(fpc.shotParams());
+    if (!ok) return { accepted: false, reason: '出杆被物理层拒绝' };
+    return { accepted: true };
+  }
+
+  /** 最近一杆的记录（自检探针用） */
+  get lastShot(): ShotRecord | null {
+    return this.match?.lastShot ?? null;
+  }
+
+  /**
+   * 一杆结束：把判罚写进 HUD 的提示框。
+   *
+   * 原版是 `Ve.a.getFoulDescription(t.foulCode)` → `_uiLayer.message("FOUL", …)`
+   * （`1.chunk.js` @167695），本工程直接吃 `AdjudicateResult` 的
+   * `reasons`（插件英文原文）+ `advanceFrame` 的中文 `notes`。
+   */
+  private onShotResult(record: ShotRecord): void {
+    const { judge, advance } = record;
+
+    if (judge.foulCode !== 0) {
+      const potted = record.pottedIndices.map((i) => this.match?.world.balls[i]?.number ?? i);
+      const pottedText =
+        potted.length > 0 ? `（落袋：${potted.map((n) => ballNameZh(n)).join('、')}）` : '';
+      this.setMessage(
+        `犯规：${judge.reasons.join('；') || '见犯规码'}${pottedText} —— 罚 ${advance.penaltyPoints} 分给对手`,
+        'error',
+      );
+      return;
+    }
+
+    if (judge.score > 0) {
+      this.setMessage(`打进 +${judge.score} 分${advance.notes.length ? ' · ' + advance.notes.join('；') : ''}`, 'info');
+      return;
+    }
+
+    this.setMessage(advance.notes.join('；') || '本杆未得分', 'warn');
+  }
+
+  /** 本地权威对局（自检探针用） */
+  get localMatch(): LocalMatch | null {
+    return this.match;
+  }
+
+  /** 第一人称控制器（自检探针 / 输入层用） */
+  get firstPersonController(): FirstPersonController | null {
+    return this.fpc;
+  }
+
+  /** 当前相机模式 */
+  get cameraMode(): CameraModeValue {
+    return this.camMode;
+  }
+
+  /** 切换相机模式（`V` 键与 `focusOnBalls()` 用） */
+  setCameraMode(mode: CameraModeValue): void {
+    this.camMode = mode;
+    this.applyCameraMode();
+  }
+
+  private applyCameraMode(): void {
+    if (!this.scene) return;
+    if (this.camMode === CameraMode.FPC && this.fpcCamera) {
+      this.camera?.detachControl(this.canvas);
+      this.scene.activeCamera = this.fpcCamera;
+      return;
+    }
+    this.scene.activeCamera = this.camera;
+    this.camera?.attachControl(this.canvas, true);
+  }
+
+  // ------------------------------------------------------------ HUD 状态
+
+  /** 把当前状态打包成 HUD 要的形状（`view/hud.ts` 只读它） */
+  hudState(): HudState {
+    const fpc = this.fpc;
+    const match = this.match;
+    const state: FpcStateValue = fpc?.localState ?? FpcState.STAND;
+    const isMyTurn = match?.isMyTurn ?? false;
+    const phase = match?.phase ?? MatchPhase.READY;
+    const frame = match?.frame;
+
+    return {
+      // 观察相机下隐藏 HUD（理由见 `view/hud.ts` 的 `HudState.visible`）
+      visible: this.camMode === CameraMode.FPC,
+      fpcState: state,
+      squatted: fpc?.isSquatting ?? false,
+      power: fpc?.currentPower ?? 0,
+      sideSpin: fpc?.sideSpin ?? 0,
+      verticalSpin: fpc?.verticalSpin ?? 0,
+      elevationDeg: ((fpc?.currentElevation ?? 0) * 180) / Math.PI,
+      isMyTurn,
+      canShoot: (fpc?.canSubmitShot(isMyTurn) ?? false) && phase === MatchPhase.READY,
+      phase,
+      ballOnText: describeBallOn(match?.ballOnMask ?? 0),
+      scores: [frame?.players[0]?.score ?? 0, frame?.players[1]?.score ?? 0],
+      currentBreak: frame?.players[frame.playerIndex]?.break ?? 0,
+      playerIndex: frame?.playerIndex ?? 0,
+      mySeat: 0,
+      inHand: match?.inHand ?? false,
+      message: this.lastMessage,
+      messageKind: this.lastMessageKind,
+    };
+  }
+
+  /** 最近一条给 HUD 的提示（出杆/判罚） */
+  private lastMessage: string | null = null;
+  private lastMessageKind: HudState['messageKind'] = 'info';
+
+  /** 设置 HUD 提示（`main.ts` 与一杆结束的回调都会调它） */
+  setMessage(message: string | null, kind: HudState['messageKind'] = 'info'): void {
+    this.lastMessage = message;
+    this.lastMessageKind = kind;
   }
 
   /**
@@ -348,8 +766,24 @@ export class GView {
    *    （拍出过一张「只有一根黑杆」的特写）；
    * 2. **不要用太小的半径**——半径小了只看得到半张台，母球与球杆会出画。
    *    这里按「整张台 + 母球 + 红球堆都在画面内」取景。
+   *
+   * ## M4a 补充：这个方法会**强制切到观察相机**
+   *
+   * 理由：它是**渲染取证入口**——`tools/smoke_render.py --closeup` 与
+   * `tools/sample_colors.py` 的台呢/木框定量比对都建立在「这个固定机位」上。
+   * M4a 之后默认相机变成 FPC（贴着台面的低视角），若这里不改相机，
+   * 特写图会变法，与基准截图的 ΔRGB 对比立刻失效——
+   * 那是把「相机变了」误读成「材质退化了」。所以：
+   *
+   * ```
+   * focusOnBalls()  ⇒  camMode = OBSERVER（机位与 M1-2 完全一致）
+   *                    stick 强制可见（一帧里要看清球杆姿态）
+   * ```
    */
   focusOnBalls(radius = 2.7): void {
+    this.setCameraMode(CameraMode.OBSERVER);
+    // 取证需要看到球杆姿态；游戏内 STAND 是看不到杆的（原版 `Ci.render` 的规则）
+    this.stick?.setVisible(true);
     const target = vec3(PLAY_AREA.position.x, PLAY_AREA.position.y + 0.05, PLAY_AREA.position.z);
     // 从球台一角斜俯视，一帧里同时看到母球、彩球、红球堆与整根球杆
     this.setCameraPose(target, radius, Math.PI * 1.25, Math.PI / 3.2);
@@ -408,16 +842,26 @@ export class GView {
    *    本方法只做**插值显示**，不参与任何判定。
    */
   applyFrame(_trace: unknown, _frame: number, _alpha: number): void {
-    throw new Error('GView.applyFrame 尚未实现（M4a）');
+    throw new Error('GView.applyFrame 尚未实现（M4b，需要服务端下发 Trace）');
   }
 
   dispose(): void {
     window.removeEventListener('resize', this.onResize);
+    window.removeEventListener('keydown', this.onGlobalKeyDown);
     this.engine?.stopRenderLoop();
 
     // 先释放自己造的东西，再释放场景（场景 dispose 会连带清掉挂在它上面的网格）
     this.tableFill?.dispose();
     this.tableFill = null;
+    // 瞄准线（LinesMesh）先于场景释放，避免留下悬挂引用
+    this.aimOverlay?.dispose();
+    this.aimOverlay = null;
+    this.fpcCamera?.dispose();
+    this.fpcCamera = null;
+    this.fpc = null;
+    // ⚠️ `LocalMatch` 持有 sim-core 的 `World`（纯数据，没有 GPU 资源），
+    //    直接丢引用即可；它**不持有**任何 Babylon 对象（只写了 actor 的位置）
+    this.match = null;
     this.stick?.dispose();
     // 阴影先于球释放（原版 `_disposeBallMesh`：`t.shadow && (t.shadow.dispose(), t.shadow = null), t.dispose()`）
     this.ballShadows?.dispose();

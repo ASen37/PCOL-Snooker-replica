@@ -1,0 +1,403 @@
+/**
+ * HUD（DOM，**不引入前端框架**）。
+ *
+ * ## 决议依据（docs/10 §10.1 的 O1）
+ *
+ * > **UI 层先不引入前端框架**。原版 UI（菜单 / 难度选择 / 计分板 / 提示条）是
+ * > 手写 DOM + `index.css`（15 KB），可原样复用，仅把点击事件改为发 WebSocket 消息。
+ *
+ * 所以这里全部用 `document.createElement`，样式放 `src/hud.css`。
+ *
+ * ## 文案来源：`1.chunk.js` 的 UI 模板（**逐字抄录，不自己编**）
+ *
+ * 底部提示条（@264493）：
+ * ```html
+ * <div class="shortcuts-bar">
+ *   <div class="shortcut-group no-drag stand-group">
+ *     <div class="shortcut-item aim-key"><span class="kb">W</span>AIM</div>
+ *     <div class="shortcut-item"><span class="kb">X</span>CROUCH</div>
+ *     <div class="shortcut-item pickup-key"><span class="kb">P</span>PLACE BALL</div>
+ *   </div>
+ *   <div class="shortcut-group no-drag aim-group">
+ *     <div class="shortcut-item"><span class="kb">S</span>STAND</div>
+ *     <div class="shortcut-item"><span class="kb">SPACE</span>SHOT</div>
+ *     <div class="shortcut-item"><span class="kb assi-key">Alt</span><span class="plus-icon sprite"></span><span class="m-d-i sprite"></span>ADD SPIN</div>
+ *     <div class="shortcut-item"><span class="kb">C</span>CLEAR SPIN</div>
+ *     <div class="shortcut-item"><span class="m-w-i sprite"></span>SET POWER</div>
+ *     <div class="shortcut-item"><span class="kb assi-key">Alt</span><span class="plus-icon sprite"></span><span class="m-w-i sprite"></span>ELEVATION</div>
+ *   </div>
+ *   <a class="more-button">...</a>
+ * </div>
+ * ```
+ *
+ * 帮助面板（@264430 起）：
+ * ```html
+ * <section><h3 class="subhead-section">GENERAL</h3>
+ *   <section class="basic-controls-img"></section></section>
+ * <section><h3 class="subhead-section">STANDING</h3>
+ *   <label>AIM</label>        <span class="kb">W</span><span class="ps"> (WHEN YOUR TURN)</span>
+ *   <label>CROUCH</label>     <span class="kb">X</span>
+ *   <label>PLACE BALL</label> <span class="kb">P</span><span class="ps"> (WHEN BALL IN HAND)</span></section>
+ * <section><h3 class="subhead-section">AIMING</h3>
+ *   <label>SHOT</label>       <span class="kb">SPACE</span>
+ *   <label>ADD SPIN</label>   <span class="kb assi-key">Alt</span>+&lt;mouse drag&gt;
+ *   <label>CLEAR SPIN</label> <span class="kb">C</span>
+ *   <label>SET POWER</label>  &lt;mouse wheel&gt;
+ *   <label>ELEVATION</label>  <span class="kb assi-key">Alt</span>+&lt;mouse wheel&gt;
+ *   <label>STAND</label>      <span class="kb">S</span></section>
+ * ```
+ *
+ * ## 🔴 两处**如实标注**的资源缺口
+ *
+ * 1. 原版提示条里 `ADD SPIN` / `SET POWER` / `ELEVATION` 后面跟的是
+ *    **精灵图图标**：`.m-d-i`（36×45，鼠标拖动）与 `.m-w-i`（17×26，鼠标滚轮），
+ *    图源是 `d73140d10f68139d2e8571c275106f8d.png`（114×114 精灵图，
+ *    见 `reverse/page/index.css` 的 `.sprite` 规则）。
+ *    **那张图仓库里没有**（`assets/page/` 只有加载图标与海报），
+ *    所以本实现改用等义文字 `MOUSE DRAG` / `MOUSE WHEEL`。
+ * 2. 帮助面板的 `GENERAL` 段是一张图（`.basic-controls-img` →
+ *    `55fb3a149e6ca62215283ef802a8e674.png`，455×143），同样**缺失**，
+ *    这里用一张同义的文字表代替（内容取自同一份键表）。
+ *
+ * `assets/texture/rgbnt.png` 与 HUD **无关**：它在 `1.chunk.js`、`0.chunk.js`、
+ * `reverse/page/*` 里**一次都没有被引用**（已用全串搜索确认），是未被使用的遗留资源。
+ */
+
+import { FpcState, type FpcStateValue } from './fpc.js';
+import type { MatchPhaseValue } from './localMatch.js';
+
+/** HUD 每帧要显示的全部状态 */
+export interface HudState {
+  /**
+   * HUD 整体是否可见。
+   *
+   * ⚠️ 观察相机（`CameraMode.OBSERVER`）下**隐藏** HUD，两个理由：
+   * 1. 观察模式就是「检查画面」用的，不该被 UI 挡住；
+   * 2. 🔴 **`tools/sample_colors.py` 的定量比对会失效**——
+   *    `tools/smoke_render.py` 的 `#render-canvas` 截图是「页面按元素框裁剪」，
+   *    叠在画布上的 HUD 会一起被拍进去；而计分条的橙色底
+   *    `rgba(255,174,47,.9)` 正好落进 `sample_colors.py` 的 `wood` 分类
+   *    （`r > g*1.15 && g >= b && r > 60`），会把「木框变亮了」这种**假退化**报出来。
+   */
+  readonly visible: boolean;
+  /** 维度 A：站 / 蹲 */
+  readonly fpcState: FpcStateValue;
+  /** 是否按住蹲下键 */
+  readonly squatted: boolean;
+  /** 力度 0..1 */
+  readonly power: number;
+  /** 左右塞 −1..1 */
+  readonly sideSpin: number;
+  /** 高低杆 −1..1 */
+  readonly verticalSpin: number;
+  /** 仰角（度） */
+  readonly elevationDeg: number;
+  /** 维度 B：是否轮到本人 */
+  readonly isMyTurn: boolean;
+  /** 是否可以出杆（= AIM && MY_TURN && READY） */
+  readonly canShoot: boolean;
+  /** 对局阶段 */
+  readonly phase: MatchPhaseValue;
+  /** 当前目标球描述（中文，来自 `ballOnNumbers`） */
+  readonly ballOnText: string;
+  /** 双方比分 */
+  readonly scores: readonly [number, number];
+  /** 当前单杆得分 */
+  readonly currentBreak: number;
+  /** 当前击球方（0/1） */
+  readonly playerIndex: number;
+  /** 我的座位 */
+  readonly mySeat: number;
+  /** 母球是否手中球 */
+  readonly inHand: boolean;
+  /** 一行提示（最近一杆判罚 / 犯规 / 操作反馈） */
+  readonly message: string | null;
+  /** 提示的语气 */
+  readonly messageKind: 'info' | 'warn' | 'error';
+}
+
+/** 提示条的两种分组（对应原版 CSS 的 `.stand-group` / `.aim-group`） */
+export type ShortcutGroup = 'stand' | 'aim';
+
+/** 直接抄自 `1.chunk.js` 提示条的条目 */
+export interface ShortcutSpec {
+  /** 键帽文字（`<span class="kb">` 里的内容） */
+  readonly key: string;
+  /** 说明文字 */
+  readonly label: string;
+  /** 是否 `Alt` + 鼠标的组合键（原版是 `kb assi-key` + 加号 + 图标） */
+  readonly plus?: boolean;
+  /** 组合键里鼠标部分的文字（替代缺失的精灵图图标） */
+  readonly mouse?: string;
+}
+
+/** 站立分组（原版 `shortcuts-bar` 的 `stand-group`，逐字） */
+export const STAND_SHORTCUTS: readonly ShortcutSpec[] = [
+  { key: 'W', label: 'AIM' },
+  { key: 'X', label: 'CROUCH' },
+  { key: 'P', label: 'PLACE BALL' },
+];
+
+/** 瞄准分组（原版 `shortcuts-bar` 的 `aim-group`，逐字） */
+export const AIM_SHORTCUTS: readonly ShortcutSpec[] = [
+  { key: 'S', label: 'STAND' },
+  { key: 'SPACE', label: 'SHOT' },
+  { key: 'Alt', label: 'ADD SPIN', plus: true, mouse: 'MOUSE DRAG' },
+  { key: 'C', label: 'CLEAR SPIN' },
+  { key: '', label: 'SET POWER', mouse: 'MOUSE WHEEL' },
+  { key: 'Alt', label: 'ELEVATION', plus: true, mouse: 'MOUSE WHEEL' },
+];
+
+/** 帮助面板（原版 `controlsGuideBox` 的结构与文案） */
+export const HELP_SECTIONS: readonly { title: string; rows: readonly ShortcutSpec[] }[] = [
+  {
+    title: 'STANDING',
+    rows: [
+      { key: 'W / ↑', label: 'AIM' },
+      { key: 'X', label: 'CROUCH (HOLD)' },
+      { key: 'P', label: 'PLACE BALL' },
+      { key: 'A / ←  D / →', label: 'WALK AROUND THE TABLE' },
+    ],
+  },
+  {
+    title: 'AIMING',
+    rows: [
+      { key: 'S / ↓', label: 'STAND' },
+      { key: 'SPACE', label: 'SHOT' },
+      { key: 'Alt', label: 'ADD SPIN', plus: true, mouse: 'MOUSE DRAG' },
+      { key: 'C', label: 'CLEAR SPIN' },
+      { key: '', label: 'SET POWER', mouse: 'MOUSE WHEEL' },
+      { key: 'Alt', label: 'ELEVATION', plus: true, mouse: 'MOUSE WHEEL' },
+      { key: 'R', label: 'RESET LOOK' },
+    ],
+  },
+  {
+    title: 'GENERAL',
+    rows: [
+      { key: '/', label: 'SHOW / HIDE THIS GUIDE' },
+      { key: 'V', label: 'TOGGLE OBSERVER CAMERA（本工程新增，方便检查画面）' },
+    ],
+  },
+];
+
+function el<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  className?: string,
+  text?: string,
+): HTMLElementTagNameMap[K] {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+/** 渲染一个键位组合（键帽 + 加号 + 鼠标图标文字） */
+function shortcutItem(spec: ShortcutSpec): HTMLElement {
+  const item = el('div', 'shortcut-item');
+  if (spec.key) {
+    const kb = el('span', spec.plus ? 'kb assi-key' : 'kb', spec.key);
+    item.appendChild(kb);
+  }
+  if (spec.plus) item.appendChild(el('span', 'plus-icon', '+'));
+  if (spec.mouse) item.appendChild(el('span', 'mouse-icon', spec.mouse));
+  item.appendChild(document.createTextNode(spec.label));
+  return item;
+}
+
+/**
+ * 游戏 HUD。
+ *
+ * ⚠️ 它**只读**状态、只写 DOM；不认识 `World`、也不认识 Babylon。
+ *    状态由 `gview.ts` 每帧灌进来（`update(state)`）。
+ */
+export class GameHud {
+  private readonly root: HTMLElement;
+  private readonly shortcutsBar: HTMLElement;
+  private readonly standGroup: HTMLElement;
+  private readonly aimGroup: HTMLElement;
+  private readonly statusBox: HTMLElement;
+  private readonly scoreBar: HTMLElement;
+  private readonly powerFill: HTMLElement;
+  private readonly powerText: HTMLElement;
+  private readonly spinDot: HTMLElement;
+  private readonly spinPad: HTMLElement;
+  private readonly stateText: HTMLElement;
+  private readonly turnText: HTMLElement;
+  private readonly ballOnText: HTMLElement;
+  private readonly elevationText: HTMLElement;
+  private readonly messageBox: HTMLElement;
+  private readonly helpBox: HTMLElement;
+  private readonly crosshair: HTMLElement;
+
+  private helpVisible = false;
+  /** 上一次提示的语气，避免每帧重设 class */
+  private lastMessageKind: HudState['messageKind'] | null = null;
+  private lastMessage: string | null = null;
+
+  constructor(root?: HTMLElement | null) {
+    this.root = root ?? document.querySelector<HTMLElement>('#hud') ?? document.body;
+    this.root.classList.add('pcol-hud');
+
+    // ---- 准星 ----
+    this.crosshair = el('div', 'pcol-crosshair', '+');
+    this.root.appendChild(this.crosshair);
+
+    // ---- 计分条 ----
+    this.scoreBar = el('div', 'pcol-scorebar');
+    this.root.appendChild(this.scoreBar);
+
+    // ---- 状态面板（左下） ----
+    this.statusBox = el('div', 'pcol-status');
+    const mkRow = (label: string): HTMLElement => {
+      const row = el('div', 'row');
+      row.appendChild(el('span', 'label', label));
+      const value = el('span', 'value');
+      row.appendChild(value);
+      this.statusBox.appendChild(row);
+      return value;
+    };
+    this.stateText = mkRow('STATE');
+    this.turnText = mkRow('TURN');
+    this.ballOnText = mkRow('BALL ON');
+    this.elevationText = mkRow('ELEVATION');
+
+    // 力度条
+    const pwRow = el('div', 'row bar-row');
+    pwRow.appendChild(el('span', 'label', 'POWER'));
+    const track = el('div', 'power-track');
+    this.powerFill = el('i', 'power-fill');
+    track.appendChild(this.powerFill);
+    pwRow.appendChild(track);
+    this.powerText = el('span', 'value', '0%');
+    pwRow.appendChild(this.powerText);
+    this.statusBox.appendChild(pwRow);
+
+    // 杆法盘（一个小圆 + 一个点）
+    const spinRow = el('div', 'row bar-row');
+    spinRow.appendChild(el('span', 'label', 'SPIN'));
+    this.spinPad = el('div', 'spin-pad');
+    this.spinDot = el('i', 'spin-dot');
+    this.spinPad.appendChild(this.spinDot);
+    spinRow.appendChild(this.spinPad);
+    spinRow.appendChild(el('span', 'value spin-hint', 'Alt+DRAG · C=CLEAR'));
+    this.statusBox.appendChild(spinRow);
+
+    this.root.appendChild(this.statusBox);
+
+    // ---- 提示条（右下） ----
+    this.shortcutsBar = el('div', 'shortcuts-bar');
+    this.standGroup = el('div', 'shortcut-group no-drag stand-group');
+    for (const s of STAND_SHORTCUTS) this.standGroup.appendChild(shortcutItem(s));
+    this.aimGroup = el('div', 'shortcut-group no-drag aim-group');
+    for (const s of AIM_SHORTCUTS) this.aimGroup.appendChild(shortcutItem(s));
+    this.shortcutsBar.appendChild(this.standGroup);
+    this.shortcutsBar.appendChild(this.aimGroup);
+    const more = el('a', 'more-button', '...');
+    more.addEventListener('click', () => this.toggleHelp());
+    this.shortcutsBar.appendChild(more);
+    this.root.appendChild(this.shortcutsBar);
+
+    // ---- 消息框 ----
+    this.messageBox = el('div', 'pcol-message');
+    this.root.appendChild(this.messageBox);
+
+    // ---- 帮助面板 ----
+    this.helpBox = el('div', 'pcol-help hidden');
+    const head = el('h3', 'head', 'CONTROLS');
+    this.helpBox.appendChild(head);
+    for (const section of HELP_SECTIONS) {
+      this.helpBox.appendChild(el('h4', 'subhead-section', section.title));
+      for (const row of section.rows) {
+        const line = el('div', 'flex-section');
+        line.appendChild(el('label', '', row.label));
+        line.appendChild(shortcutItem({ ...row, label: '' }));
+        this.helpBox.appendChild(line);
+      }
+    }
+    this.helpBox.appendChild(
+      el(
+        'p',
+        'footnote',
+        '鼠标拖动图标与 GENERAL 示意图在原版是两张 PNG 精灵图，本仓库未抓到（assets/page/ 只有加载图标与海报），此处用等义文字代替。',
+      ),
+    );
+    this.root.appendChild(this.helpBox);
+  }
+
+  /** 帮助面板开关（`/` 键与提示条右端的 `...`） */
+  toggleHelp(): void {
+    this.helpVisible = !this.helpVisible;
+    this.helpBox.classList.toggle('hidden', !this.helpVisible);
+  }
+
+  /** 每帧刷新。**只在值真的变了才写 DOM**，避免无谓的重排。 */
+  update(state: HudState): void {
+    // ---- 整体显隐（观察相机下隐藏，理由见 HudState.visible）----
+    this.root.classList.toggle('pcol-hud-hidden', !state.visible);
+
+    // ---- 提示条分组（原版 `allowAim()` 切换的就是这两组的可见性） ----
+    const aiming = state.fpcState === FpcState.AIM;
+    this.standGroup.classList.toggle('hidden', aiming);
+    this.aimGroup.classList.toggle('hidden', !aiming);
+
+    // ---- 状态 ----
+    this.stateText.textContent = aiming
+      ? state.squatted
+        ? 'AIM (CROUCHING)'
+        : 'AIM'
+      : state.squatted
+        ? 'STAND (CROUCHING)'
+        : 'STAND';
+    this.stateText.classList.toggle('ok', state.canShoot);
+    this.turnText.textContent = state.isMyTurn
+      ? state.phase === 0
+        ? `YOURS (P${state.playerIndex + 1})`
+        : 'YOURS — BALLS ROLLING'
+      : `WAITING (P${state.playerIndex + 1})`;
+    this.turnText.classList.toggle('ok', state.isMyTurn);
+    this.ballOnText.textContent = `${state.ballOnText}${state.inHand ? ' · IN HAND' : ''}`;
+    this.elevationText.textContent = `${state.elevationDeg.toFixed(1)}°`;
+
+    // ---- 力度 ----
+    const pct = Math.round(state.power * 100);
+    this.powerFill.style.width = `${pct}%`;
+    this.powerText.textContent = `${pct}%`;
+
+    // ---- 杆法：把点画在小圆盘里（右 = +x，上 = 高杆） ----
+    const px = 8 + state.sideSpin * 7;
+    const py = 8 - state.verticalSpin * 7;
+    this.spinDot.style.left = `${px}px`;
+    this.spinDot.style.top = `${py}px`;
+    this.spinPad.classList.toggle('active', state.sideSpin !== 0 || state.verticalSpin !== 0);
+
+    // ---- 计分 ----
+    this.scoreBar.replaceChildren(
+      this.playerChip(0, state),
+      this.playerChip(1, state),
+      el('div', 'brk', `BREAK ${state.currentBreak}`),
+    );
+
+    // ---- 消息 ----
+    if (state.message !== this.lastMessage || state.messageKind !== this.lastMessageKind) {
+      this.lastMessage = state.message;
+      this.lastMessageKind = state.messageKind;
+      this.messageBox.textContent = state.message ?? '';
+      this.messageBox.className = `pcol-message ${state.messageKind}`;
+      this.messageBox.classList.toggle('hidden', !state.message);
+    }
+  }
+
+  private playerChip(index: number, state: HudState): HTMLElement {
+    const chip = el('div', 'player');
+    chip.classList.toggle('active', index === state.playerIndex);
+    chip.classList.toggle('me', index === state.mySeat);
+    chip.appendChild(el('span', 'name', `P${index + 1}${index === state.mySeat ? ' (YOU)' : ''}`));
+    chip.appendChild(el('span', 'pts', String(state.scores[index] ?? 0)));
+    return chip;
+  }
+
+  dispose(): void {
+    this.root.replaceChildren();
+    this.root.classList.remove('pcol-hud');
+  }
+}

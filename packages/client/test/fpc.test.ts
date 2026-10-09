@@ -1,0 +1,372 @@
+/**
+ * 第一人称控制器（`view/fpc.ts`）的**纯逻辑**单元测试。
+ *
+ * 为什么这个文件能写单测：`fpc.ts` 刻意**不 import 任何 Babylon 符号**
+ * （只做数学与状态机，输出 `pose` 与 `shotParams()`），
+ * 所以它在 Node 里跑得起来。真正的 GPU/相机接线由 `tools/smoke_render.py`
+ * 与 `tools/_shoot_probe.py` 在浏览器里验证。
+ *
+ * ⚠️ 本文件里出现的每一个数值都应当能在 `1.chunk.js` 里找到出处
+ *    （见 `fpc.ts` 文件头的表格）；测试就是把这些出处**钉死**，
+ *    避免以后有人"顺手调一下手感"。
+ */
+import { describe, expect, it } from 'vitest';
+import {
+  FirstPersonController,
+  FPC_TUNING,
+  FpcState,
+  normalizeWheelDelta,
+  PERSON_CONTROLLER,
+} from '../src/view/fpc.js';
+
+const TABLE_CENTER = { x: 0, y: 0.88, z: 0 };
+const CUE = { x: -1.04, y: 0.90625, z: -0.145, radius: 0.02625 };
+
+/** 造一个已经跑过一帧、视角摆正的控制器 */
+function makeFpc(): FirstPersonController {
+  const fpc = new FirstPersonController(TABLE_CENTER);
+  fpc.update(0, CUE);
+  fpc.resetLook();
+  return fpc;
+}
+
+/** 推进 `seconds` 秒（按 60fps 的步长，保证与浏览器里的补间一致） */
+function advance(fpc: FirstPersonController, seconds: number, cue = CUE): void {
+  const steps = Math.ceil(seconds * 60);
+  for (let i = 0; i < steps; i++) fpc.update(1 / 60, cue);
+}
+
+describe('原版常量（1.chunk.js @361 / @6721）', () => {
+  it('personController 逐字一致', () => {
+    expect(PERSON_CONTROLLER.eyeStandHeight).toBe(1.7);
+    expect(PERSON_CONTROLLER.eyeSquatHeight).toBe(1);
+    expect(PERSON_CONTROLLER.innerTrackRadius).toBe(0.38);
+  });
+
+  it('trackInfo 逐字一致', () => {
+    expect(PERSON_CONTROLLER.trackRadius).toBe(2.05);
+    expect(PERSON_CONTROLLER.trackScaleX).toBe(1.55);
+  });
+
+  it('过渡时长与角速度参数逐字一致', () => {
+    expect(FPC_TUNING.stateTweenSeconds).toBe(1.2);
+    expect(FPC_TUNING.squatTweenSeconds).toBe(0.6);
+    expect(FPC_TUNING.orbitSpeed).toBe(0.0018);
+    expect(FPC_TUNING.orbitInertia).toBe(0.82);
+    expect(FPC_TUNING.elevationMax).toBeCloseTo(0.25 * Math.PI, 12);
+    expect(FPC_TUNING.defaultPower).toBe(0.5);
+    expect(FPC_TUNING.powerWheelStep).toBe(5e-4);
+    expect(FPC_TUNING.elevationWheelStep).toBe(2e-4);
+    expect(FPC_TUNING.spinSensitivity).toBe(8e-5);
+    expect(FPC_TUNING.spinAxisRatio).toBe(1.5);
+    expect(FPC_TUNING.spinMaxOffsetFactor).toBe(0.6);
+    expect(FPC_TUNING.aimEyeUp).toBe(0.12);
+    expect(FPC_TUNING.aimEyeBack).toBe(-0.38);
+  });
+});
+
+describe('站立态（STAND）', () => {
+  it('初始眼高 = 1.7 m', () => {
+    const fpc = makeFpc();
+    expect(fpc.localState).toBe(FpcState.STAND);
+    expect(fpc.pose.eye.y).toBeCloseTo(1.7, 9);
+  });
+
+  it('眼睛落在「绕球桌中心」的椭圆轨道上（radius 2.05 × scaleX 1.55）', () => {
+    const fpc = makeFpc();
+    const rx = PERSON_CONTROLLER.trackRadius * PERSON_CONTROLLER.trackScaleX;
+    const rz = PERSON_CONTROLLER.trackRadius;
+    for (let i = 0; i < 24; i++) {
+      fpc.update(1 / 60, CUE);
+      const nx = (fpc.pose.eye.x - TABLE_CENTER.x) / rx;
+      const nz = (fpc.pose.eye.z - TABLE_CENTER.z) / rz;
+      expect(nx * nx + nz * nz).toBeCloseTo(1, 6);
+    }
+  });
+
+  it('眼高永远高于台面（不会穿到台面以下）', () => {
+    const fpc = makeFpc();
+    for (let i = 0; i < 60; i++) {
+      fpc.squatDown();
+      fpc.update(1 / 60, CUE);
+      expect(fpc.pose.eye.y).toBeGreaterThan(TABLE_CENTER.y);
+      expect(fpc.pose.eye.y).toBeGreaterThan(PERSON_CONTROLLER.eyeSquatHeight - 1e-9);
+    }
+  });
+
+  it('按住 X 蹲下 → 0.6 s 后眼高降到 1.0 m；松开回到 1.7 m', () => {
+    const fpc = makeFpc();
+    fpc.squatDown();
+    advance(fpc, 0.3);
+    const mid = fpc.pose.eye.y;
+    expect(mid).toBeLessThan(1.7);
+    expect(mid).toBeGreaterThan(1.0);
+    advance(fpc, 0.4);
+    expect(fpc.pose.eye.y).toBeCloseTo(1.0, 6);
+
+    fpc.standUp();
+    advance(fpc, 0.7);
+    expect(fpc.pose.eye.y).toBeCloseTo(1.7, 6);
+    expect(fpc.isSquatting).toBe(false);
+  });
+});
+
+describe('瞄准态（AIM）：眼睛 = 母球后方 0.38 m、上方 0.12 m', () => {
+  it('过渡 1.2 s 后眼高 ≈ 球心 + 0.12', () => {
+    const fpc = makeFpc();
+    fpc.setAimYaw(0);
+    fpc.setLocalState(FpcState.AIM, false, CUE);
+    advance(fpc, 0.1);
+    expect(fpc.aimTransition).toBeLessThan(1);
+    advance(fpc, 1.3);
+    expect(fpc.aimTransition).toBeCloseTo(1, 6);
+    expect(fpc.pose.eye.y).toBeCloseTo(CUE.y + 0.12, 6);
+    expect(fpc.pose.eye.y).toBeCloseTo(1.02625, 6);
+  });
+
+  it('眼睛在母球的「−瞄准方向」那一侧，距离正好 0.38 m', () => {
+    const fpc = makeFpc();
+    for (const yaw of [0, Math.PI / 2, Math.PI, -1.2, 2.7]) {
+      // ⚠️ 顺序要紧：`setLocalState` 会用「当前站位 → 母球」对齐瞄准角，
+      //    所以必须先切状态、再设角度。
+      fpc.setLocalState(FpcState.AIM, true, CUE);
+      fpc.setAimYaw(yaw);
+      fpc.update(0, CUE);
+      const dx = fpc.pose.eye.x - CUE.x;
+      const dz = fpc.pose.eye.z - CUE.z;
+      expect(Math.hypot(dx, dz)).toBeCloseTo(PERSON_CONTROLLER.innerTrackRadius, 6);
+      // 眼睛方向应当与瞄准方向相反
+      const dot = (dx * Math.cos(yaw) + dz * Math.sin(yaw)) / Math.hypot(dx, dz);
+      expect(dot).toBeCloseTo(-1, 6);
+    }
+  });
+
+  it('注视点 = 母球球心（sideLook = 0 时 lookAtOffset 恰好抵消 locOrigX）', () => {
+    const fpc = makeFpc();
+    fpc.setAimYaw(0.7);
+    fpc.setLocalState(FpcState.AIM, true, CUE);
+    fpc.update(0, CUE);
+    expect(fpc.pose.lookAt.x).toBeCloseTo(CUE.x, 6);
+    expect(fpc.pose.lookAt.y).toBeCloseTo(CUE.y, 6);
+    expect(fpc.pose.lookAt.z).toBeCloseTo(CUE.z, 6);
+  });
+
+  it('进入瞄准时会按「当前站位 → 母球」对齐瞄准角（不瞬移）', () => {
+    const fpc = makeFpc();
+    const eye = { ...fpc.pose.eye };
+    fpc.setLocalState(FpcState.AIM, false, CUE);
+    const expected = Math.atan2(CUE.z - eye.z, CUE.x - eye.x);
+    expect(fpc.currentAimYaw).toBeCloseTo(expected, 9);
+  });
+});
+
+describe('出杆的充要条件（docs/10 §6.2）', () => {
+  it('A==AIM && B==MY_TURN 才可出杆', () => {
+    const fpc = makeFpc();
+    expect(fpc.canSubmitShot(true)).toBe(false); // 站着
+    fpc.setLocalState(FpcState.AIM, true, CUE);
+    expect(fpc.canSubmitShot(true)).toBe(true);
+    expect(fpc.canSubmitShot(false)).toBe(false); // 不是我的回合
+  });
+
+  it('有待决策时不可出杆', () => {
+    const fpc = makeFpc();
+    fpc.setLocalState(FpcState.AIM, true, CUE);
+    fpc.setDecisionState(1);
+    expect(fpc.canSubmitShot(true)).toBe(false);
+  });
+
+  it('决策等待期间维度 A 仍可自由走动（维度正交给出的收益）', () => {
+    const fpc = makeFpc();
+    fpc.setDecisionState(2);
+    const before = { ...fpc.pose.eye };
+    fpc.orbit(false, true);
+    advance(fpc, 0.5);
+    expect(fpc.pose.eye.x).not.toBe(before.x);
+  });
+});
+
+describe('绕桌行走（A/D 一维轨道）', () => {
+  it('AIM 态按 D 会改瞄准角（原版就是靠绕母球转来瞄准）', () => {
+    const fpc = makeFpc();
+    fpc.setLocalState(FpcState.AIM, true, CUE);
+    const yaw0 = fpc.currentAimYaw;
+    fpc.orbit(false, true);
+    advance(fpc, 0.5);
+    expect(fpc.currentAimYaw).not.toBeCloseTo(yaw0, 6);
+  });
+
+  it('STAND 态按 D 会沿椭圆轨道移动，A 反向且惯性使其平滑停下', () => {
+    const fpc = makeFpc();
+    const x0 = fpc.pose.eye.x;
+    fpc.orbit(false, true);
+    advance(fpc, 0.4);
+    const x1 = fpc.pose.eye.x;
+    expect(x1).not.toBeCloseTo(x0, 6);
+
+    // 松手后仍有惯性（不会一帧归零）
+    fpc.orbit(false, false);
+    fpc.update(1 / 60, CUE);
+    const x2 = fpc.pose.eye.x;
+    fpc.update(1 / 60, CUE);
+    expect(fpc.pose.eye.x).not.toBe(x2);
+
+    // 1 秒后应当停下（角速度被 0.82 衰减到阈值以下）
+    advance(fpc, 2);
+    const x3 = fpc.pose.eye.x;
+    advance(fpc, 0.5);
+    expect(fpc.pose.eye.x).toBeCloseTo(x3, 9);
+  });
+});
+
+describe('力度 / 仰角 / 杆法（原版数值）', () => {
+  it('初始力度 = 0.5（原版 activate()）', () => {
+    expect(makeFpc().currentPower).toBe(0.5);
+  });
+
+  it('滚轮步长 5e-4，并夹在 0..1', () => {
+    const fpc = makeFpc();
+    fpc.addPower(200);
+    expect(fpc.currentPower).toBeCloseTo(0.6, 12);
+    fpc.addPower(-10000);
+    expect(fpc.currentPower).toBe(0);
+    fpc.addPower(10000);
+    expect(fpc.currentPower).toBe(1);
+  });
+
+  it('仰角：Alt+滚轮往上（deltaY < 0）变大，上限 0.25π', () => {
+    const fpc = makeFpc();
+    fpc.addElevation(-200);
+    expect(fpc.currentElevation).toBeCloseTo(0.04, 12);
+    fpc.addElevation(-10000);
+    expect(fpc.currentElevation).toBeCloseTo(0.25 * Math.PI, 12);
+    fpc.addElevation(10000);
+    expect(fpc.currentElevation).toBe(0);
+  });
+
+  it('加塞：右拖 = 右塞（正）、上拖 = 高杆（正）', () => {
+    const fpc = makeFpc();
+    fpc.moveSpin(60, -40);
+    expect(fpc.sideSpin).toBeGreaterThan(0);
+    expect(fpc.verticalSpin).toBeGreaterThan(0);
+    // 8e-5 × 60 = 0.0048；maxTipOffset = 0.6R = 0.01575
+    expect(fpc.sideSpin).toBeCloseTo(0.0048 / 0.01575, 6);
+    expect(fpc.verticalSpin).toBeCloseTo(0.0032 / 0.01575, 6);
+  });
+
+  it('加塞：左拖 = 左塞（负）、下拖 = 低杆（负）', () => {
+    const fpc = makeFpc();
+    fpc.moveSpin(-60, 40);
+    expect(fpc.sideSpin).toBeLessThan(0);
+    expect(fpc.verticalSpin).toBeLessThan(0);
+  });
+
+  it('加塞的十字死区：|x/y| > 1.5 时纵向被清零（原版 moveLocTip）', () => {
+    const fpc = makeFpc();
+    fpc.moveSpin(100, -10); // ratio = 10 > 1.5
+    expect(fpc.verticalSpin).toBe(0);
+    expect(fpc.sideSpin).toBeGreaterThan(0);
+
+    const fpc2 = makeFpc();
+    fpc2.moveSpin(10, -100); // ratio = 0.1 < 1/1.5
+    expect(fpc2.sideSpin).toBe(0);
+    expect(fpc2.verticalSpin).toBeGreaterThan(0);
+  });
+
+  it('加塞幅值不超过 1（超出的偏移被等比缩回 maxTipOffset 圆内）', () => {
+    const fpc = makeFpc();
+    for (let i = 0; i < 50; i++) fpc.moveSpin(60, -60);
+    // 斜向拖到底 → 落在 maxTipOffset 圆的 45° 上，两个分量都是 √2/2
+    expect(Math.hypot(fpc.sideSpin, fpc.verticalSpin)).toBeCloseTo(1, 9);
+    expect(fpc.sideSpin).toBeCloseTo(Math.SQRT1_2, 9);
+    expect(fpc.verticalSpin).toBeCloseTo(Math.SQRT1_2, 9);
+  });
+
+  it('C 清塞', () => {
+    const fpc = makeFpc();
+    fpc.moveSpin(60, -40);
+    fpc.clearSpin();
+    expect(fpc.sideSpin).toBe(0);
+    expect(fpc.verticalSpin).toBe(0);
+    // 顺手钉住「没有 -0」这件事（HUD 会显示成 "-0.0"）
+    expect(Object.is(fpc.sideSpin, -0)).toBe(false);
+  });
+
+  it('setSpinNormalized 与 moveSpin 的符号口径一致', () => {
+    const fpc = makeFpc();
+    // ⚠️ 斜向拉满会被缩回半径 1 的圆内（原版 `_updateKissProps` 的 LOC_TIP 分支也是这么做的）
+    fpc.setSpinNormalized(1, 1);
+    expect(fpc.sideSpin).toBeCloseTo(Math.SQRT1_2, 9);
+    expect(fpc.verticalSpin).toBeCloseTo(Math.SQRT1_2, 9);
+
+    // 单轴拉满则是 1
+    fpc.setSpinNormalized(1, 0);
+    expect(fpc.sideSpin).toBeCloseTo(1, 9);
+    expect(fpc.verticalSpin).toBe(0);
+
+    fpc.setSpinNormalized(-0.5, -0.25);
+    expect(fpc.sideSpin).toBeCloseTo(-0.5, 9);
+    expect(fpc.verticalSpin).toBeCloseTo(-0.25, 9);
+  });
+});
+
+describe('shotParams()：交给 sim-core buildStrokeVars 的语义参数', () => {
+  it('仰角直接映射成 aimPitch', () => {
+    const fpc = makeFpc();
+    fpc.setAimYaw(1.234);
+    fpc.setElevation(0.2);
+    fpc.setPower(0.75);
+    fpc.setSpinNormalized(0.4, -0.6);
+    expect(fpc.shotParams()).toEqual({
+      aimYaw: 1.234,
+      aimPitch: 0.2,
+      power: 0.75,
+      sideSpin: 0.4,
+      verticalSpin: -0.6,
+    });
+  });
+});
+
+describe('滚轮归一化（原版 deltaY * (1 + 39 * deltaMode)）', () => {
+  it('像素模式（deltaMode 0）原样', () => {
+    expect(normalizeWheelDelta(120, 0)).toBe(120);
+  });
+  it('行模式（deltaMode 1）放大 40 倍', () => {
+    expect(normalizeWheelDelta(3, 1)).toBe(3 * 40);
+  });
+  it('页模式（deltaMode 2）放大 79 倍', () => {
+    expect(normalizeWheelDelta(1, 2)).toBe(79);
+  });
+});
+
+describe('相机约束（任务书要求：不穿台面、不穿出房间）', () => {
+  it('无论怎么转，眼睛都在轨道/内圈上，不会跑到桌子下面或房间外', () => {
+    const fpc = makeFpc();
+    const rx = PERSON_CONTROLLER.trackRadius * PERSON_CONTROLLER.trackScaleX;
+    const rz = PERSON_CONTROLLER.trackRadius;
+    for (let i = 0; i < 400; i++) {
+      fpc.orbit(i % 80 < 40, i % 80 >= 40);
+      fpc.update(1 / 60, CUE);
+      const d = Math.hypot(
+        (fpc.pose.eye.x - TABLE_CENTER.x) / rx,
+        (fpc.pose.eye.z - TABLE_CENTER.z) / rz,
+      );
+      // 站立轨道是固定的椭圆；圆内圈只在瞄准态出现，两者都在这个椭圆之内
+      expect(d).toBeLessThanOrEqual(1 + 1e-6);
+      expect(fpc.pose.eye.y).toBeGreaterThan(1.0 - 1e-9);
+      expect(fpc.pose.eye.y).toBeLessThan(1.7 + 1e-9);
+    }
+  });
+
+  it('自由看的俯仰被限幅，相机不会翻过头', () => {
+    const fpc = makeFpc();
+    fpc.moveLook(0, -100000);
+    fpc.update(0, CUE);
+    const eye = fpc.pose.eye;
+    const dy = fpc.pose.lookAt.y - eye.y;
+    const flat = Math.hypot(fpc.pose.lookAt.x - eye.x, fpc.pose.lookAt.z - eye.z);
+    const pitch = Math.atan2(dy, flat);
+    expect(pitch).toBeLessThanOrEqual(FPC_TUNING.lookPitchLimit + 1e-9);
+    expect(pitch).toBeGreaterThan(-FPC_TUNING.lookPitchLimit - 1e-9);
+  });
+});

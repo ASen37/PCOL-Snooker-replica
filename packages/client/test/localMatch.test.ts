@@ -1,0 +1,283 @@
+/**
+ * 本地权威对局（`view/localMatch.ts`）的单元测试。
+ *
+ * 这里跑的是**真正的物理内核**（`sim-core` 的 `World`），只是把渲染网格换成了
+ * 假 actor——因为 `BallActor` 是**结构类型**（只有 `position` / `rotationQuaternion` /
+ * `isVisible` / `setEnabled`），所以可以在 Node 里完整驱动一杆。
+ *
+ * 覆盖三件事：
+ * 1. 🔴 **球的渲染位置与物理位置同源**（本轮任务书最关键的问题）；
+ * 2. 出杆 → 每帧 `step(dt)` → 球停 → `ShotLog` / 判罚 / 局面推进，一条链走通；
+ * 3. 落袋/出界时把渲染球隐藏（对应原版 `syncBalls` 的 `n.isVisible = !1`）。
+ */
+import { describe, expect, it } from 'vitest';
+import {
+  adaptBalls,
+  BALL_SET,
+  createWorld,
+  parseBallSet,
+  type CollisionMeshJson,
+} from '@pcol/sim-core';
+import meshJson from '../../../assets/config/tiger-club-sno-rgb.json';
+import {
+  LocalMatch,
+  MatchPhase,
+  rotationVectorToQuaternion,
+  type BallActor,
+} from '../src/view/localMatch.js';
+
+const MESH = meshJson as unknown as CollisionMeshJson;
+
+/** 造一批假的渲染 actor（下标与 `World.balls` 一一对应） */
+function makeActors(count: number): BallActor[] {
+  const actors: BallActor[] = [];
+  for (let i = 0; i < count; i++) {
+    const actor: BallActor = {
+      position: { x: Number.NaN, y: Number.NaN, z: Number.NaN },
+      rotationQuaternion: { x: 0, y: 0, z: 0, w: 1 },
+      isVisible: true,
+      setEnabled(enabled: boolean): void {
+        actor.isVisible = enabled;
+      },
+    };
+    actors.push(actor);
+  }
+  return actors;
+}
+
+const BALL_COUNT = parseBallSet(BALL_SET).length;
+
+describe('球的渲染位置与物理位置同源', () => {
+  it('LocalMatch 一建好就把渲染 actor 同步成物理球位，最大偏差 = 0', () => {
+    const actors = makeActors(BALL_COUNT);
+    const match = new LocalMatch({ mesh: MESH, actors });
+
+    expect(match.world.balls.length).toBe(BALL_COUNT);
+    expect(match.maxMeshPhysicsDelta()).toBe(0);
+
+    // 逐球比对：坐标**逐位相同**（两处都来自 parseBallSet(BALL_SET)）
+    const placements = parseBallSet(BALL_SET);
+    for (let i = 0; i < placements.length; i++) {
+      const pl = placements[i];
+      const ball = match.world.balls[i];
+      const actor = actors[i];
+      expect(actor.position.x).toBe(pl.x);
+      expect(actor.position.z).toBe(pl.z);
+      expect(actor.position.y).toBe(ball.position.y);
+      // 球心高度 = 台面 + 半径
+      expect(actor.position.y).toBeCloseTo(0.88 + ball.radius, 12);
+    }
+  });
+
+  it('球数不一致时直接抛错（而不是「打一杆才发现错位」）', () => {
+    expect(() => new LocalMatch({ mesh: MESH, actors: makeActors(3) })).toThrow(/同源同序/);
+  });
+
+  it('物理世界单独建一遍，球位与渲染侧完全一致（证明两处同源）', () => {
+    const actors = makeActors(BALL_COUNT);
+    const match = new LocalMatch({ mesh: MESH, actors });
+    const ref = createWorld({ mesh: MESH });
+    for (let i = 0; i < BALL_COUNT; i++) {
+      expect(match.world.balls[i].position.x).toBe(ref.balls[i].position.x);
+      expect(match.world.balls[i].position.y).toBe(ref.balls[i].position.y);
+      expect(match.world.balls[i].position.z).toBe(ref.balls[i].position.z);
+      expect(match.world.balls[i].number).toBe(ref.balls[i].number);
+    }
+  });
+});
+
+describe('rotationVectorToQuaternion（物理轴角 → 渲染四元数）', () => {
+  it('零向量 → 单位四元数', () => {
+    const q = { x: 9, y: 9, z: 9, w: 9 };
+    rotationVectorToQuaternion({ x: 0, y: 0, z: 0 }, q);
+    expect(q).toEqual({ x: 0, y: 0, z: 0, w: 1 });
+  });
+
+  it('绕 +Y 转 90°：q = (0, sin45°, 0, cos45°)', () => {
+    const q = { x: 0, y: 0, z: 0, w: 0 };
+    rotationVectorToQuaternion({ x: 0, y: Math.PI / 2, z: 0 }, q);
+    expect(q.x).toBeCloseTo(0, 12);
+    expect(q.y).toBeCloseTo(Math.SQRT1_2, 12);
+    expect(q.z).toBeCloseTo(0, 12);
+    expect(q.w).toBeCloseTo(Math.SQRT1_2, 12);
+  });
+
+  it('永远给出单位四元数（模长 = 1）', () => {
+    const q = { x: 0, y: 0, z: 0, w: 0 };
+    for (const rv of [
+      { x: 0.3, y: -1.2, z: 2.4 },
+      { x: -7, y: 0.001, z: 0 },
+      { x: 1, y: 1, z: 1 },
+    ]) {
+      rotationVectorToQuaternion(rv, q);
+      expect(Math.hypot(q.x, q.y, q.z, q.w)).toBeCloseTo(1, 12);
+    }
+  });
+});
+
+describe('打一杆：出杆 → 逐帧 step → 球停 → 判罚 → 推进局面', () => {
+  it(
+    '低力度正对红球堆出杆：母球动、日志有记录、判罚与局面都产出了',
+    () => {
+      const actors = makeActors(BALL_COUNT);
+      let finished: unknown = null;
+      const match = new LocalMatch({
+        mesh: MESH,
+        actors,
+        onShotFinished: (r) => {
+          finished = r;
+        },
+      });
+
+      const before = match.world.balls.map((b) => ({ x: b.position.x, z: b.position.z }));
+
+      expect(match.phase).toBe(MatchPhase.READY);
+      expect(match.isMyTurn).toBe(true);
+
+      // 力度 0.25 朝 +X（红球堆方向）
+      const ok = match.shoot({ aimYaw: 0, aimPitch: 0, power: 0.25, sideSpin: 0, verticalSpin: 0 });
+      expect(ok).toBe(true);
+      expect(match.phase).toBe(MatchPhase.SIMULATING);
+
+      // 以固定步长把这一杆推完（dt 传 1/60，累加器在 World 内部）
+      let frames = 0;
+      const dt = 1 / 60;
+      while (match.phase === MatchPhase.SIMULATING && frames < 60 * 60) {
+        match.update(dt);
+        frames++;
+      }
+      expect(match.phase).toBe(MatchPhase.READY);
+      expect(frames).toBeLessThan(60 * 60);
+
+      // ---- 球真的动了 ----
+      let moved = 0;
+      for (let i = 0; i < BALL_COUNT; i++) {
+        const b = match.world.balls[i];
+        const delta = Math.hypot(b.position.x - before[i].x, b.position.z - before[i].z);
+        if (delta > 1e-4) moved++;
+      }
+      expect(moved).toBeGreaterThan(1);
+
+      // ---- 渲染 actor 跟着物理走（同步过） ----
+      for (let i = 0; i < BALL_COUNT; i++) {
+        expect(actors[i].position.x).toBe(match.world.balls[i].position.x);
+        expect(actors[i].position.z).toBe(match.world.balls[i].position.z);
+      }
+      expect(match.maxMeshPhysicsDelta()).toBe(0);
+
+      // ---- 记录 / 日志 / 判罚 / 推进 ----
+      const rec = match.lastShot;
+      expect(rec).not.toBeNull();
+      expect(finished).toBe(rec);
+      expect(rec!.seq).toBe(1);
+      expect(rec!.params.power).toBe(0.25);
+      // 杆头速度用的是 sim-core 的同一条公式：(0.5 + 11p)(3.2 + 6p)
+      expect(rec!.tipSpeed).toBeCloseTo((0.5 + 11 * 0.25) * (3.2 + 6 * 0.25), 9);
+      // 母球确实碰到了球（正对红球堆）
+      expect(rec!.log.cueBallHitAnything).toBe(true);
+      expect(rec!.log.firstHitsIndices.length).toBeGreaterThan(0);
+      expect(rec!.nKissed).toBeGreaterThan(0);
+      // 判罚：第一杆朝红球堆，目标就是红球 → 不该判犯规
+      expect(rec!.judge.foulCode).toBe(0);
+      expect(rec!.judge.ballOnUsed).toBe(1);
+      // 局状态机产出了下一步（换手或续杆，且都带中文说明）
+      expect(rec!.advance.state.nRounds).toBe(1);
+      expect(rec!.advance.notes.length).toBeGreaterThan(0);
+    },
+    120_000,
+  );
+
+  it('SIMULATING 期间拒绝再次出杆', () => {
+    const actors = makeActors(BALL_COUNT);
+    const match = new LocalMatch({ mesh: MESH, actors });
+    expect(
+      match.shoot({ aimYaw: 0, aimPitch: 0, power: 0.3, sideSpin: 0, verticalSpin: 0 }),
+    ).toBe(true);
+    expect(
+      match.shoot({ aimYaw: 0, aimPitch: 0, power: 0.3, sideSpin: 0, verticalSpin: 0 }),
+    ).toBe(false);
+  });
+
+  it('出杆后 0.5 s 报一次「自动起身」，且只报一次（原版 _strokToStandUpDelay）', () => {
+    const actors = makeActors(BALL_COUNT);
+    const match = new LocalMatch({ mesh: MESH, actors });
+    match.shoot({ aimYaw: 0, aimPitch: 0, power: 0.3, sideSpin: 0, verticalSpin: 0 });
+
+    let fired = 0;
+    let frames = 0;
+    // 只推进 0.4 s：还不该起身
+    while (frames < Math.round(0.4 * 60)) {
+      match.update(1 / 60);
+      if (match.consumeAutoStand()) fired++;
+      frames++;
+    }
+    expect(fired).toBe(0);
+
+    // 再推进 0.2 s：应当恰好触发一次（这条断言盯的是「越过零的边沿判定」——
+    // 写成「恰好等于 0 才触发」的话，浮点递减几乎永远命不中，就会永远不自动起身）
+    while (frames < Math.round(0.6 * 60)) {
+      match.update(1 / 60);
+      if (match.consumeAutoStand()) fired++;
+      frames++;
+    }
+    expect(fired).toBe(1);
+    expect(match.consumeAutoStand()).toBe(false);
+  });
+
+  it('READY 期间 predict() 只画线、不改世界（save/restore 生效）', () => {
+    /*
+     * ⚠️ 这里刻意把母球摆在离红球只有 0.2 m 的地方。
+     *
+     * 原因：`World.predict()` 的循环条件是
+     * `travelled < maxTime && ++steps < maxSteps && !impactOccured && getMotion() > 1`，
+     * 而 `travelled` 累加的是**走过的距离**、`maxTime` 是 1.6（`params.predictor.maxTime`）。
+     * 于是预测最多只能「走 1.6 m」——而开球位到红球堆有 1.96 m，
+     * **从 D 区出杆的预测线根本到不了红球**。这是 M2 内核的既有语义
+     * （原版也是 `predict(vars, 1.6)`，同样是距离口径），本工程不改它。
+     * 所以这个测试用近距球位来验证「预测不改世界」这件事本身。
+     */
+    const ballSet = [0, 0.7, 0, 1, 0.9, 0];
+    const actors = makeActors(parseBallSet(ballSet).length);
+    const match = new LocalMatch({ mesh: MESH, actors, ballSet });
+    const snapshot = match.world.balls.map((b) => ({
+      x: b.position.x,
+      y: b.position.y,
+      z: b.position.z,
+      as: b.asleep,
+    }));
+
+    const ctx = match.predict({ aimYaw: 0, aimPitch: 0, power: 0.5, sideSpin: 0, verticalSpin: 0 });
+    expect(ctx).not.toBeNull();
+    expect(ctx!.impactOccured).toBe(true);
+    expect(ctx!.hasImpactTarget).toBe(true);
+    expect(ctx!.targetNumber).toBe(1);
+
+    for (let i = 0; i < match.world.balls.length; i++) {
+      const b = match.world.balls[i];
+      expect(b.position.x).toBe(snapshot[i].x);
+      expect(b.position.y).toBe(snapshot[i].y);
+      expect(b.position.z).toBe(snapshot[i].z);
+      expect(b.asleep).toBe(snapshot[i].as);
+    }
+    // 渲染侧也不该被预测改掉
+    expect(match.maxMeshPhysicsDelta()).toBe(0);
+  });
+});
+
+describe('落袋 / 出界的球在渲染侧被隐藏（原版 syncBalls 的 isVisible = false）', () => {
+  it('把球标成 inactive 后 syncBalls 会隐藏它', () => {
+    const actors = makeActors(BALL_COUNT);
+    const match = new LocalMatch({ mesh: MESH, actors });
+    expect(actors[5].isVisible).toBe(true);
+
+    // 直接改物理状态（模拟落袋），再同步
+    const ballView = adaptBalls(match.world.balls);
+    expect(ballView[5].active).toBe(true);
+    match.world.balls[5].active = false;
+    match.syncBalls();
+
+    expect(actors[5].isVisible).toBe(false);
+    // 其它球不受影响
+    expect(actors[4].isVisible).toBe(true);
+  });
+});

@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 22 个球的网格与材质。
  *
  * 来源：`1.chunk.js` 偏移 ≈41560 / ≈7070（2026-10 核对）
@@ -56,7 +56,7 @@
  * 降级路径：不给 `lightProbeManager` 时退回旧的纯色 `StandardMaterial`
  * （只用于排查「IBL 贴图没就绪 → 球整个不画」这类问题，正常启动不走）。
  */
-import { BALL_SET, parseBallSet, PLAY_AREA } from '@pcol/sim-core';
+import { BALL_SET, getParams, parseBallSet, PLAY_AREA } from '@pcol/sim-core';
 import { textureUrl } from '../assets/manifest.js';
 import { BABYLON, color3, vec3, type BabylonNS } from '../engine/babylon.js';
 import {
@@ -194,7 +194,15 @@ export interface BallMeshSet {
 }
 
 export interface CreateBallsOptions {
-  /** 球半径，默认取物理内核的参数（`params.ball.radius`） */
+  /**
+   * 球半径，默认取物理内核的**活参数** `getParams().ball.radius`。
+   *
+   * 🔴 M4a 修正：这里原先硬编码 `0.02625`，而物理侧读 `getParams().ball.radius`
+   *    （当前也是 0.02625）。两者数值相同所以一直没暴露出问题，但只要调参台
+   *    改了半径，**渲染球位与物理球位就会错位**（球心高度 = 台面 + 半径）。
+   *    现在两边都指向同一个来源，从根上消掉这份重复。
+   *    见 `view/localMatch.ts` 文件头的「球的渲染位置与物理位置同源」一节。
+   */
   radius?: number;
   /** 台面高度，默认真实台面高度 */
   tableY?: number;
@@ -222,7 +230,9 @@ export function createBalls(
   scene: BabylonNS.Scene,
   options: CreateBallsOptions = {},
 ): BallMeshSet {
-  const radius = options.radius ?? 0.02625;
+  // ⚠️ 半径**必须**与物理内核同源（`getParams().ball.radius`），
+  //    否则球心高度（台面 + 半径）会与物理世界差一个半径。
+  const radius = options.radius ?? getParams().ball.radius;
   const tableY = options.tableY ?? PLAY_AREA.position.y;
   const diameter = 2 * radius;
 

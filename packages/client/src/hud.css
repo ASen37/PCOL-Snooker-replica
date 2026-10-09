@@ -1,0 +1,334 @@
+/*
+ * HUD 样式（原版 UI 决议：手写 DOM + CSS，**不引入前端框架**，见 docs/10 §10.1 的 O1）。
+ *
+ * 配色与字形尽量沿用 `reverse/page/index.css` 的口径：
+ * - 提示条的底色文字 `#777`、键帽 `.kb` 用 `#d5d5d5` 底 + `#272727` 字
+ * - 面板底 `rgba(15,13,5,.9)`、正文 `#d5d5d5`、次要文字 `#8a8a8a`
+ * - 橙色强调色 `rgba(255,174,47,.9)`（原版计分条的 `.pts`）
+ *
+ * ⚠️ 原版提示条里的鼠标图标是精灵图（`d73140d10f68139d2e8571c275106f8d.png`），
+ *    本仓库没有那张图，所以 `.mouse-icon` 用等义文字渲染。
+ */
+
+.pcol-hud {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  color: #d5d5d5;
+  font-family: 'Saira ExtraCondensed', 'Open Sans', system-ui, 'Microsoft YaHei', sans-serif;
+  letter-spacing: 0.02em;
+  user-select: none;
+  z-index: 5;
+}
+
+/* 观察相机下整体隐藏（理由见 `view/hud.ts` 的 `HudState.visible`） */
+.pcol-hud-hidden {
+  display: none !important;
+}
+
+/* ---------------------------------------------------------------- 准星 */
+
+.pcol-crosshair {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  font-size: 18px;
+  line-height: 1;
+  color: rgba(255, 255, 255, 0.55);
+  text-shadow: 0 0 3px rgba(0, 0, 0, 0.9);
+}
+
+/* ---------------------------------------------------------------- 计分条 */
+
+.pcol-scorebar {
+  position: absolute;
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+}
+
+.pcol-scorebar .player {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 12px;
+  background: rgba(15, 13, 5, 0.9);
+  color: #b2b2b2;
+  font-size: 14px;
+}
+
+.pcol-scorebar .player.active {
+  color: #d5d5d5;
+  box-shadow: inset 0 -2px 0 rgba(255, 174, 47, 0.9);
+}
+
+.pcol-scorebar .player.me .name {
+  color: #ffae2f;
+}
+
+.pcol-scorebar .pts {
+  min-width: 34px;
+  text-align: center;
+  background: rgba(255, 174, 47, 0.9);
+  color: #000;
+  font-size: 18px;
+  line-height: 24px;
+}
+
+.pcol-scorebar .brk {
+  display: flex;
+  align-items: center;
+  padding: 4px 10px;
+  background: rgba(15, 13, 5, 0.9);
+  color: #8a8a8a;
+  font-size: 13px;
+}
+
+/* ---------------------------------------------------------------- 状态面板 */
+
+.pcol-status {
+  position: absolute;
+  top: 64px;
+  left: 20px;
+  min-width: 288px;
+  padding: 8px 12px;
+  background: rgba(15, 13, 5, 0.82);
+  font-size: 13px;
+  line-height: 1.9;
+}
+
+.pcol-status .row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.pcol-status .label {
+  width: 76px;
+  color: #8a8a8a;
+}
+
+.pcol-status .value {
+  color: #d5d5d5;
+}
+
+.pcol-status .value.ok {
+  color: #ffae2f;
+}
+
+.pcol-status .bar-row .label {
+  flex: 0 0 76px;
+}
+
+/* 力度条 */
+.power-track {
+  position: relative;
+  flex: 1 1 auto;
+  height: 8px;
+  background: #4e4e4e;
+  min-width: 90px;
+}
+
+.power-fill {
+  position: absolute;
+  top: 0;
+  left: 0;
+  height: 100%;
+  width: 0%;
+  /* 原版力度条走 `powerview` 着色器、颜色取 `H.BLUE`（#2eb4fc 口径） */
+  background: #2eb4fc;
+}
+
+/* 杆法盘 */
+.spin-pad {
+  position: relative;
+  width: 24px;
+  height: 24px;
+  border: 1px solid #6a6a6a;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.35);
+  flex: 0 0 auto;
+}
+
+.spin-pad.active {
+  border-color: #ffae2f;
+}
+
+.spin-dot {
+  position: absolute;
+  width: 5px;
+  height: 5px;
+  margin: -2.5px 0 0 -2.5px;
+  border-radius: 50%;
+  background: #d5d5d5;
+}
+
+.spin-pad.active .spin-dot {
+  background: #ffae2f;
+}
+
+.pcol-status .spin-hint {
+  font-size: 11px;
+  color: #6f6f6f;
+}
+
+/* ---------------------------------------------------------------- 提示条 */
+
+.shortcuts-bar {
+  position: absolute;
+  right: 20px;
+  bottom: 10px;
+  height: 45px;
+  display: flex;
+  align-items: center;
+  color: #777;
+  font-size: 15px;
+}
+
+.shortcut-group {
+  display: flex;
+  align-items: center;
+}
+
+.shortcut-group > .shortcut-item {
+  margin-right: 1.2rem;
+}
+
+.shortcut-item {
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  white-space: nowrap;
+}
+
+.shortcut-group.hidden {
+  display: none;
+}
+
+.kb {
+  display: inline-block;
+  vertical-align: top;
+  font-family: 'Open Sans', system-ui, sans-serif;
+  color: #272727;
+  background-color: #d5d5d5;
+  font-size: 0.7em;
+  border-radius: 0.2em;
+  padding: 0 0.6em;
+  margin-right: 0.4em;
+}
+
+.plus-icon {
+  margin: 0 0.2em 1px 0;
+  color: #8a8a8a;
+}
+
+/* ⚠️ 原版这里是精灵图图标（`.m-d-i` / `.m-w-i`），本仓库没有那张图，改用文字 */
+.mouse-icon {
+  display: inline-block;
+  margin-right: 0.55em;
+  padding: 0 0.4em;
+  border: 1px solid #6a6a6a;
+  border-radius: 0.2em;
+  font-size: 0.62em;
+  color: #b2b2b2;
+  letter-spacing: 0.06em;
+}
+
+.more-button {
+  color: #d5d5d5;
+  cursor: pointer;
+  pointer-events: auto;
+  margin-left: 0.4rem;
+  font-weight: 700;
+}
+
+/* ---------------------------------------------------------------- 消息 */
+
+.pcol-message {
+  position: absolute;
+  left: 50%;
+  bottom: 74px;
+  transform: translateX(-50%);
+  min-width: 280px;
+  max-width: 70vw;
+  padding: 8px 18px;
+  background: rgba(15, 13, 5, 0.9);
+  color: #b2b2b2;
+  text-align: center;
+  font-size: 15px;
+}
+
+.pcol-message.warn {
+  color: #ffae2f;
+}
+
+.pcol-message.error {
+  color: #ff6b5a;
+}
+
+.pcol-message.hidden {
+  display: none;
+}
+
+/* ---------------------------------------------------------------- 帮助面板 */
+
+.pcol-help {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: 560px;
+  max-height: 76vh;
+  overflow-y: auto;
+  padding: 10px 0 16px;
+  background: rgba(15, 13, 5, 0.94);
+  pointer-events: auto;
+  font-size: 15px;
+}
+
+.pcol-help.hidden {
+  display: none;
+}
+
+.pcol-help .head {
+  padding: 0 2.5rem;
+  font-size: 1.5rem;
+  color: #d5d5d5;
+}
+
+.pcol-help .subhead-section {
+  margin: 8px 0 2px;
+  padding: 2px 2.5rem;
+  color: #8a8a8a;
+  background-color: #1a1a1a;
+  font-size: 1rem;
+}
+
+.pcol-help .flex-section {
+  display: flex;
+  align-items: center;
+  padding: 0 2.5rem;
+  line-height: 30px;
+}
+
+.pcol-help .flex-section > label {
+  width: 46%;
+  color: #b2b2b2;
+  text-align: right;
+  padding-right: 14px;
+}
+
+.pcol-help .flex-section > .shortcut-item {
+  width: 54%;
+}
+
+.pcol-help .footnote {
+  padding: 8px 2.5rem 0;
+  font-size: 0.75rem;
+  color: #8a8a8a;
+  line-height: 1.5;
+}

@@ -9,17 +9,23 @@
  * | Modernizr 检测 WebGL | ✅ 保留（换成简易能力检测） |
  * | `Promise.all([o.e(0), o.e(1)])` 加载 chunk | ➖ 换成 Vite 打包 |
  * | `new Game().launch({ first_name: "PLAYER 1" })` | ✅ 换成连接服务端 + JOIN |
- * | 本地建物理世界 | ❌ **不再做**——物理只在服务端 |
+ * | 本地建物理世界 | ⚠️ **M4a 暂时仍在本地**（`view/localMatch.ts`），M4b 搬去服务端 |
  *
- * ## M1-1 的启动顺序（有意为之）
+ * ## M4a 的启动顺序
  *
- * **先渲染，后连网**。理由：渲染失败（Babylon UMD 不兼容 / 贴图 404）是
- * M1-1 要撞的假设，而服务端此刻还没有房间逻辑——如果先连网，
- * 连接失败的噪音会盖住真正要看的渲染结果。
+ * ```
+ * 1. 建 GView → launch()（场景 / 材质 / 探针 / 22 球 / 球杆 / FPC 相机 / 本地物理世界）
+ * 2. 装 HUD（DOM，不引入框架，见 docs/10 §10.1 的 O1）
+ * 3. 装 FPC 输入层（**原版键表**，见 view/fpcInput.ts 的文件头）
+ * 4.（可选）连服务端
+ * ```
+ *
+ * ⚠️ 输入层必须在 `launch()` **之后**装：它要拿 `GView` 里的 FPC 实例与本地物理世界。
  */
 import { GView } from './view/gview.js';
+import { GameHud } from './view/hud.js';
+import { installFpcInput, type FpcInputHandle } from './view/fpcInput.js';
 import { NetClient } from './net/connection.js';
-import { StrokeInputController } from './input/strokeInput.js';
 
 /** WebSocket 地址：同源（生产由服务端托管）或 Vite 代理（开发） */
 function resolveWsUrl(): string {
@@ -32,17 +38,11 @@ function resolveWsUrl(): string {
 /**
  * 是否尝试连接服务端。
  *
- * ## 为什么 M1 阶段默认不连
- *
  * 服务端的房间逻辑要到 **M4b** 才实现。此刻默认去连只会得到
- * 「WebSocket 握手失败」的控制台报错——而 M1 要看的恰恰是渲染结果，
- * 那条报错会一直污染自检输出（人看和脚本看都一样）。
+ * 「WebSocket 握手失败」的控制台报错——而自检要看的恰恰是画面与手感，
+ * 那条报错会一直污染输出（人看和脚本看都一样）。
  *
- * 所以改成**显式触发**：
- * - 生产/单机形态（由我们自己的 Node 服务端托管，端口 7777）→ 自动连
- * - 开发态（Vite :5173）→ 只有加 `?connect=1` 才连
- *
- * ⚠️ 到 M4b 时这里应当恢复为「总是尝试连接 + 失败时在 HUD 上提示」。
+ * 所以保持**显式触发**：生产形态自动连，开发态加 `?connect=1` 才连。
  */
 function shouldConnect(): boolean {
   if (!import.meta.env.DEV) return true;
@@ -105,12 +105,49 @@ async function main(): Promise<void> {
   }
 
   const view = new GView({ canvas });
+  const hud = new GameHud(document.querySelector<HTMLElement>('#hud'));
 
-  // ---- 第一步：渲染（M1-1 的核心验证点）----
+  // ---- 第一步：渲染 + M4a 玩法装配 ----
+  let input: FpcInputHandle | null = null;
   try {
-    await view.launch({ onProgress: setProgress });
+    await view.launch({
+      onProgress: setProgress,
+      onFrame: (state) => hud.update(state),
+    });
     hideBoot();
     console.info('[pcol] 场景加载完成，网格数 =', view.meshNames.length, view.meshNames);
+
+    // ---- 第二步：FPC 输入层（原版键表）----
+    const fpc = view.firstPersonController;
+    const match = view.localMatch;
+    if (fpc && match) {
+      input = installFpcInput({
+        pointerTarget: canvas,
+        host: {
+          fpc,
+          cueBall: () => match.cueBallState(),
+          isMyTurn: () => match.isMyTurn,
+          submitShot: () => {
+            const res = view.submitShot();
+            view.setMessage(res.accepted ? null : (res.reason ?? '出杆被拒绝'), res.accepted ? 'info' : 'warn');
+            return res;
+          },
+          onHelp: () => hud.toggleHelp(),
+          onPlaceBall: () => {
+            view.setMessage(
+              '手中球摆位交互尚未实现（M4b）：本轮只会自动把母球放回 D 区',
+              'info',
+            );
+          },
+        },
+      });
+      canvas.focus?.();
+    } else {
+      console.warn('[pcol] FPC 未就绪，输入层未安装');
+    }
+
+    // ---- 一杆结束：把判罚结果写到 HUD ----
+    view.setMessage('按 W 蹲下瞄准，滚轮调力度，空格出杆', 'info');
   } catch (err) {
     const detail = err instanceof Error ? (err.stack ?? err.message) : String(err);
     showError('球桌场景加载失败', detail);
@@ -118,9 +155,9 @@ async function main(): Promise<void> {
     return;
   }
 
-  // ---- 第二步：连服务端（M4b 才实现，M1 阶段默认不连，理由见 shouldConnect）----
+  // ---- 第三步：连服务端（M4b 才实现，理由见 shouldConnect）----
   if (!shouldConnect()) {
-    console.info('[pcol] 已跳过服务端连接（M1 阶段；加 ?connect=1 可强制尝试）');
+    console.info('[pcol] 已跳过服务端连接（M4b 之前没有房间逻辑；加 ?connect=1 可强制尝试）');
   } else {
     const net = new NetClient(resolveWsUrl());
 
@@ -131,38 +168,90 @@ async function main(): Promise<void> {
       console.error('[pcol] 服务端错误:', data);
     });
 
-    // TODO(M4a)：把 StrokeInputController 接上 FPC 相机 —— 它的构造需要一个把
-    //           击球参数发出去的闭包，而现在还没有可交互的瞄准环节。
-    void new StrokeInputController((shot) => net.submitShot(shot));
-
     try {
       await net.connect({ roomId: 'default', displayName: 'PLAYER 1', stickName: 'stickAlpha' });
       console.info('[pcol] 已连接服务端，seat =', net.mySeat);
     } catch (err) {
-      console.warn('[pcol] 连接服务端失败（M1 阶段可忽略，服务端尚未实现房间逻辑）:', err);
+      console.warn('[pcol] 连接服务端失败（M4b 之前属预期）:', err);
     }
   }
-
-  // TODO(M1-2)：Pcol* 材质 + 光照探针 + 22 个球体 + 球杆模型
-  // TODO(M4a)：FPC 相机接管（view/fpc.ts 已留好接口）
 
   /*
    * 调试句柄。
    *
-   * `tools/smoke_render.py` 靠它把相机移到特写位置——否则自检只能判断
-   * 「画面有没有变黑」，看不清球的颜色、球杆姿态这类细节对不对。
+   * `tools/smoke_render.py` 靠它把相机移到特写位置；
+   * M4a 的「能打一杆」临时探针（`tools/_shoot_probe.py`）靠它读
+   * FPC 状态、本地物理世界与 `ShotLog`。
    * 只在开发态挂出来，生产构建里不会污染全局。
    */
   if (import.meta.env.DEV) {
-    (globalThis as { __pcol?: unknown }).__pcol = { view };
+    (globalThis as { __pcol?: unknown }).__pcol = {
+      view,
+      hud,
+      input,
+      /** 探针用：等价于在页面上按键/滚轮，但不受事件时序影响 */
+      api: {
+        /** 直接设置力度（0..1） */
+        setPower: (p: number) => view.firstPersonController?.setPower(p),
+        /** 直接设置塞杆（−1..1；`side` 正 = 右塞） */
+        setSpin: (side: number, vertical: number) =>
+          view.firstPersonController?.setSpinNormalized(side, vertical),
+        /** 直接设置仰角（弧度） */
+        setElevation: (rad: number) => view.firstPersonController?.setElevation(rad),
+        /** 直接设置瞄准角（弧度） */
+        setAimYaw: (rad: number) => view.firstPersonController?.setAimYaw(rad),
+        /** 进入 / 退出瞄准态 */
+        setAiming: (on: boolean) => view.firstPersonController?.setLocalState(on ? 1 : 0),
+        /** 切换相机模式（'fpc' | 'observer'） */
+        setCamera: (mode: 'fpc' | 'observer') => view.setCameraMode(mode),
+        /** 出杆 */
+        shoot: () => view.submitShot(),
+        /** 一杆的完整记录（球位变化 / ShotLog / 判罚） */
+        lastShot: () => view.lastShot,
+        /** 当前全部球位（渲染侧，读的是网格） */
+        ballPositions: () =>
+          view.ballMeshes.map((m) => ({
+            x: Number(m.position.x.toFixed(6)),
+            y: Number(m.position.y.toFixed(6)),
+            z: Number(m.position.z.toFixed(6)),
+            enabled: m.isEnabled(),
+          })),
+        /** 物理世界的球位（用于证明「渲染位 == 物理位」） */
+        physicsBallPositions: () =>
+          (view.localMatch?.world.balls ?? []).map((b) => ({
+            x: Number(b.position.x.toFixed(6)),
+            y: Number(b.position.y.toFixed(6)),
+            z: Number(b.position.z.toFixed(6)),
+            active: b.active,
+          })),
+        /** 母球当前线速度（验证瞄准方向 → 冲量方向这条链） */
+        cueVelocity: () => {
+          const cue = view.localMatch?.world.cueBall;
+          if (!cue) return null;
+          return {
+            x: Number(cue.v.x.toFixed(6)),
+            y: Number(cue.v.y.toFixed(6)),
+            z: Number(cue.v.z.toFixed(6)),
+          };
+        },
+        /** 渲染位与物理位的最大偏差 */
+        meshPhysicsDelta: () => view.localMatch?.maxMeshPhysicsDelta() ?? null,
+        /** 对局阶段（0 = READY，1 = SIMULATING） */
+        phase: () => view.localMatch?.phase ?? -1,
+        /** 局面（比分 / 目标球 / 击球方） */
+        frame: () => view.localMatch?.frame ?? null,
+        /** HUD 状态 */
+        hudState: () => view.hudState(),
+      },
+    };
   }
 
   console.info('[pcol] 客户端已启动。', {
     view,
     ballCount: view.ballMeshes.length,
-    // 材质处理的结果——自检时会打印出来，便于核对哪一步没生效
     beautify: view.beautifyReport,
     table: view.tableMaterialReport,
+    physicsBalls: view.localMatch?.world.balls.length ?? 0,
   });
 }
 

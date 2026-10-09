@@ -9,11 +9,14 @@
       在线地址：http://www.heyzxz.me/pcol/
       本项目为个人学习与技术研究性质的复刻，原作品版权归原作者所有。
     -->
+    <!-- HUD 样式（M4a）。走 <link> 而不是 TS 里的 `import './hud.css'`，
+         这样不需要为 *.css 增加模块声明（tsconfig 的 types 是空的）。 -->
+    <link rel="stylesheet" href="./src/hud.css" />
     <style>
       /*
        * ⚠️ 原版的样式在 index.css（15 KB）里，包含整套菜单/HUD 主题。
        *    这里只写 M1-1 必需的：全屏画布 + 一个加载/出错浮层。
-       *    HUD 与菜单留到 M4a（那时才有回合/比分可显示）。
+       *    HUD 的样式在 `src/hud.css`（M4a 新增，手写 DOM + CSS，不引入前端框架）。
        */
       * { box-sizing: border-box; }
 
@@ -41,6 +44,23 @@
         outline: none;
         /* 原来写在 HTML 属性上的 touch-action 其实是 CSS，放这里才生效 */
         touch-action: none;
+      }
+
+      /*
+       * HUD 层（M4a）
+       *
+       * `#ui-layer` 留给原版的菜单/弹窗（M4b）；
+       * `#hud` 是 M4a 的站立/瞄准状态、力度条、杆法盘、按键提示条，
+       * 具体样式都在 `src/hud.css`。
+       *
+       * ⚠️ 两者都必须 `pointer-events: none`（只有需要点击的元素单独打开），
+       *    否则会吃掉 canvas 上的 pointerdown，鼠标拖动就没法转头/加塞了。
+       */
+      #ui-layer,
+      #hud {
+        position: absolute;
+        inset: 0;
+        pointer-events: none;
       }
 
       /* 加载 / 出错浮层：把「黑屏」变成「有信息」 */
