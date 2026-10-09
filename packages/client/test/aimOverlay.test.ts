@@ -1,0 +1,419 @@
+/**
+ * 瞄准辅助线（`view/aimOverlay.ts`）的**纯逻辑**单元测试。
+ *
+ * ⚠️ 这里只测**不碰 GPU** 的部分：图集 UV、5 段的尺寸/顶点 z/半宽、扇形张开系数、
+ *    `syncPrediction` 的分段算术、颜色常量。真的创建纹理/材质/网格要 WebGL，
+ *    本工程一律不写那种单元测试（见 `test/setup/babylonStub.ts`），
+ *    改由浏览器探针（`tools/verify_fpc.py` 的案例 + 报告里的截图）验证。
+ *
+ * 期望值全部来自 `reverse/bundles/1.chunk.js` 的原版代码（各条注释里给了行内引用），
+ * 手算一遍后钉死——这样将来谁改了公式，测试会立刻红。
+ */
+import { describe, expect, it } from 'vitest';
+import {
+  AIM_COLORS,
+  AIM_LINE_Y,
+  FELT_CLIP,
+  GUNSIGHT_ALPHA,
+  GUNSIGHT_ATLAS_SIZE,
+  GUNSIGHT_FRAMES,
+  PREDICT_MAX_DISTANCE,
+  TARGET_FAN_FACTOR,
+  aimMeshName,
+  aimSegmentMetrics,
+  clampToFeltRect,
+  computeAimSegments,
+  cueAfterDistance,
+  frameUv,
+  frameUvs,
+  segmentOpen,
+  stripHalfWidths,
+  stripIndices,
+  stripVertexUvs,
+  stripVertexZ,
+  targetTrailDistance,
+  type AimPrediction,
+} from '../src/view/aimOverlay.js';
+
+/** 球半径取物理内核的值（原版 `ballRadius`） */
+const R = 0.02625;
+/** `aimSegmentMetrics(R)` 的结果，下面几乎每个用例都用 */
+const METRICS = aimSegmentMetrics(R);
+
+/** 造一个「预测撞到目标球」的最小上下文 */
+function prediction(over: Partial<AimPrediction> = {}): AimPrediction {
+  const base: AimPrediction = {
+    p0: { x: 0, y: R, z: 0 },
+    p1: { x: 1, y: R, z: 0 },
+    p2: { x: 1.0525, y: R, z: 0 },
+    cue: { x: 1.2, y: R, z: 0 },
+    target: { x: 1.2525, y: R, z: 0 },
+    impactV1: { x: 1, y: 0, z: 0 },
+    targetNumber: 1,
+    cueVSq: 0.5,
+    targetVSq: 0.5,
+    impactOccured: true,
+    hasImpactTarget: true,
+  };
+  return { ...base, ...over };
+}
+
+describe('图集帧表（原版 Q.frames，@18473 逐字）', () => {
+  it('gs1 / gs2 / gs3 三个矩形与 headH 原样抄录', () => {
+    expect(GUNSIGHT_ATLAS_SIZE).toBe(512);
+    expect(GUNSIGHT_FRAMES.gs1).toEqual({ x: 286, y: 14, w: 208, h: 208 });
+    expect(GUNSIGHT_FRAMES.gs2).toEqual({ x: 148, y: 12, w: 125, h: 176, headH: 30 });
+    expect(GUNSIGHT_FRAMES.gs3).toEqual({ x: 12, y: 12, w: 125, h: 176, headH: 30 });
+  });
+
+  it('frameUv 的四条边与手算一致（v 是翻转的：图集越靠上 v 越大）', () => {
+    // gs2：x=148 y=12 w=125 h=176
+    expect(frameUv('gs2')).toEqual({
+      uLeft: 148 / 512,
+      uRight: 273 / 512,
+      vBottom: (512 - 188) / 512,
+      vTop: (512 - 12) / 512,
+    });
+    // gs3：x=12 y=12 w=125 h=176
+    expect(frameUv('gs3')).toEqual({
+      uLeft: 12 / 512,
+      uRight: 137 / 512,
+      vBottom: (512 - 188) / 512,
+      vTop: (512 - 12) / 512,
+    });
+    // gs1：x=286 y=14 w=208 h=208
+    expect(frameUv('gs1')).toEqual({
+      uLeft: 286 / 512,
+      uRight: 494 / 512,
+      vBottom: (512 - 222) / 512,
+      vTop: (512 - 14) / 512,
+    });
+  });
+
+  it('frameUvs 就是原版 Q.getUVs 的逐字公式（8 个数，左下/右下/右上/左上）', () => {
+    for (const name of ['gs1', 'gs2', 'gs3'] as const) {
+      const f = GUNSIGHT_FRAMES[name];
+      const n = GUNSIGHT_ATLAS_SIZE;
+      const r = f.x;
+      const a = f.y;
+      const o = f.w;
+      const l = f.h;
+      // 原版：e = [r/s, (n-(a+l))/n, (r+o)/s, (n-(a+l))/n, (r+o)/s, (n-a)/n, r/s, (n-a)/n]
+      expect(frameUvs(name)).toEqual([
+        r / n,
+        (n - (a + l)) / n,
+        (r + o) / n,
+        (n - (a + l)) / n,
+        (r + o) / n,
+        (n - a) / n,
+        r / n,
+        (n - a) / n,
+      ]);
+    }
+  });
+
+  it('strip 顶点 UV：帧底边 → 距底 headH → 距顶 headH → 帧顶边（原版 createLineSeg）', () => {
+    const uvs = stripVertexUvs('gs2', false);
+    expect(uvs).toHaveLength(12); // 6 个顶点 × 2
+    const { uLeft, uRight, vBottom, vTop } = frameUv('gs2');
+    const vHead = vBottom + (vTop - vBottom) * (30 / 176);
+    const vBody = vBottom + (vTop - vBottom) * (1 - 30 / 176);
+    expect(uvs[0]).toBeCloseTo(uLeft, 12);
+    expect(uvs[1]).toBeCloseTo(vBottom, 12);
+    expect(uvs[2]).toBeCloseTo(uRight, 12);
+    expect(uvs[3]).toBeCloseTo(vBottom, 12);
+    expect(uvs[5]).toBeCloseTo(vHead, 12);
+    expect(uvs[11]).toBeCloseTo(vBody, 12);
+    // 手算：gs2 的 vBottom=0.6328125、vTop=0.9765625
+    expect(vHead).toBeCloseTo(0.69140625, 12);
+    expect(vBody).toBeCloseTo(0.91796875, 12);
+
+    // 带尾帽时多一对「帧顶边」顶点
+    const capped = stripVertexUvs('gs2', true);
+    expect(capped).toHaveLength(16);
+    expect(capped.slice(12)).toEqual([uLeft, vTop, uRight, vTop]);
+  });
+
+  it('三角形索引就是原版那两组（6 顶点 2 个四边形 / 8 顶点多一个尾帽）', () => {
+    expect(stripIndices(false)).toEqual([0, 1, 3, 0, 3, 2, 2, 3, 5, 2, 5, 4]);
+    expect(stripIndices(true)).toEqual([
+      0, 1, 3, 0, 3, 2, 2, 3, 5, 2, 5, 4, 4, 5, 7, 4, 7, 6,
+    ]);
+  });
+});
+
+describe('5 段的静态尺寸（原版 setRadius，@32315）', () => {
+  it('宽度 / 空档 / 头部长度 / 尾帽与原版一致', () => {
+    // [0] 母球路线：setSegmentSize(segments[0], t, t) → 宽 R、空档 R、带尾帽
+    expect(METRICS[0]).toMatchObject({
+      frame: 'gs2',
+      kind: 'strip',
+      width: R,
+      spacing: R,
+      withEndCap: true,
+    });
+    // [1]/[3] 幽灵球：setPlaneSize(..., 2*t) → 2R × 2R
+    expect(METRICS[1]).toMatchObject({ frame: 'gs1', kind: 'plane', width: 2 * R, spacing: 0 });
+    expect(METRICS[3]).toMatchObject({ frame: 'gs1', kind: 'plane', width: 2 * R, spacing: 0 });
+    // [2] 母球撞后：setSegmentSize(segments[2], t, t)
+    expect(METRICS[2]).toMatchObject({ frame: 'gs2', width: R, spacing: R, withEndCap: false });
+    // [4] 目标球路线：setSegmentSize(segments[4], .5*t, t) → 宽 0.5R
+    expect(METRICS[4]).toMatchObject({ frame: 'gs3', width: 0.5 * R, spacing: R });
+  });
+
+  it('headLen = headH × width / 帧宽，且**永远查 gs2**（原版硬编码 getFrame("gs2")）', () => {
+    expect(METRICS[0].headLen).toBeCloseTo((30 * R) / 125, 12);
+    expect(METRICS[2].headLen).toBeCloseTo((30 * R) / 125, 12);
+    // 第 [4] 段用的是 gs3，但 headH/w 与 gs2 相同 ⇒ 数值上一致
+    expect(METRICS[4].headLen).toBeCloseTo((30 * (0.5 * R)) / 125, 12);
+    expect(METRICS[1].headLen).toBe(0);
+    expect(METRICS[3].headLen).toBe(0);
+  });
+
+  it('段号 → 网格名沿用几何简化版（tools/verify_fpc.py 按名字找网格）', () => {
+    expect([0, 1, 2, 3, 4].map(aimMeshName)).toEqual([
+      'aim-cue-line',
+      'aim-ghost-cue',
+      'aim-cue-after-line',
+      'aim-ghost-target',
+      'aim-target-line',
+    ]);
+  });
+});
+
+describe('strip 的顶点 z（原版 setSegmentSize + setSegmentDistance）', () => {
+  it('6 顶点：spacing → spacing+headLen → spacing+distance', () => {
+    const m = METRICS[2]; // gs2 无尾帽
+    const z = stripVertexZ(m, 0.5);
+    const head = m.headLen;
+    expect(z).toHaveLength(6);
+    expect(z[0]).toBeCloseTo(R, 12);
+    expect(z[2]).toBeCloseTo(R + head, 12);
+    // 远端 = spacing + distance
+    expect(z[4]).toBeCloseTo(R + 0.5, 12);
+  });
+
+  it('8 顶点：尾帽那一对的 z = 远端 + headLen', () => {
+    const m = METRICS[0];
+    const z = stripVertexZ(m, 0.5);
+    const head = m.headLen;
+    expect(z).toHaveLength(8);
+    expect(z[4]).toBeCloseTo(R + 0.5 - head, 12); // 带尾帽时 v4 提前一个 headLen
+    expect(z[6]).toBeCloseTo(R + 0.5, 12);
+    expect(z[6] - z[4]).toBeCloseTo(head, 12);
+  });
+
+  it('距离过短时中间量夹到 0（原版 `i < 0 && (i = 0)`，如实照抄）', () => {
+    const m6 = METRICS[2];
+    expect(stripVertexZ(m6, 0)).toEqual([R, R, R + m6.headLen, R + m6.headLen, R + m6.headLen, R + m6.headLen]);
+    const m8 = METRICS[0];
+    const z = stripVertexZ(m8, 0);
+    // 8 顶点：body = max(0 - 2*headLen, 0) = 0 ⇒ v4 在 spacing+headLen，v6 再往后一个 headLen
+    expect(z[4]).toBeCloseTo(R + m8.headLen, 12);
+    expect(z[6]).toBeCloseTo(R + 2 * m8.headLen, 12);
+  });
+});
+
+describe('第 [4] 段的「轨迹范围」（原版 setSegmentOpen，@30062）', () => {
+  it('张开系数 = 1 − cos(母球方向, 目标球方向)', () => {
+    // 正半球：方向相同 → 0
+    expect(segmentOpen(1, 0, 1, 0)).toBeCloseTo(0, 12);
+    // 90° 切角 → 1
+    expect(segmentOpen(1, 0, 0, 1)).toBeCloseTo(1, 12);
+    // 45° → 1 − √2/2
+    expect(segmentOpen(1, 0, 1, 1)).toBeCloseTo(1 - Math.SQRT1_2, 12);
+    // 方向未归一化也照样对（原版 getOrientation2D 会归一化）
+    expect(segmentOpen(3, 0, 0, 7)).toBeCloseTo(1, 12);
+    // 退化方向 → 0（不产生 NaN）
+    expect(segmentOpen(0, 0, 1, 0)).toBe(0);
+  });
+
+  it('半宽：默认 width/2，远端叠加 (distance − width) × open × 2.8', () => {
+    const m = METRICS[4]; // 宽 0.5R
+    const distance = 0.3738;
+    const open = 0.7293;
+    const halves = stripHalfWidths(m, distance, open);
+    const fan = (distance - m.width) * open * TARGET_FAN_FACTOR;
+    expect(TARGET_FAN_FACTOR).toBe(2.8);
+    expect(fan).toBeCloseTo(0.7365128, 6);
+    // 近端 = width/2（不张开）
+    expect(halves[0]).toBeCloseTo(m.width / 2, 12);
+    // 头尾之间按「沿段方向走过的比例」线性增长
+    const span = distance;
+    expect(halves[2]).toBeCloseTo(m.width / 2 + (m.headLen / span) * fan, 12);
+    expect(halves[4]).toBeCloseTo(m.width / 2 + fan, 12);
+  });
+
+  it('open = 0（正半球）时完全不张开', () => {
+    const halves = stripHalfWidths(METRICS[4], 0.4, 0);
+    for (const h of halves) expect(h).toBeCloseTo(0.5 * R / 2, 12);
+  });
+});
+
+describe('长度算术（原版 syncPrediction，@32697）', () => {
+  it('母球撞后距离 = min(0.5·|cue−p1|² + 0.5·cueVSq, maxTime − 到撞击点距离)', () => {
+    const p = prediction({
+      p1: { x: 0.5, y: R, z: 0 },
+      cue: { x: 0.8, y: R, z: 0 }, // |cue−p1| = 0.3
+      cueVSq: 0.5,
+    });
+    // 0.5*0.09 + 0.5*0.5 = 0.045 + 0.25 = 0.295；maxTime−0.5 = 1.1 ⇒ 取 0.295
+    expect(cueAfterDistance(p, 0.5, 1.6)).toBeCloseTo(0.295, 12);
+    // 预算不够时被 maxTime 截断
+    expect(cueAfterDistance(p, 1.5, 1.6)).toBeCloseTo(0.1, 12);
+  });
+
+  it('第 [4] 段长度 = min(0.5·targetVSq, 0.4)', () => {
+    expect(targetTrailDistance(0.5)).toBeCloseTo(0.25, 12);
+    expect(targetTrailDistance(9.5)).toBe(0.4);
+    expect(targetTrailDistance(0)).toBe(0);
+  });
+
+  it('预测预算就是原版的 1.6（单位是米）', () => {
+    expect(PREDICT_MAX_DISTANCE).toBe(1.6);
+  });
+});
+
+describe('5 段状态机（原版 syncPrediction 的四个分支）', () => {
+  it('① 没撞到东西：只画母球路线，其余 4 段关掉', () => {
+    const p = prediction({
+      impactOccured: false,
+      hasImpactTarget: false,
+      cue: { x: 0, y: R, z: 1.0 }, // 从 p0 走 1.0 m
+    });
+    const segs = computeAimSegments(p, true, METRICS);
+    expect(segs[0].visible).toBe(true);
+    expect(segs[0].alpha).toBe(1);
+    expect(segs[0].distance).toBeCloseTo(1.0 - R, 12); // a − spacing
+    expect(segs[0].dirX).toBeCloseTo(0, 12);
+    expect(segs[0].dirZ).toBeCloseTo(1, 12);
+    for (const i of [1, 2, 3, 4]) {
+      expect(segs[i].visible).toBe(false);
+      expect(segs[i].alpha).toBe(0);
+    }
+    // `setColorValid(!0)`：第 [3] 段颜色复位成白
+    expect(segs[3].rgb).toEqual(AIM_COLORS.white);
+  });
+
+  it('① 母球路线比 spacing 还短 → 第 [0] 段也关掉', () => {
+    const p = prediction({ impactOccured: false, cue: { x: 0, y: R, z: R * 0.5 } });
+    const segs = computeAimSegments(p, true, METRICS);
+    expect(segs[0].visible).toBe(false);
+    expect(segs[0].alpha).toBe(0);
+  });
+
+  it('② 撞到库边（没有目标球）：[0][1][2] 段画，[3][4] 关掉', () => {
+    const p = prediction({
+      hasImpactTarget: false,
+      p1: { x: 1.0, y: R, z: 0 },
+      cue: { x: 1.1, y: R, z: 0 },
+      cueVSq: 0.2,
+    });
+    const segs = computeAimSegments(p, true, METRICS);
+    expect([0, 1, 2].map((i) => segs[i].visible)).toEqual([true, true, true]);
+    expect([3, 4].map((i) => segs[i].visible)).toEqual([false, false]);
+    // 幽灵球就在 p1
+    expect([segs[1].x, segs[1].z]).toEqual([1.0, 0]);
+    // 撞后段：0.5*(0.1²+0) + 0.5*0.2 = 0.005 + 0.1 = 0.105，减 spacing 后是距离
+    expect(segs[2].distance).toBeCloseTo(Math.min(0.105, 1.6 - 1.0) - R, 12);
+  });
+
+  it('③ 撞到目标球：5 段全开，第 [4] 段用「1 − cos」张开', () => {
+    // 母球沿 +x 撞上去，目标球沿 +z 走（90° 切角）
+    const p = prediction({
+      p0: { x: 0, y: R, z: 0 },
+      p1: { x: 1, y: R, z: 0 },
+      p2: { x: 1.0525, y: R, z: 0 },
+      cue: { x: 1.2, y: R, z: 0 },
+      target: { x: 1.0525, y: R, z: 0.4 },
+      cueVSq: 0.5,
+      targetVSq: 0.5,
+    });
+    const segs = computeAimSegments(p, true, METRICS);
+    expect(segs.map((s) => s.visible)).toEqual([true, true, true, true, true]);
+    expect(segs[4].open).toBeCloseTo(1, 12);
+    expect(segs[4].distance).toBeCloseTo(0.25 - R, 12); // min(0.5*0.5, 0.4) − spacing
+    expect([segs[3].x, segs[3].z]).toEqual([1.0525, 0]);
+    expect(segs[3].rgb).toEqual(AIM_COLORS.white);
+  });
+
+  it('第 [3] 段（目标球幽灵）按合法性染白/染红，第 [4] 段**永远**是黄色', () => {
+    const legal = computeAimSegments(prediction(), true, METRICS);
+    const illegal = computeAimSegments(prediction(), false, METRICS);
+    expect(legal[3].rgb).toEqual(AIM_COLORS.white);
+    expect(illegal[3].rgb).toEqual(AIM_COLORS.red);
+    expect(legal[4].rgb).toEqual(AIM_COLORS.yellow);
+    expect(illegal[4].rgb).toEqual(AIM_COLORS.yellow);
+    // 第 [0][1][2] 段恒为白
+    for (const segs of [legal, illegal]) {
+      expect(segs[0].rgb).toEqual(AIM_COLORS.white);
+      expect(segs[1].rgb).toEqual(AIM_COLORS.white);
+      expect(segs[2].rgb).toEqual(AIM_COLORS.white);
+    }
+  });
+
+  it('④ 母球几乎贴着目标球（行程 ≤ 2R）：第 [0] 段关掉，方向改用 impactV1', () => {
+    const p = prediction({
+      p0: { x: 0, y: R, z: 0 },
+      p1: { x: 0.01, y: R, z: 0 }, // 0.01 < 2R
+      impactV1: { x: 0, y: 0, z: -1 },
+      p2: { x: 0.0625, y: R, z: 0 },
+    });
+    const segs = computeAimSegments(p, true, METRICS);
+    expect(segs[0].visible).toBe(false);
+    expect(segs[0].alpha).toBe(0);
+    expect([segs[0].dirX, segs[0].dirZ]).toEqual([0, -1]);
+  });
+
+  it('第 [4] 段长度不足 spacing 时关掉（原版 `a <= u.spacing`）', () => {
+    const p = prediction({ targetVSq: 0.01 }); // min(0.005, 0.4) = 0.005 < R
+    const segs = computeAimSegments(p, true, METRICS);
+    expect(segs[4].visible).toBe(false);
+    expect(segs[3].visible).toBe(true);
+  });
+
+  it('母球撞后距离不足 spacing 时第 [2] 段关掉', () => {
+    const p = prediction({ cueVSq: 0, cue: { x: 1.0, y: R, z: 0 } }); // p = 0, f = 0
+    const segs = computeAimSegments(p, true, METRICS);
+    expect(segs[2].visible).toBe(false);
+  });
+});
+
+describe('台面遮罩夹取（原版 planebatch 的 maskSampler）', () => {
+  it('矩形边界取自实测的图集白区', () => {
+    expect(FELT_CLIP).toEqual({ x: 1.816, z: 0.922 });
+  });
+
+  it('矩形内原样返回、矩形外夹到边界', () => {
+    expect(clampToFeltRect(0, 0)).toEqual({ x: 0, z: 0 });
+    expect(clampToFeltRect(0.5, -0.5)).toEqual({ x: 0.5, z: -0.5 });
+    expect(clampToFeltRect(2, 0)).toEqual({ x: 1.816, z: 0 });
+    expect(clampToFeltRect(0, -3)).toEqual({ x: 0, z: -0.922 });
+    expect(clampToFeltRect(-9, 9)).toEqual({ x: -1.816, z: 0.922 });
+  });
+
+  it('合法球位上的线永远不会被夹到（球心最多到 台面−R）', () => {
+    // 库边内沿 |z| = 0.897 ⇒ 球心最大 |z| = 0.897 − R，线宽 R/2，仍 < 0.922
+    const ballZ = 0.897 - R;
+    const laneEdge = ballZ + R / 2;
+    expect(laneEdge).toBeLessThan(FELT_CLIP.z);
+    // 幽灵球平面是 2R 见方，边缘 = 球心 + R
+    expect(ballZ + R).toBeLessThan(FELT_CLIP.z);
+  });
+});
+
+describe('常量（原版 H 颜色表 / 抬升量）', () => {
+  it('WHITE / YELLOW / RED 逐字来自原版 H（@10100）', () => {
+    expect(AIM_COLORS.white).toEqual([218 / 255, 218 / 255, 218 / 255]);
+    expect(AIM_COLORS.yellow).toEqual([237 / 255, 181 / 255, 30 / 255]);
+    expect(AIM_COLORS.red).toEqual([1, 80 / 255, 15 / 255]);
+  });
+
+  it('抬升量 = 原版的 台面 + 1 mm（批处理网格）+ 0.1 mm（gunsight 顶点）', () => {
+    expect(AIM_LINE_Y).toBeCloseTo(0.0011, 12);
+  });
+
+  it('gunsight 总 alpha = 0.6（原版 `e.alpha = .6 * i`，满瞄准 i = 1）', () => {
+    expect(GUNSIGHT_ALPHA).toBe(0.6);
+  });
+});
