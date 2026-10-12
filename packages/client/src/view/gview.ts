@@ -375,6 +375,8 @@ export class GView {
       this.tableMaterials = applyTableMaterials(this.scene, {
         usePcolCarpetMaterial: usePcolCarpet,
         skipTextures,
+        // `?overlay=1` 打开「原版做法」的 carpet-overlay 对照（⚠️ 极淡，见 tableMaterials.ts）
+        forceOverlayTexture: new URLSearchParams(location.search).get('overlay') === '1',
       });
       // 台呢上的开球线 / D 形区（原版烘在 carpet-overlay 贴图里，本工程用静态几何复刻；
       // 这块网格随场景 dispose，不需要单独持有引用 —— 见 view/tableMarkings.ts 文件头）

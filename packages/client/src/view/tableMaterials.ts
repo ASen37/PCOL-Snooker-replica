@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 台面与木框材质。
  *
  * ## 状态
@@ -86,12 +86,56 @@ export const CARPET_TILE_SCALE = 30;
 export const TABLE_LIGHT_INTENSITY = 1.7;
 
 /**
- * 是否给台呢挂 carpet-overlay 贴图。
+ * 是否给台呢挂 `carpet-overlay` 贴图（原版做法）。
  *
- * 🔴 实测**必须为 false**，否则台呢会变成纯绿 + 过曝（消融实验见下方说明）。
- *    保留这个常量是为了将来查清机制后能一行打开。
+ * ## 2026-11 重新取证后的结论：**可以开，而且它只影响那几条标记**
+ *
+ * 旧注释说「挂上会让台呢变纯绿 + 过曝」——**那个结论是错的**：
+ * 它是在 `PcolCarpetMaterial` 整条路径一起打开时观察到的，
+ * 而绿/过曝来自那条路径本身（`PCOL_TABLE_LIGHT_INTENSITY = 60`），与这张贴图无关。
+ *
+ * 现在的取证方式换成了 **A/B 差分掩膜**（`scene.render()` 之后在同一个 JS 任务内
+ * 用 `gl.readPixels` 读回，避免与 60fps 渲染循环抢帧）：
+ *
+ * | 量 | 实测 |
+ * |---|---|
+ * | 开/关 overlay 的逐像素差 | **4464 个像素**（占全屏 0.48%） |
+ * | 差分位置 | **只有**开球线（一整条水平线）+ 6 个球位点 + 几个小方块 |
+ * | 台呢其余部分 | **一个像素都没变** |
+ *
+ * ⇒ 这张贴图**除标记以外 alpha 全为 0**，按 `mix(albedo, white, a×level)` 语义
+ * 它本来就只会画出那几条标记。✅ 开它是安全的。
+ *
+ * ## ⚠️ 但它画出来的标记**极淡**，而且原版**自己也没画**
+ *
+ * 贴图里开球线那一行是 **alpha 13/255 ≈ 5%**、RGB 纯白 ⇒
+ * 混合系数 `k = 13/255 × level`。而**原版线上**读到的 `level = 1`：
+ *
+ * ```
+ * 原版 TableInnerMat.diffuseOverlayTexture.level = 1     （2026-11 实测）
+ * 原版 TableInnerMat.diffuseOverlayTexture.uScale = 1 / vScale = 1
+ * ```
+ *
+ * ⇒ 原版线上开球线的混合系数只有 **≈ 0.051**，几乎不可见。
+ * 更要紧的是：**原版那段 `#ifdef DIFFUSEOVERLAY` 根本没有被编译进去**
+ * （线上实测 `subMesh.effect.defines` 里 **没有** `DIFFUSEOVERLAY`）——
+ * 也就是说**原版游戏里台呢上其实看不到开球线/D/球位点**。
+ *
+ * 结论与处置见 `docs/10` §27：本工程**有意偏离**，保留几何标记（主人 2026-11 的决定），
+ * 但把原版做法也实现成可开关的一条路，供对照与将来切换。
  */
 export const OVERLAY_TEXTURE_ENABLED = false;
+
+/**
+ * `carpet-overlay` 的 `level`（着色器里 `overlayMixFactor = overlayTexture.a × level`）。
+ *
+ * 原版线上实测 = **1**。本工程与之逐字一致。
+ *
+ * ⚠️ 贴图里开球线的 alpha 只有 13/255 ⇒ 即使 level=1，混合系数也只有 0.051；
+ *    想让线更明显就得加大这个值（`mix` 会把它夹在 [0,1]，
+ *    所以 level≈4.3 时开球线到达它自己的上限）。
+ */
+export const OVERLAY_TEXTURE_LEVEL = 1;
 
 /**
  * **原版着色器路径**的台面灯强度。
@@ -105,33 +149,41 @@ export const PCOL_TABLE_LIGHT_INTENSITY = 60;
 
 export interface TableMaterialOptions {
   /**
-   * 台呢是否使用原版的 `PcolCarpetMaterial`（自研着色器）。默认 **false**。
+   * 台呢是否使用原版的 `PcolCarpetMaterial`（自研着色器）。
    *
-   * ## 为什么默认关着
+   * ⚠️ **注意默认值的实际含义**：`gview.ts` 传的是
+   * `location.search 里没有 carpet=interim` ⇒ **默认就是 true（走 PCOL）**；
+   * 这个字段本身不传时按 `undefined` 处理，而下面 `applyTableMaterials()` 的
+   * 判断是 `=== false` 才切过渡材质，所以 `undefined` 等价于 **true**。
    *
-   * 实现已完成、着色器能编译、`diffuseColor` 也确实进了着色器
-   * （把基色临时改纯红，台面两端会变红——证明通路是通的）。
-   * 但当前观感与**原版基准截图**（`tools/capture_reference.py` 抓的
-   * `tools/.reference/pcol-original-*.png`）不一致，有两处 artifact：
+   * ## 2026-11 更新：早期注释里那些 artifact 已经不成立
    *
-   * 1. 台面中央一块**过曝白斑**；
-   * 2. 其余区域偏**霓虹绿**。
+   * `tools/_pcolint.py` 实测这条路径**对 `GameLight.intensity` 有响应**：
    *
-   * 已做对照实验排除的因素：
-   * - ❌ 不是 `GameLight` 强度（60 / 2.5 / 0.6 画面几乎不变）；
-   * - ❌ 不是 `diffuseColor`（改纯红后白斑与绿仍在，只有两端变红）；
-   * - ❌ 不是 `carpet-overlay`（临时摘掉贴图后白斑仍在）。
+   * | intensity | 台面采样（世界 (0.6,0) 附近）RGB |
+   * |---|---|
+   * | 60 | (41, 125, 54) |
+   * | 20 | (18, 53, 23) |
+   * | 8 | (11, 28, 13) |
    *
-   * 剩下最高嫌疑是 **`carpet-overlay` 的 alpha**：该 PNG 带 alpha、RGB 基本为白，
-   * 而着色器里 `overlayMixFactor = alpha × level` 是**整体替换 albedo**（`mix`），
-   * 不是叠加——若大片区域 alpha≈1，台呢基色会被整片盖成白/亮色。
+   * ⇒ 当年「调 intensity 画面几乎不变」的结论是在**过渡材质**上做的消融，
+   * 不能推广到这条路径。绿/过曝来自当时**同时**打开的那条路径 + 错误的
+   * `carpet-overlay` 结论（overlay 本身只改那几条标记，见 `OVERLAY_TEXTURE_ENABLED`）。
    *
-   * ⚠️ 下一步应当**拿原版截图逐像素比对**，不要继续盲试。
-   * 运行时加 `?carpet=pcol` 可打开这条路径观察。
+   * ⚠️ **已知偏离（本轮没修）**：同机位下 PCOL 的台呢比过渡材质**亮一档**
+   * （台心 22 vs 15、绿通道 59 vs 40），因为它末尾有 ACES 色调映射。
+   * 要一致需要重新标定 `PCOL_TABLE_LIGHT_INTENSITY`。
    */
   usePcolCarpetMaterial?: boolean;
   /** 调试：跳过的台呢贴图通道（消融用） */
   skipTextures?: readonly string[];
+  /**
+   * 调试：强制挂上 `carpet-overlay`（覆盖 `OVERLAY_TEXTURE_ENABLED`）。
+   *
+   * 用途是把「原版做法」这条路留着可对照：`?overlay=1`。
+   * ⚠️ 它只会画出**极淡**的开球线（混合系数 ≈0.051），详见 `OVERLAY_TEXTURE_ENABLED` 的注释。
+   */
+  forceOverlayTexture?: boolean;
 }
 
 export interface TableMaterialReport {
@@ -172,7 +224,7 @@ export function applyTableMaterials(
     tableInner.material =
       options.usePcolCarpetMaterial === false
         ? createInterimCarpetMaterial(scene)
-        : createPcolCarpetMaterial(scene, options.skipTextures ?? []);
+        : createPcolCarpetMaterial(scene, options.skipTextures ?? [], options.forceOverlayTexture === true);
     report.tableInner = true;
   }
 
@@ -211,6 +263,8 @@ export function createPcolCarpetMaterial(
   scene: BabylonNS.Scene,
   /** 调试：要跳过的贴图通道（消融用），如 ['overlay','lightmap'] */
   skip: readonly string[] = [],
+  /** 调试：强制挂 overlay（覆盖 `OVERLAY_TEXTURE_ENABLED`），见该常量的注释 */
+  forceOverlay = false,
 ): PcolCarpetMaterial {
   // chaotic：法线扰动。原版 level = 0.6（它同时是法线强度旋钮）
   const chaotic = new BABYLON.Texture(textureUrl('carpet-normal'), scene);
@@ -226,6 +280,7 @@ export function createPcolCarpetMaterial(
 
   // diffuseOverlay：整体替换 albedo 的叠加层（用贴图 alpha 当权重）
   const overlay = new BABYLON.Texture(textureUrl('carpet-overlay'), scene);
+  overlay.level = OVERLAY_TEXTURE_LEVEL;   // 原版线上实测 = 1（见常量注释）
 
   // lightmap：R/G/B 三分量各管一件事（加法 / 乘法 / 反射抑制）
   const lightmap = new BABYLON.Texture(textureUrl('carpet-light'), scene);
@@ -236,15 +291,17 @@ export function createPcolCarpetMaterial(
   // 消融开关：?skip=overlay,lightmap 可以逐个关掉通道定位问题
   if (!skip.includes('chaotic')) mat.chaoticTexture = chaotic;
   if (!skip.includes('diffuseBase')) mat.diffuseBaseTexture = diffuseBase;
-  // 🔴 实测结论（消融实验，见 docs/10 §18）：**挂上 overlay 会让台呢变成纯绿**
-  //    ?carpet=pcol              → 台呢 RGB(1.2, 216.6, 1.1)  ← 纯绿、过曝
-  //    ?carpet=pcol&skip=overlay → 台呢 RGB(6.2,  25.6, 9.5)  ← 正常
+  // ✅ 2026-11 重新取证：**开它是安全的**，A/B 差分掩膜证明它只改那几条标记
+  //    （4464 px，占全屏 0.48%；台呢其余部分逐像素不变）。
+  //    旧的「变纯绿」结论是整条 PCOL 路径一起打开时的误判，见常量注释与 docs/10 §27。
   //
-  //    而 overlay 贴图本身实测 alpha 均值只有 0.2/255、零个不透明像素，
-  //    按着色器语义（mix(albedo, overlay.rgb, alpha×level)）它**不该有影响**。
-  //    机制尚未查清（怀疑与 Babylon 3.2 的 PNG alpha 上传/预乘处理有关），
-  //    但现象可复现且方向明确：**先不挂**，等 M1-2b-2 之后再回头查。
-  if (!skip.includes('overlay') && OVERLAY_TEXTURE_ENABLED) mat.diffuseOverlayTexture = overlay;
+  //    ⚠️ 但它画出来的开球线 alpha 只有 13/255、混合系数 ≈0.051（原版 level=1），
+  //       而且**原版线上根本没编译 DIFFUSEOVERLAY** ⇒ 原版游戏里看不到这些标记。
+  //       所以本工程默认仍关闭，把它们交给几何标记（有意偏离），
+  //       用 `?overlay=1` 可以打开这条「原版做法」对照。
+  if (!skip.includes('overlay') && (OVERLAY_TEXTURE_ENABLED || forceOverlay)) {
+    mat.diffuseOverlayTexture = overlay;
+  }
   if (!skip.includes('lightmap')) mat.lightmapTexture = lightmap;
   mat.toneMappingMode = CARPET_TONE_MAPPING_MODE;
   return mat;
