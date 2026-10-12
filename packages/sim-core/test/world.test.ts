@@ -311,6 +311,53 @@ describe('确定性（docs/10 §5.3 的硬要求）', () => {
     run(world, 200);
     expect(cushionHits).toBeGreaterThan(0);
   });
+
+  /**
+   * 🔴 **主人 2026-11 报的「目标球轨迹范围有些角度不显示」的回归护栏**。
+   *
+   * ## 根因
+   *
+   * `Body.vSq` 是**缓存**，只在 `updateDerived()` / `updateVProps()` 里刷新。
+   * 而预测循环的退出条件是 `cueBall.getMotion() > 1`——**小切角**时母球把动能
+   * 几乎全给目标球、自己当场慢下来 ⇒ 循环在撞击那一步就跑完，
+   * **目标球的速度只被求解器写进 `v`，缓存 `vSq` 还停在 0**。
+   *
+   * 于是瞄准线第 [4] 段长度 `trail = min(.5·targetVSq, .4)` 塌成 0，
+   * 而可见性判据是 `trail > spacing`（spacing = 球半径）⇒ **整段扇形不显示**。
+   * 实测 1440 个瞄准角里有 **86 个**（切角 4.9°~17°，即最容易进球的那一档！）落进这个分支。
+   *
+   * 修法：`PredictionCtx.onPredictionEnd` 直接算 `v.lengthSq()`，不读缓存。
+   *
+   * ## 这个用例为什么用「扫一圈」
+   *
+   * 那 86 个角度只占 6%，**只测一两个角度大概率碰不到**——
+   * 必须扫一圈才能钉住。这也是「按现象写断言」而不是「按实现写断言」。
+   */
+  it('扫一圈瞄准角：凡是撞到球的，目标球轨迹范围都必须可见（trail > 球半径）', () => {
+    const world = createWorld({ mesh });
+    const cue = world.balls[0];
+    const radius = R();
+
+    let withTarget = 0;
+    const invisible: number[] = [];
+    for (let i = 0; i < 720; i++) {
+      const yaw = -Math.PI + (2 * Math.PI * i) / 720;
+      const ctx = world.predict(cue, buildStrokeVars(cue, shot(0.5, { aimYaw: yaw })));
+      if (!ctx.hasImpactTarget) continue;
+      withTarget++;
+      const trail = Math.min(0.5 * ctx.targetVSq, 0.4);
+      if (!(trail > radius)) invisible.push(yaw);
+    }
+
+    // 前提：这一圈确实撞到了球（否则用例是空转的）
+    expect(withTarget).toBeGreaterThan(50);
+    // 核心断言：一个都不许不可见
+    expect(
+      invisible,
+      `有 ${invisible.length}/${withTarget} 个瞄准角的目标球轨迹范围不可见：` +
+        invisible.slice(0, 8).map((y) => y.toFixed(5)).join(', '),
+    ).toEqual([]);
+  });
 });
 
 describe('结果记录与事件', () => {

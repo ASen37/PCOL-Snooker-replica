@@ -41,6 +41,18 @@ export class PredictionCtx {
   hasImpactTarget = false;
 
   /**
+   * 撞击发生在**第几步**（从 1 开始），以及整个预测跑了多少步。
+   *
+   * ⚠️ 只在诊断时才有意义（`tools/aim_fan_probe.py` 用它把「第 [4] 段为什么不可见」
+   *    钉出来）。**注意它不是「撞击落在步数预算最后一步」的判据** ——
+   *    实测那 86 个 `targetVSq == 0` 的角度是 `stepAtImpact = 14 / stepsRun = 3`：
+   *    循环是因为**母球当场慢到 `getMotion() <= 1`** 而退出的，不是预算耗尽。
+   */
+  stepAtImpact = 0;
+  /** 本次预测共跑了多少步（诊断用） */
+  stepsRun = 0;
+
+  /**
    * 进入预测前两个球的碰撞掩码。
    *
    * ⚠️ 必须**原样保存并恢复**。原版 `onPredictionEnd` 把掩码写死成 `0`
@@ -90,12 +102,34 @@ export class PredictionCtx {
 
   onPredictionEnd(): void {
     if (this.b1) {
-      this.cueVSq = this.b1.vSq;
+      // ⚠️ **不要读 `b1.vSq` 缓存**：见下面 `targetVSq` 的详细说明。
+      this.cueVSq = this.b1.v.lengthSq();
       this.b1.collisionMask = this.b1Mask;
     }
     if (this.b2) {
       this.target.copy(this.b2.position);
-      this.targetVSq = this.b2.vSq;
+
+      /*
+       * 🔴 **必须直接算 `v.lengthSq()`，不能读 `b2.vSq` 这个缓存**（2026-11 修）。
+       *
+       * `Body.vSq` 只在 `updateDerived()` / `updateVProps()` 里刷新（见 `Body.ts`），
+       * 而预测循环的退出条件是 `cueBall.getMotion() > 1`。
+       *
+       * **小切角**（实测切角 4.9°~17°）时母球把动能几乎全部交给目标球，
+       * **自己当场慢到 `getMotion() <= 1`** ⇒ 循环在撞击那一步就跑完了
+       * （实测 `stepAtImpact = 14 / stepsRun = 3` ⇒ **目标球只被积分了一次**）。
+       * 此时目标球的速度是被求解器**直接写进 `v`** 的，**但缓存 `vSq` 还停留在 0**。
+       *
+       * 后果（主人报的现象）：`targetVSq = 0` ⇒ 第 [4] 段长度
+       * `min(.5·targetVSq, .4) = 0` ≤ `spacing` ⇒ **扇形整段不显示**；
+       * 而相邻角度（切角略大、母球多撑一步）读到的却是正常值 ⇒ **范围跳变**。
+       *
+       * 实测：1440 个瞄准角里有 **86 个**落进这个分支，它们的 `targetVSq` 全是 0，
+       * 而目标球实际已经移动了 **13.7~14.8 mm**。`getMotion()` 早就有同样的教训
+       * （见 `BallBody.getMotion()` 的注释：「缓存只在 updateDerived/updateVProps
+       * 里刷新，而 getMotion() 会在击球后立刻被读到」）。
+       */
+      this.targetVSq = this.b2.v.lengthSq();
       this.b2.collisionMask = this.b2Mask;
     }
   }

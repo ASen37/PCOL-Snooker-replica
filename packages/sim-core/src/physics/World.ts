@@ -748,7 +748,9 @@ export class World {
       this.internalStep();
       travelled += ctx.onStepped();
       if (!ctx.impactOccured) ctx.impactV1.copy(cueBall.v);
+      else if (ctx.stepAtImpact === 0) ctx.stepAtImpact = steps;
     }
+    ctx.stepsRun = steps;
 
     // ---- 5. 恢复回调与物理状态 ----
     this.onTouchPresolve = savedPresolve;
