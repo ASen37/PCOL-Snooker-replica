@@ -4,8 +4,10 @@ import { PLAY_AREA } from '../src/data/playArea.js';
 import { getParams, resetParams } from '../src/params.js';
 import type { CollisionMeshJson } from '../src/physics/meshLoader.js';
 import { createCueOnlyWorld, createWorld } from '../src/physics/setup.js';
+import { loadCollisionMesh } from '../src/physics/meshLoader.js';
+import { World } from '../src/physics/World.js';
+import { BallBody } from '../src/physics/body/BallBody.js';
 import { buildStrokeVars } from '../src/shot.js';
-import type { World } from '../src/physics/World.js';
 
 /**
  * 物理世界的集成验收（M2）。
@@ -293,6 +295,56 @@ describe('确定性（docs/10 §5.3 的硬要求）', () => {
     expect(ctx.cueBall).toBe(cue);
     expect(ctx.p0.distanceTo(ctx.p1)).toBeGreaterThan(0);
     expect(cue.collisionMask).toBe(14); // 预测结束必须还原成「全部组」
+  });
+
+  /**
+   * 🔴 **受控碰撞校验**：等质量正碰，目标球应当恰好获得母球撞前的**法向分量**。
+   *
+   * 这是「目标球轨迹范围（扇形）」宽度的**输入**：
+   * `trail = min(.5·targetVSq, .4)`、`open = 1 − cos(...)`。
+   * 若 `targetVSq` 本身不物理，扇形宽窄就没有意义。
+   *
+   * 解析式（等质量、法向恢复系数 r）：
+   *   `u = (p2 − p1)/|p2 − p1|`（撞击瞬间球心连线）
+   *   `v1n = dot(vCue, u)`
+   *   `v_target = (1 + r)/2 · v1n · u` ⇒ `targetVSq = ((1+r)/2 · v1n)²`
+   * 恢复系数 r = 0.985（`setBallFrictionAndRestitution`）⇒ 系数 = 0.9925。
+   *
+   * 这里用**正碰**（切角 0°）把切向分量的干扰降到最小。
+   */
+  it('受控正碰：目标球撞后速度 ≈ 母球撞前速度 × (1+restitution)/2', () => {
+    const radius = R();
+    // ⚠️ `addBall` 必须在 `reset()` 之前 ⇒ 不能借用 createCueOnlyWorld（它自己 reset 了）
+    const world = new World();
+    world.setMeshBody(loadCollisionMesh(mesh));
+    const cue = new BallBody(0, 0, radius);
+    cue.position.set(-1.0, TABLE_Y + radius, 0);
+    world.addBall(cue);
+    const target = new BallBody(1, 2, radius);
+    target.position.set(cue.position.x + 0.6, cue.position.y, 0);
+    world.addBall(target);
+    world.reset();
+
+    world.shoot(cue, buildStrokeVars(cue, shot(0.5)));
+    // 台呢滑动摩擦 0.01，0.6 m 内几乎不掉速 ⇒ 用它当「撞前速度」
+    const cueSpeedAtImpact = cue.v.length();
+    expect(cueSpeedAtImpact).toBeGreaterThan(1);
+
+    // 跑到目标球动起来为止
+    let hit = false;
+    for (let i = 0; i < 200 && !hit; i++) {
+      world.internalStep();
+      if (target.v.length() > 0.01) hit = true;
+    }
+    expect(hit, '两球应当撞上').toBe(true);
+
+    // 正碰：球心连线方向 u = +X
+    const v1n = cueSpeedAtImpact;
+    // 恢复系数 0.985 ⇒ (1+r)/2 = 0.9925
+    const expected = (0.9925 * v1n) ** 2;
+    const actual = target.v.lengthSq();
+    expect(actual).toBeGreaterThan(expected * 0.9);
+    expect(actual).toBeLessThan(expected * 1.1);
   });
 
   it('预测后回调没有被永久清空（原版伪码的翻译瑕疵回归）', () => {
