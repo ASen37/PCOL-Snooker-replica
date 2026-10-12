@@ -94,7 +94,7 @@ describe('规则几何（与原版 config / sim-core 一致）', () => {
     );
   });
 
-  it('外观参数：线宽 9 mm（含软边）、球位点半径 5.35 mm、抬高 0.8 mm、灰 0.592 / α 0.4', () => {
+  it('外观参数：线宽 9 mm（含软边）、球位点半径 5.35 mm、抬高 0.8 mm、灰 0.592 / α 0.26', () => {
     // 9 mm ≈ 3.9 px；原版是 1 texel = 3.504 mm（见文件头）
     expect(MARKING_LINE_WIDTH).toBe(0.009);
     // 不超过原版 3 倍宽（12 mm 是 3.4 倍，本轮就是要收掉这个）
@@ -104,9 +104,13 @@ describe('规则几何（与原版 config / sim-core 一致）', () => {
     expect(MARKING_COLOR).toEqual([0.592, 0.592, 0.592]);
     // ⚠️ α 必须明显小于 1：等于 1 时 Babylon 3.2 会把它当不透明处理，
     //    而 diffuseColor 已被压成黑 ⇒ 整块标记消失（实测踩过）
-    expect(MARKING_ALPHA).toBeCloseTo(0.4, 12);
+    //
+    // 0.26 是本轮按**同机位实测**标定的（原版基准截图 vs 本工程，
+    // 两侧线性去趋势后的「峰值超额」对齐；见 tableMarkings.ts 的 MARKING_ALPHA 注释
+    // 与 tools/marking_profile.py）。容差给得比较紧，因为它是标定值不是手感值。
+    expect(MARKING_ALPHA).toBeCloseTo(0.26, 12);
     expect(MARKING_ALPHA).toBeLessThan(0.9);
-    expect(MARKING_ALPHA).toBeGreaterThan(0.219);
+    expect(MARKING_ALPHA).toBeGreaterThan(0.05);
     const y = PLAY_AREA.position.y + MARKING_Y_OFFSET;
     expect(y).toBeGreaterThan(PLAY_AREA.position.y);
     expect(y).toBeLessThan(PLAY_AREA.position.y + 0.02625);
