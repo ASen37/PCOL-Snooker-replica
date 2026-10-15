@@ -362,6 +362,84 @@ describe('确定性（docs/10 §5.3 的硬要求）', () => {
     expect(actual).toBeLessThan(expected * 1.1);
   });
 
+  it('🔴 真靶对照：球-球正碰的撞后速度在**任意法向方向**下相同（原版实测各向同性）', () => {
+    /*
+     * ## 依据：原版线上实测（`tools/orig_phys_probe.py`，可复现）
+     *
+     * 母球 `v₀ = 1 m/s、w = 0` 正碰静止红球，**轴向** `dir = (1,0,0)` 与
+     * **45° 斜向** `dir = (1/√2, 0, 1/√2)`：
+     *
+     * | 量 | 两个方向 |
+     * |---|---|
+     * | 法向接近速度 `u_n` | `0.904810`（逐位相同） |
+     * | 法向冲量 `J_n` | `1.347036 N·s`（逐位相同） |
+     * | 法向有效质量 `m_eff` | **`0.75 kg`**（逐位相同） |
+     * | 瞬时恢复系数 `e` | `0.985`（都不随速度变） |
+     *
+     * 原因：球-球接触的力臂与法向**平行**（`r × n ≡ 0`）⇒ 角项恒为 0
+     * ⇒ `m_eff = 1/(1/m₁ + 1/m₂) = 1/(2/1.5) = 0.75 kg`，**与法向方向无关**。
+     *
+     * ## 这条用例的价值
+     *
+     * 它是「完整 3×3 有效质量」的**判定标准**：若某个法向方向给出 ≠ 0.75 的等效质量，
+     * 那就是 `K` 的**构造/变换**用错了（而不是「对角近似」本身 —— 对 `r×n = 0`
+     * 这类接触，对角与完整 3×3 在数学上本就等价）。
+     *
+     * ⚠️ `m_eff` 用撞后速度反推：`J_n = m·v_target'`、`m_eff = J_n / ((1+e)·u_n)`。
+     *    读数取「撞前最后一步的速度」与「目标球开始动的同一步」，所以含一步球-布摩擦的
+     *    扣速（真靶文档也标了这个 5% 的坑）⇒ 容差放到 `±0.05`。
+     *    **各向同性**那两条是相对比较、不受这个偏差影响，所以用 9 位精度卡死。
+     */
+    const run = (dirX: number, dirZ: number): { cue: number; target: number; meff: number } => {
+      const radius = R();
+      const world = new World();
+      world.setMeshBody(loadCollisionMesh(mesh));
+      const cue = new BallBody(0, 0, radius);
+      cue.position.set(-0.9, TABLE_Y + radius, 0);
+      world.addBall(cue);
+      const target = new BallBody(1, 2, radius);
+      target.position.set(
+        cue.position.x + 0.6 * dirX,
+        cue.position.y,
+        cue.position.z + 0.6 * dirZ,
+      );
+      world.addBall(target);
+      world.reset();
+
+      const yaw = Math.atan2(dirZ, dirX);
+      world.shoot(cue, buildStrokeVars(cue, shot(0.5, { aimYaw: yaw })));
+
+      let hit = false;
+      let uN = 0;
+      for (let i = 0; i < 200 && !hit; i++) {
+        const before = cue.v.length();
+        world.internalStep();
+        if (target.v.length() > 0.01) {
+          hit = true;
+          uN = before;
+        }
+      }
+      expect(hit, `方向 (${dirX}, ${dirZ}) 两球应当撞上`).toBe(true);
+      expect(uN).toBeGreaterThan(0.5);
+      const mass = 1 / cue.invMass;
+      return {
+        cue: cue.v.length(),
+        target: target.v.length(),
+        meff: (mass * target.v.length()) / ((1 + 0.985) * uN),
+      };
+    };
+
+    const axial = run(1, 0);
+    const diag = run(Math.SQRT1_2, Math.SQRT1_2);
+
+    // ① 各向同性：两个方向的撞后速度必须一致（这是最硬的一条）
+    expect(diag.target).toBeCloseTo(axial.target, 9);
+    expect(diag.cue).toBeCloseTo(axial.cue, 9);
+    // ② 有效质量 ≈ 0.75 kg（原版实测值）
+    expect(axial.meff).toBeCloseTo(0.75, 1);
+    expect(diag.meff).toBeCloseTo(0.75, 1);
+  });
+
   it('预测后回调没有被永久清空（原版伪码的翻译瑕疵回归）', () => {
     const world = createWorld({ mesh });
     let cushionHits = 0;
