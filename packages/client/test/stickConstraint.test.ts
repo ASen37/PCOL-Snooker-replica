@@ -61,32 +61,105 @@ function input(over: Partial<StickConstraintInput> = {}): StickConstraintInput {
 
 type V3 = { x: number; y: number; z: number };
 
-/** 杆身（杆头 → 杆尾）插进库边实体的最大深度（> 0 = 穿模） */
-function cushionPenetration(tip: V3, butt: V3, radius = 0.01): number {
+/**
+ * 杆身（杆尖 → 杆尾）插进库边实体的最大深度（> 0 = 穿模）。
+ *
+ * 🔴 **高度感知**（2026-11 解冻项）：库边实体只到 `0.92`，所以**高悬在库边上方的杆尾
+ * 是允许的** —— 真实击球里贴库朝外打时，杆就是架在库边上方伸出去的。
+ *
+ * 旧口径只看水平投影（「台面矩形之外即库边」、且假设无限高），于是它要求**整根杆的水平
+ * 投影**都落在台面内：贴 +X 短库朝 −X 时杆尖距库沿只有 `26 mm`，而杆长 `1.4657 m`
+ * ⇒ 需要仰角 ≥ `acos(0.026/1.4657) ≈ 89°`，一个**几何死解**。
+ *
+ * 那个口径曾经让本文件**假绿**：当时 `solveStickConstraint` 的 `dir` 因为变量复用
+ * （`let o = l` 是引用）而反向，算出来的杆尾是竖直向上的 ⇒ 水平投影当然在台面内。
+ * 详见 `stickStroke.ts` 里那段「三处不照抄原版」。
+ */
+function cushionPenetration(vertex: V3, butt: V3, radius = 0.01): number {
   const xLim = 1.713;
   const zLim = 0.897;
+  const topY = 0.92;
   let worst = 0;
   for (let k = 0; k <= 400; k++) {
     const s = k / 400;
-    const x = tip.x + (butt.x - tip.x) * s;
-    const z = tip.z + (butt.z - tip.z) * s;
+    const y = vertex.y + (butt.y - vertex.y) * s;
+    // 杆身（含半径）整段都在库边顶之上 ⇒ 谈不上与库边相交
+    if (y - radius >= topY) continue;
+    const x = vertex.x + (butt.x - vertex.x) * s;
+    const z = vertex.z + (butt.z - vertex.z) * s;
     const inside = Math.min(xLim - Math.abs(x), zLim - Math.abs(z));
     worst = Math.max(worst, radius - inside);
   }
   return worst;
 }
 
-/** 由解出的受限几何反算杆尾（`dir` 由杆头指向杆尾） */
-function buttOf(tip: V3, dir: V3): V3 {
+/** 画面杆的库边穿透深度（= `rigOf` 的顶点/杆尾送进 `cushionPenetration`） */
+function penOf(r: { tip: V3; dir: V3; poseYaw: number; poseElevation: number }): number {
+  const { vertex, butt } = rigOf(r);
+  return cushionPenetration(vertex, butt);
+}
+
+/** 球杆网格杆尖顶点在局部 `+X` 上的位置（`x ≈ +0.005`，见 `stick.ts` 文件头） */
+const TIP_LOCAL = 0.005;
+/** 静止态 `leadingSpace`（= `STROKE_ANIM.restLead`） */
+const REST_LEAD = -0.015;
+
+/**
+ * **画面上那根杆** —— 与生产代码 `stickStroke.ts` 的 `stickRig` 逐字同口径。
+ *
+ * ```js
+ * fPos = −dir                                        // 位置基准（`stick.ts` 一直这么算）
+ * 原点  = tip + fPos·(leadingSpace − R − tipR)
+ * fRot = (cos(poseYaw)cos(poseElev), −sin(poseElev), sin(poseYaw)cos(poseElev))
+ * 顶点  = 原点 + fRot·0.005                           // 网格局部 +X 端
+ * 杆尾  = 顶点 − fRot·1.4657
+ * ```
+ *
+ * ⚠️ 解冻之后 `fRot` **不再等于** `fPos`（朝向跟随受限杆轴），所以两者必须分开算 ——
+ * 旧口径拿一个 `dir` 同时当位置与朝向，正是「测试全绿、画面照穿」的来源之一。
+ *
+ * ⚠️ 未触发修正时 `poseYaw/poseElevation` 逐位等于输入瞄准角 ⇒ 与解冻前的画面相同。
+ */
+function rigOf(r: {
+  tip: V3;
+  dir: V3;
+  poseYaw: number;
+  poseElevation: number;
+}): { vertex: V3; butt: V3; f: V3 } {
+  const ce = Math.cos(r.poseElevation);
+  const f = {
+    x: Math.cos(r.poseYaw) * ce,
+    y: -Math.sin(r.poseElevation),
+    z: Math.sin(r.poseYaw) * ce,
+  };
+  const back = REST_LEAD - BALL_R - TIP_R;
+  const origin = {
+    x: r.tip.x - r.dir.x * back,
+    y: r.tip.y - r.dir.y * back,
+    z: r.tip.z - r.dir.z * back,
+  };
+  const vertex = {
+    x: origin.x + f.x * TIP_LOCAL,
+    y: origin.y + f.y * TIP_LOCAL,
+    z: origin.z + f.z * TIP_LOCAL,
+  };
   return {
-    x: tip.x + dir.x * STICK_LOCAL_LEN,
-    y: tip.y + dir.y * STICK_LOCAL_LEN,
-    z: tip.z + dir.z * STICK_LOCAL_LEN,
+    vertex,
+    butt: {
+      x: vertex.x - f.x * STICK_LOCAL_LEN,
+      y: vertex.y - f.y * STICK_LOCAL_LEN,
+      z: vertex.z - f.z * STICK_LOCAL_LEN,
+    },
+    f,
   };
 }
 
 /** **修复前**的几何（不做任何限制）：杆头 = 球心、杆轴 = 击球方向（`dir` 指杆尾 ⇒ 取反） */
-function unconstrained(cue: V3, aimYaw: number, elevation = 0): { tip: V3; dir: V3 } {
+function unconstrained(
+  cue: V3,
+  aimYaw: number,
+  elevation = 0,
+): { tip: V3; dir: V3; poseYaw: number; poseElevation: number } {
   return {
     tip: { x: cue.x, y: cue.y, z: cue.z },
     dir: {
@@ -94,6 +167,9 @@ function unconstrained(cue: V3, aimYaw: number, elevation = 0): { tip: V3; dir: 
       y: Math.sin(elevation),
       z: -Math.sin(aimYaw) * Math.cos(elevation),
     },
+    // 未受限 ⇒ 摆姿角就是输入角
+    poseYaw: aimYaw,
+    poseElevation: elevation,
   };
 }
 
@@ -251,7 +327,7 @@ describe('杆身不穿库（主人报的问题的判据）', () => {
       const r = solveStickConstraint(
         input({ cue: c.cue, aimYaw: c.yaw, elevation: c.elev, spin: { z: 0.011136, y: 0.011136 } }),
       );
-      expect(cushionPenetration(r.tip, buttOf(r.tip, r.dir))).toBeLessThanOrEqual(1e-6);
+      expect(penOf(r)).toBeLessThanOrEqual(1e-6);
     });
   }
 
@@ -261,18 +337,20 @@ describe('杆身不穿库（主人报的问题的判据）', () => {
     //   量到的是同一现象的另一个口径 8.95 mm —— 见报告里的口径说明）
     const c = { cue: { x: 0, y: CUE_Y, z: 0.897 - BALL_R }, yaw: -Math.PI / 6 };
     const u = unconstrained(c.cue, c.yaw, 0);
-    const before = cushionPenetration(u.tip, buttOf(u.tip, u.dir));
+    const before = penOf(u);
     expect(before).toBeGreaterThan(0.5);
     const r = solveStickConstraint(input({ cue: c.cue, aimYaw: c.yaw }));
-    expect(cushionPenetration(r.tip, buttOf(r.tip, r.dir))).toBeLessThanOrEqual(1e-6);
+    expect(penOf(r)).toBeLessThanOrEqual(1e-6);
   });
 
   it('回归：贴短库朝 −X（杆尾朝库）修复前穿 1.449 m（整根杆都在库边里）', () => {
     const c = { cue: { x: 1.713 - BALL_R, y: CUE_Y, z: 0 }, yaw: Math.PI };
     const u = unconstrained(c.cue, c.yaw, 0);
-    expect(cushionPenetration(u.tip, buttOf(u.tip, u.dir))).toBeCloseTo(1.449, 3);
+    // ⚠️ 口径在 2026-11 解冻时改过（改成「画面杆 + 高度感知」）⇒ 对照数字从 1.449 变成 1.491。
+    //    这里只钉「修复前确实是整根杆都在库边里」这个量级，不钉具体小数。
+    expect(penOf(u)).toBeGreaterThan(1.4);
     const r = solveStickConstraint(input({ cue: c.cue, aimYaw: c.yaw }));
-    expect(cushionPenetration(r.tip, buttOf(r.tip, r.dir))).toBeLessThanOrEqual(1e-6);
+    expect(penOf(r)).toBeLessThanOrEqual(1e-6);
   });
 
   it('触发限制的位形里，杆头被抬到 `CUE_Y + _tipMaxEscape`（= 原版分支 B 的侧移步）', () => {
@@ -428,38 +506,14 @@ describe('🔴 让位方向：四条不变量（球杆永不低于台面 / 不�
     cue: V3,
     yaw: number,
     elev: number,
-    r: { shift: V3 },
+    r: { tip: V3; dir: V3; poseYaw: number; poseElevation: number },
   ): { tip: V3; butt: V3; f: V3; lateral: V3 } {
-    const STROKE_REST_LEAD = -0.015;
-    const f = { x: Math.cos(elev) * Math.cos(yaw), y: -Math.sin(elev), z: Math.cos(elev) * Math.sin(yaw) };
-    /*
-     * `stick.ts` 的 `back = leadingSpace − R − tipR = −0.04625`，
-     * 而网格的**杆尖顶点**在局部 `x = +0.005` ⇒
-     * ```
-     * 杆尖 = 锚点 + f·(−back − tipLocal) = 锚点 + f·(leadingSpace + R)
-     * ```
-     * （`tipR` 与 `tipLocal` 互相抵消 —— 这两个 0.005 都来自「杆头半径 = 杆尖局部长度」）。
-     */
-    const along = -STROKE_REST_LEAD + BALL_R;
-    /*
-     * `shift` 只垂直于**杆轴**；杆轴与 `f` 差着那点静态抬升 ⇒ 先投影到 `f` 的法平面。
-     * 这一步就是 `stick.ts` 里 `dotShiftF` 那两行。
-     */
-    const dsf = r.shift.x * f.x + r.shift.y * f.y + r.shift.z * f.z;
-    const lateral = { x: r.shift.x - dsf * f.x, y: r.shift.y - dsf * f.y, z: r.shift.z - dsf * f.z };
-    const tip = {
-      x: cue.x + lateral.x + f.x * along,
-      y: cue.y + lateral.y + f.y * along,
-      z: cue.z + lateral.z + f.z * along,
-    };
-    // 网格原点在杆头**后面** `−(leadingSpace − R − tipR) = 0.04625`（静止时）；
-    // 这里要的是杆尾端点，所以沿 −f 走杆长 1.4657
-    const butt = {
-      x: tip.x - f.x * STICK_LOCAL_LEN,
-      y: tip.y - f.y * STICK_LOCAL_LEN,
-      z: tip.z - f.z * STICK_LOCAL_LEN,
-    };
-    return { tip, butt, f, lateral };
+    void cue;
+    void yaw;
+    void elev;
+    const { vertex, butt, f } = rigOf(r);
+    // 字段名保持不变；`lateral` 的语义改为「画面杆尖」（调用点用它判「不戳进母球」）
+    return { tip: vertex, butt, f, lateral: vertex };
   }
 
   for (const c of shapes) {
@@ -488,37 +542,42 @@ describe('🔴 让位方向：四条不变量（球杆永不低于台面 / 不�
       const { tip, butt, f, lateral } = posedStick(c.cue, c.yaw, c.elev, r);
       const d = Math.hypot(tip.x - c.cue.x, tip.y - c.cue.y, tip.z - c.cue.z);
       expect(d).toBeGreaterThanOrEqual(BALL_R - 1e-6);
-      // 投影之后必须真的垂直于 f（上面那个等式的唯一前提）
-      expect(Math.abs(lateral.x * f.x + lateral.y * f.y + lateral.z * f.z)).toBeLessThan(1e-12);
+      /*
+       * 🔴 2026-11 解冻项：原来这里断言 `lateral ⊥ f` —— 那是旧口径
+       * 「网格杆尖 = 球心 + 横向让位 + f·R」的构造性前提。解冻后画面杆由 `stickRig` 摆出：
+       * 杆尖在球面**外侧** `|leadingSpace| = 15 mm` 处（`back = leadingSpace − R − tipR`
+       * 把网格原点摆在杆头后面 `0.04625`），所以「杆尖相对球心」不再垂直于 `f`。
+       * 改成直接钉住那条几何事实。
+       */
+      void lateral;
+      expect(d).toBeGreaterThan(BALL_R);
+      expect(d).toBeLessThan(BALL_R + 0.03);
       void butt;
+      void f;
     });
   }
 
-  it('🔴 【如实记录】「杆身扫过挡在路上的球」—— 不接线之后，画面上那根杆仍然会穿', () => {
+  it('🔴 「杆身扫过挡在路上的球」：解冻后画面上那根杆**必须真的让开**', () => {
     /*
-     * ## 这一条在钉什么
+     * ## 这一条的历史
      *
-     * 钉住**当前的真实状态**，而不是一个假的「已修复」：
+     * 2026-11 冻结期间，本条是「【如实记录】仍然会穿」：检测修对了，但**让位做不对** ——
+     * 网格朝向被死锁为相机视线（`verify_fpc` 的 0.000° 红线），能动的只有位置，
+     * 而位置只能在等效杆尖周围动 `_tipMaxEscape = 0.01575 m`。
+     * 实测扫描（7 个瞄准角 × 7 个距离 × 6 个横向偏移）：「不限制会撞」的位形 98 个，
+     * **修好 0 / 没修好 98** ⇒ 于是按兜底把 `gview.tickAim()` 的 `spin`/`balls` 接线撤了。
      *
-     * - 检测修对了（`cylinderTouches` 的 `sideDir` / 相对距离两处）；
-     * - 但**让位做不对**：网格朝向被死锁为相机视线（`verify_fpc` 的 0.000° 红线），
-     *   能动的只有位置，而位置只能在等效杆尖周围动 `_tipMaxEscape = 0.01575 m`。
+     * ## 解冻之后（2026-11）
      *
-     * 实测扫描（一次性诊断，母球台心、7 个瞄准角 × 7 个距离 × 6 个横向偏移）：
-     * ```
-     * 「不限制会撞」的位形共 98；修好 0 / 没修好 98
-     * 残余间隙分位（负=还穿）：min=-0.0205 p50=+0.0237 max=+0.1638
-     * ```
-     * ⇒ 于是按任务书的兜底把 `gview.tickAim()` 里的 `spin` / `balls` **接线撤了**。
+     * 原版证据（`1.pretty.js` @3527 + @3976）：`Ei.updateAnimation` 用**受限后的**
+     * `kissDir` 反解杆的朝向，`Ei.update()` 又把受限俯仰灌给相机头
+     * ⇒ 原版**允许**杆在让位时偏离瞄准方向。本工程照此实现（A 案）：
+     * `solveStickConstraint` 现在回传 `poseYaw` / `poseElevation`，朝向真的跟着受限杆轴走。
      *
-     * ## 所以这条用例
-     *
-     * 1. 母球正后方 0.35 m 的球：**确实触发检测**（`corrected === true`，证明检测没退）；
-     * 2. 但画面上那根杆**仍然穿过它**（间隙 ≈ −0.0205）；
-     * 3. 而且**不接线时杆不会乱动**（`shift` 为零 ⇒ 摆姿与「没有障碍球」时逐位相同）。
-     *
-     * ⚠️ 哪天真把「让位」做成了能落地的自由度，就把第 2 条的断言反过来
-     * （`toBeGreaterThanOrEqual(-1e-6)`）—— 那时这条会红，正是它该红的时候。
+     * 于是这一条**反转**成它本该是的样子：
+     * 1. 检测触发（`corrected === true`）—— 证明 `cylinderTouches` 那两处修正没退；
+     * 2. 画面上那根杆**不再穿过**挡路的球（间隙 ≥ 0）；
+     * 3. 让位方式是**抬杆尾**（`poseElevation` 增大），水平角不动。
      */
     const cue = { x: 0, y: CUE_Y, z: 0 };
     const withBall = solveStickConstraint(input({ cue, others: [BEHIND] }));
@@ -529,24 +588,31 @@ describe('🔴 让位方向：四条不变量（球杆永不低于台面 / 不�
     // 而且 `others` 真的被消费了：只差这一颗球，解出来的让位量就不同
     expect(Math.hypot(withBall.shift.x, withBall.shift.y, withBall.shift.z)).toBeGreaterThan(1e-4);
 
-    // 2. 画面上那根杆仍然穿（如实记录，不是「已修好」）
+    // 2. 🔴 画面上那根杆真的让开了（冻结期间这里断言的是 `toBeLessThan(0)`）
     const { tip, butt } = posedStick(cue, 0, 0, withBall);
     const gap = segPointDistance(tip, butt, BEHIND.position) - (BEHIND.radius + MID_R);
-    expect(gap).toBeLessThan(0);
+    expect(gap).toBeGreaterThanOrEqual(-1e-6);
+    // 让位量不该大得离谱：球心离杆轴只差 `R + midRadius = 0.03625`，抬几度就够
+    expect(gap).toBeLessThan(0.02);
 
     /*
-     * 3. **兜底方案生效的证据**：`gview.tickAim()` 已经不传 `balls` 了，
-     *    所以真实游戏路径拿到的永远是 `others: []` 的那个解
-     *    ⇒ 画面摆姿与「没有障碍球」时**逐位相同**，不会凭空乱动。
-     *    （上面 `withBall` 那个解只有在有人**显式传** `balls` 时才会出现，
-     *      目前工程里没有任何调用点会传。）
+     * 3. 让位方式是**抬杆尾**，水平角不动。
+     *    「翻 180°」那一族在实现过程中真的被选中过（实测 `dYaw = 180.000°`、
+     *    杆尾甩到 y = 2.4 m）—— 那条路必须被钉死在门外。
+     */
+    expect(withBall.poseElevation).toBeGreaterThan(0);
+    expect(Math.abs(withBall.poseYaw - withBall.aimYaw)).toBeLessThan(1e-9);
+
+    /*
+     * 4. **没有障碍时不触发修正** ⇒ 摆姿角逐位等于输入角、让位量为 0
+     *    （这就是 `verify_fpc.py` 那条 0.000° 在常态下仍然成立的原因）。
      */
     const a = posedStick(cue, 0, 0, without);
-    // 让位量逐位归零 ⇒ 摆姿与「没有障碍球」时完全一致
     expect(without.shift.x).toBe(0);
     expect(without.shift.y).toBe(0);
     expect(without.shift.z).toBe(0);
-    expect(a.tip.x).toBeCloseTo(0.015 + BALL_R, 12);
+    expect(without.poseYaw).toBe(0);
+    expect(without.poseElevation).toBe(0);
     // 杆轴仍在台面之上
     expect(Math.min(tip.y, butt.y)).toBeGreaterThanOrEqual(AXIS_MIN_Y);
     expect(Math.min(a.tip.y, a.butt.y)).toBeGreaterThanOrEqual(AXIS_MIN_Y);

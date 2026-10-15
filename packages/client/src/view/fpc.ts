@@ -781,6 +781,26 @@ export class FirstPersonController {
   private aimYaw = 0;
   /** 杆身仰角（弧度），范围 `0 .. 0.25π`（原版 `_angleVRange`） */
   private elevation = 0;
+  /**
+   * **受限后的**摆姿俯仰（球杆约束解出来的 `poseElevation`；`null` = 不受限）。
+   *
+   * 🔴 2026-11 解冻项：原版 `Ei.update()`（`1.pretty.js` @3976）把球杆的**受限俯仰**
+   * 灌给相机头：
+   * ```js
+   * a.setAngles(this._stickCtl.angleH1, this._stickCtl.rotationZ1)
+   * //            ↑ 玩家水平角(=_angleH)   ↑ = animatedRotation.z = asin(受限 kissDir.y)
+   * ```
+   * ⇒ **相机俯仰跟着杆走，水平角保持玩家输入**。原版贴库朝外打时杆会架得很高，
+   * 玩家的视角也跟着抬起来 —— 这是设计如此，不是 bug。
+   *
+   * 本工程照此实现：`gview.tick()` 每帧把 `stick.constraint.poseElevation` 写进来，
+   * `aimBasis()` 与 `aimElevationRatio()` 都改用它（即「眼睛在哪、往哪看」都跟着杆）。
+   *
+   * ⚠️ `shotParams().aimPitch` **不用**它 —— 物理出杆方向仍走玩家的 `elevation`。
+   *    原版其实把受限方向也喂给了 `getStrokeVars()`，但那会直接改击球结果
+   *    （方向 / 判罚 / 进球率），属于另一件事，见 `docs/10` §30 的「有意保留的偏离」。
+   */
+  private constrainedPitch: number | null = null;
   /** 力度 0..1 */
   private power: number = FPC_TUNING.defaultPower;
   /** 塞杆的局部偏移（对应原版 `_locTipPoint`）；`.z` 是横向，`.y` 是纵向 */
@@ -915,6 +935,29 @@ export class FirstPersonController {
 
   get currentElevation(): number {
     return this.elevation;
+  }
+
+  /**
+   * 写入「受限后的摆姿俯仰」（球杆约束解出来的 `poseElevation`；传 `null` 解除）。
+   *
+   * 每帧由 `gview.tick()` 在球杆摆姿之后调用一次。对应原版
+   * `a.setAngles(this._stickCtl.angleH1, this._stickCtl.rotationZ1)` 的第 2 个参数。
+   *
+   * ⚠️ 只影响**相机**（`aimBasis` / `aimElevationRatio`）；玩家的 `elevation` 输入
+   * 与物理出杆方向都不动（见 `constrainedPitch` 的说明）。
+   */
+  setConstrainedPitch(pitch: number | null): void {
+    this.constrainedPitch = pitch;
+  }
+
+  /**
+   * 相机实际使用的仰角：受限值优先，否则用玩家输入。
+   *
+   * 未触发球杆让位时两者**逐位相同**（`poseElevation` 走的是相对增量），
+   * 所以常态下相机行为与改动前一致。
+   */
+  private get effectiveElevation(): number {
+    return this.constrainedPitch ?? this.elevation;
   }
 
   /** 左右塞 −1..1（正 = 右塞，与 `ShotParams.sideSpin` 同向） */
@@ -1730,8 +1773,9 @@ export class FirstPersonController {
   aimBasis(): { forward: Point3; up: Point3; side: Point3 } {
     const ax = Math.cos(this.aimYaw);
     const az = Math.sin(this.aimYaw);
-    const ce = Math.cos(this.elevation);
-    const se = Math.sin(this.elevation);
+    // ⚠️ 用 `effectiveElevation`（受限值优先）：原版相机俯仰跟着受限杆轴走
+    const ce = Math.cos(this.effectiveElevation);
+    const se = Math.sin(this.effectiveElevation);
     return {
       forward: { x: ax * ce, y: -se, z: az * ce },
       up: { x: ax * se, y: ce, z: az * se },
@@ -1773,7 +1817,9 @@ export class FirstPersonController {
 
   /** `Ui._updateLocs` 里的 `e = clamp(angleV / wi, 0, 1)`（`wi = −0.9`） */
   private aimElevationRatio(): number {
-    return clamp(this.elevation / AIM_HEAD.elevationToLocRatio, 0, 1);
+    // ⚠️ 同样跟随受限俯仰：原版 `Ui._updateLocs(this._angleV)` 用的是**受限后**的 `_angleV`
+    //    （`setAngles` 刚写进去的那个），所以眼睛的前后位置也跟着杆一起让。
+    return clamp(this.effectiveElevation / AIM_HEAD.elevationToLocRatio, 0, 1);
   }
 
   /**

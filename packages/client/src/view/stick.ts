@@ -193,6 +193,18 @@ export interface StickPose {
 export interface StickHandle {
   readonly mesh: BabylonNS.Mesh | null;
   /**
+   * 最近一次 `render()` 解出的受限几何（`null` = 还没渲染过）。
+   *
+   * 🔴 2026-11 解冻项新增：`gview` 要拿它的 `poseElevation` 喂给 FPC，
+   * 好让**相机俯仰跟随受限杆轴** —— 原版 `Ei.update()`（`1.pretty.js` @3976）就是
+   * ```js
+   * a.setAngles(this._stickCtl.angleH1, this._stickCtl.rotationZ1)
+   * //            ↑ 玩家水平角            ↑ = animatedRotation.z = asin(受限 kissDir.y)
+   * ```
+   * 即「水平角保持玩家输入、俯仰角跟随受限杆轴」。
+   */
+  readonly constraint: StickConstraintResult | null;
+  /**
    * 按一帧位姿摆杆（**每帧调用**）。
    *
    * 可见性也由这里决定（原版 `Ei.render` 的 `0 === stateRatio → isVisible = false`），
@@ -363,6 +375,10 @@ export async function loadStick(
   const handle: StickHandle = {
     mesh,
 
+    get constraint(): StickConstraintResult | null {
+      return constraint;
+    },
+
     render(pose: StickPose): void {
       const visible = pose.stateRatio !== 0 || forceVisible;
       mesh.isVisible = visible;
@@ -447,12 +463,23 @@ export async function loadStick(
       /*
        * 旋转角：`f.y = −sin(elev)`、`f.x = cos(elev)cos(yaw)`、`f.z = cos(elev)sin(yaw)`
        * ⇒ `rotation.y = −yaw`、`rotation.z = −elev`。
-       * `solved.aimYaw` / `solved.elevation` 是**原样回传的输入角**（受限几何只改
-       * 位置，不改朝向 —— 理由见 `stickStroke.ts` 的 `solveStickConstraint`），
-       * 所以这里逐位等于改动前的 `(−pose.aimYaw, −pose.elevation)`。
+       *
+       * 🔴 2026-11 解冻项：这里用**受限后的** `poseYaw` / `poseElevation`。
+       *
+       * 旧版用的是原样回传的输入角（`solved.aimYaw` / `solved.elevation`）—— 那是
+       * 「网格朝向死锁为相机视线」时代的写法，代价是让位的旋转自由度**整个失效**：
+       * 实测 98 个会撞的位形，修好 0 个，于是整条接线被撤掉、主人报的穿模一直挂着。
+       *
+       * 原版不是这样。`Ei.updateAnimation`（`1.pretty.js` @3527）用**受限后的** `kissDir`
+       * 反解朝向，`Ei.update()` 又把受限俯仰灌给相机头（见 `StickHandle.constraint` 的说明）
+       * ⇒ 杆的朝向跟着受限杆轴走。
+       *
+       * ⚠️ 未触发修正时 `poseYaw`/`poseElevation` **逐位等于**输入角
+       * （`stickStroke.ts` 的 `poseAngles` 走的是「相对基准的增量」）⇒
+       * 常态画面与改动前逐位相同，`tools/verify_fpc.py` 的 0.000° 依然成立。
        */
-      const aimRotY = -solved.aimYaw;
-      const aimRotZ = -solved.elevation;
+      const aimRotY = -solved.poseYaw;
+      const aimRotZ = -solved.poseElevation;
 
       // ---- state0（站立态）的位姿：人身侧后方 0.2 m、离地 1.86 m、竖直 ----
       const standX = pose.body.x - STROKE_ANIM.standSideOffset * pose.side.x;
@@ -633,6 +660,7 @@ function createStickMaterial(
 function createEmptyHandle(): StickHandle {
   return {
     mesh: null,
+    constraint: null,
     render: () => undefined,
     setForceVisible: () => undefined,
     beginStroke: () => 0,

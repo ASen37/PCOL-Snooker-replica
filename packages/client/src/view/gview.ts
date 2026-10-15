@@ -598,16 +598,25 @@ export class GView {
       }
     }
 
-    // ---- 4. 相机 ----
+    // ---- 4. FPC 状态（消化玩家输入，供下面两步用）----
     fpc.update(dt, cue);
+
+    // ---- 5. 瞄准线 + 球杆（顺带把受限俯仰写回 FPC）----
+    this.tickAim(match, fpc, cue);
+
+    /*
+     * ---- 6. 相机 ----
+     *
+     * ⚠️ 必须排在 `tickAim()` **之后**：球杆的受限俯仰是在那一步解出来并写进 FPC 的
+     * （原版 `Ei.update()` 也是「`_stickCtl.update()` → `setAngles()` → `a.update()`」
+     * 这个顺序），而 `fpc.pose` 是**实时 getter** ⇒ 这样相机的「眼睛位置 + 注视方向」
+     * 才能在同一帧用上受限俯仰。放在前面会整整晚一帧。
+     */
     if (this.camMode === CameraMode.FPC && this.fpcCamera) {
       this.applyFpcPose(this.fpcCamera, fpc.pose);
     }
 
-    // ---- 5. 瞄准线 + 球杆 ----
-    this.tickAim(match, fpc, cue);
-
-    // ---- 6. HUD ----
+    // ---- 7. HUD ----
     this.onFrame?.(this.hudState());
   }
 
@@ -704,54 +713,48 @@ export class GView {
         stateRatio: fpc.aimTransition,
         leadingSpace: stroking ? this.stick.leadingSpace : STROKE_ANIM.restLead,
         /*
-         * ⚠️⚠️ **2026-11：这里**故意**不接线**（`spin` + `balls` 两项都撤了）。
+         * ---- 🔴 2026-11 解冻项：这两项接线**恢复** ----
          *
-         * ## 为什么撤（实测，不是猜）
+         * 它们是「杆身扫过挡在路上的其它球」那条限制的输入。曾经因为「让位做不对、
+         * 几何上无解」被撤掉（宁可穿模也不扎台面），理由与实测见 `docs/10` §26.6 / §30。
+         * 解冻之后那个前提不成立了：
          *
-         * 「杆身扫过挡在路上的其它球」这条限制的**检测**已经修对了
-         * （`stickStroke.ts` 的 `cylinderTouches`：`sideDir` 必须是过杆轴的水平法向、
-         * 距离要相对杆头；回归护栏见 `test/stickConstraint.test.ts`）。
-         * 但**让位做不对**，而且不是「差一点」，是**几何上做不到**：
+         * 1. **检测**本来就修对了 —— `cylinderTouches` 的 `sideDir` 必须是
+         *    **过杆轴的水平法向**、距离要**相对杆头**（护栏在
+         *    `test/stickConstraint.test.ts` 的「其它球的限制（others）必须真的生效」）；
+         * 2. **让位**现在真的能落地 —— `solveStickConstraint` 回传受限后的
+         *    `poseYaw` / `poseElevation`，`stick.render()` 用它们摆姿，相机俯仰也跟着走
+         *    （见本方法末尾的 `setConstrainedPitch`）。
          *
-         * - 球杆网格的朝向被**死锁为相机视线**（`tools/verify_fpc.py` 要求
-         *   「球杆 +X 与相机 forward 的水平夹角 = 0.000°」，这是硬红线）；
-         * - 于是杆身的**实际朝向 = 瞄准方向**，能动的只有位置，
-         *   而位置只能在「等效杆尖」周围动 `_tipMaxEscape = 0.01575 m`（原版上限，不能超）；
-         * - 阻塞球大多在**母球后方**（杆身从杆尖向后方延伸 1.4657 m），
-         *   而杆身与「母球球心」在同一水平线上、只差 `0.5R + midRadius = 0.0231 m`
-         *   ⇒ 杆身必然从球的上半部穿过去。
-         *
-         * 实测（`_x_scan` 一次性诊断，母球台心、7 个瞄准角 × 7 个距离 × 6 个横向偏移）：
-         * ```
-         * 「不限制会撞」的位形共 98；修好 0 / 没修好 98
-         * 残余间隙分位（负=还穿）：min=-0.0205 p50=+0.0237 max=+0.1638
-         * ```
-         * 也就是**一个都没修好**。（`p50` 为正的那些是「球心离杆轴本来就 > 0.03625」，
-         * 本来就不算穿。）
-         *
-         * ## 接上会怎样
-         *
-         * 那个 0.0157 m 的让位量**沿竖直方向**加在杆尖上（实测 `shift.y = +0.01574`）：
-         * 杆尖从 0.90625 抬到 0.92199、杆尾抬到 ≈ 1.6 m ——
-         * **杆身仍然穿球，但整根杆看起来被凭空抬了一大截**。
-         * 也就是说：接上 = 「穿模照旧 + 姿势变怪」，纯亏。
-         *
-         * ## 结论
-         *
-         * 按任务书的**兜底**处理：**检测的两个数学修正 + 单测保留，接线撤掉**，
-         * 宁可回到「球会穿模」的现状，也不留一个「球杆被莫名抬起 / 扎向台面」的版本。
-         *
-         * 要恢复接线只需把下面两行放回来（`StickPose` 的字段都还在）：
-         * ```ts
-         * spin: fpc.spinTipLocal,
-         * balls: match.world.balls
-         *   .filter((b) => b.number !== 0 && b.active)
-         *   .map((b) => ({ position: b.position, radius: b.radius })),
-         * ```
-         * 前提是先把「让位」做成**能真正落地的自由度**（例如让网格朝向也可以用受限方向，
-         * 但那会动到 0.000° 那条红线，必须先和主人确认）。
+         * 原版证据：`Ei.updateAnimation`（`1.pretty.js` @3527）用**受限后的** `kissDir`
+         * 反解杆的朝向，`Ei.update()`（@3976）把受限俯仰灌给相机头
+         * ⇒ 原版允许杆在让位时偏离瞄准方向。我们那条「球杆 +X 与相机 forward = 0.000°」
+         * 是**比原版更严**的自我约束，正是它砍掉了旋转自由度（实测 98 个会撞的位形
+         * 修好 0 个）。解冻后它只在**未触发修正**时成立（那时逐位相等）。
          */
+        spin: fpc.spinTipLocal,
+        balls: match.world.balls
+          .filter((b) => b.number !== 0 && b.active)
+          .map((b) => ({ position: b.position, radius: b.radius })),
       });
+      /*
+       * 把球杆解出来的**受限俯仰**交给 FPC —— 原版 `Ei.update()`（@3976）的
+       * `a.setAngles(this._stickCtl.angleH1, this._stickCtl.rotationZ1)`：
+       * **俯仰跟随受限杆轴、水平角保持玩家输入**。
+       *
+       * ⚠️ 必须在 `applyFpcPose()` **之前**调用（`fpc.pose` 是实时 getter，
+       *    所以相机这一步要排在 `tickAim()` 之后 —— 见 `tick()` 里的顺序说明）。
+       */
+      /*
+       * ⚠️ 只在「瞄准中 **且** 真的触发了让位」时注入：`render()` 在球杆不可见时会
+       * 提前 return（不解约束），`constraint` 于是保留上一帧的旧值 ——
+       * 若不判断就会把旧俯仰一直焊在相机上。
+       */
+      fpc.setConstrainedPitch(
+        fpc.isAiming && this.stick?.constraint?.corrected
+          ? this.stick.constraint.poseElevation
+          : null,
+      );
     }
 
     const showAim =
