@@ -100,6 +100,7 @@ import { PcolDyIBLMaterial, type PcolLightProbeManager } from '../engine/index.j
 import { splitSceneUrl } from '../engine/sceneLoader.js';
 import {
   makeCushions,
+  PoseSmoother,
   power1EaseInOut,
   power1EaseOut,
   power3EaseInOut,
@@ -127,6 +128,10 @@ export {
   type StrokeSpec,
   type Vec3Like,
 } from './stickStroke.js';
+
+// `PoseSmoother` 已在上面按值 import（本文件自己要用），这里再 re-export 一次
+// 会让 eslint 的 type-aware 规则解析不出类型，所以走这条独立的导出语句。
+export { PoseSmoother };
 
 /** 球杆精灵的可调项 */
 export interface StickOptions {
@@ -204,6 +209,18 @@ export interface StickHandle {
    * 即「水平角保持玩家输入、俯仰角跟随受限杆轴」。
    */
   readonly constraint: StickConstraintResult | null;
+  /**
+   * **平滑之后**的摆姿俯仰（球杆与相机**共用**同一个值）。
+   *
+   * 原版 `Ci.updateAnimation` 的 `animatedRotation.z` 就是这个量 ——
+   * 它由 `_lerpFactor` 平滑出来、而**不是**直接取当帧的解；
+   * 随后 `Ei.update()` 又把它灌给相机头（见 `StickHandle.constraint`）
+   * ⇒ 原版里「杆的俯仰」与「相机的俯仰」是**同一个平滑值**。
+   *
+   * ⚠️ 未触发修正时它逐位等于输入瞄准角，所以调用方可以无条件使用。
+   * `null` 只在「球杆加载失败」的空句柄上出现（此时相机应该退回玩家输入）。
+   */
+  readonly posePitch: number | null;
   /**
    * 按一帧位姿摆杆（**每帧调用**）。
    *
@@ -372,6 +389,23 @@ export async function loadStick(
    */
   let constraint: StickConstraintResult | null = null;
 
+  /*
+   * ---- 原版的自适应姿态平滑 ----
+   * （`Ci.updateAnimation` @3517 + `Ci._correctWorTipAndSupportWithDetection` @3506）
+   *
+   * 🔴 2026-11：主人实测「球杆抬升时视角有明显的**阶梯变化**（旋转视角就能感觉出来）」。
+   *
+   * 让位角是「取最小可行角」求出来的，而可行性判据里有**几何开关**
+   * （球落到杆尖前方就跳过检测、杆身高过库边顶就跳过库边检测），
+   * 于是解在某些位形上会突然从 8.7° 掉到 5.7° —— 实测最大相邻跳变 **2.95°**。
+   *
+   * 原版没有这个问题：它除了用连续解析式，**还有一层自适应平滑**，
+   * 逻辑与逐字对照见 `stickStroke.ts` 的 `PoseSmoother`。本文件只负责持有它：
+   * 姿态用 `smoother.yaw/elevation` 摆，`posePitch` 把 `elevation` 交给 FPC
+   * ⇒ 杆与相机永远用**同一个平滑值**（这正是原版 `Ei.update()` 的做法）。
+   */
+  const smoother = new PoseSmoother();
+
   const handle: StickHandle = {
     mesh,
 
@@ -379,10 +413,18 @@ export async function loadStick(
       return constraint;
     },
 
+    get posePitch(): number {
+      return smoother.elevation;
+    },
+
     render(pose: StickPose): void {
       const visible = pose.stateRatio !== 0 || forceVisible;
       mesh.isVisible = visible;
-      if (!visible) return;
+      if (!visible) {
+        // 下次可见时直接吸附到当时的解，避免从旧姿态淡入
+        smoother.reset();
+        return;
+      }
 
       /*
        * ---- 球杆打点限制（原版 `Ci._updateKissProps` 的整条链）----
@@ -411,6 +453,8 @@ export async function loadStick(
       };
       const solved = solveStickConstraint(constraintInput);
       constraint = solved;
+      // ---- 自适应平滑（逐字对应 `PoseSmoother` 的注释）----
+      smoother.update(solved.poseYaw, solved.poseElevation, solved.support.y, solved.corrected);
       /*
        * 「修复前」的对照几何（只在 `setConstraintEnabled(false)` 时走）：
        * 球杆**中心线**直接从球心沿瞄准方向伸出去 —— 没有球半径的余量。
@@ -478,8 +522,9 @@ export async function loadStick(
        * （`stickStroke.ts` 的 `poseAngles` 走的是「相对基准的增量」）⇒
        * 常态画面与改动前逐位相同，`tools/verify_fpc.py` 的 0.000° 依然成立。
        */
-      const aimRotY = -solved.poseYaw;
-      const aimRotZ = -solved.poseElevation;
+      // ⚠️ 用**平滑后**的角（`smoother.yaw` / `smoother.elevation`），不是当帧原始解
+      const aimRotY = -smoother.yaw;
+      const aimRotZ = -smoother.elevation;
 
       // ---- state0（站立态）的位姿：人身侧后方 0.2 m、离地 1.86 m、竖直 ----
       const standX = pose.body.x - STROKE_ANIM.standSideOffset * pose.side.x;
@@ -661,6 +706,7 @@ function createEmptyHandle(): StickHandle {
   return {
     mesh: null,
     constraint: null,
+    posePitch: null,
     render: () => undefined,
     setForceVisible: () => undefined,
     beginStroke: () => 0,

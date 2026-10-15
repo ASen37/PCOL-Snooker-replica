@@ -40,6 +40,12 @@ export default tseslint.config(
       // 它们是**会话遗留物**，不进版本库、也没有检查价值；但 `tools/**/*.mjs` 有专门的
       // 配置块，所以 `.mjs` 探针会被当成受检文件 ⇒ 全仓 lint 报一百多个 `no-unsafe-*`。
       'tools/_*',
+      // 同上，但落在**测试目录**里：`packages/*/test/_*.test.ts` 是排查问题时临时写的探针
+      // （构造位形、打印数字、跑完即删）。约定同样是 `_` 前缀、同样不入库、同样没有检查价值。
+      // ⚠️ 教训（第四次同类）：2026-11 排查球杆/物理问题时，两个并行子代理各写了几个
+      //    `_probe_*.test.ts`，`specs` 里立刻冒出 7 个 `no-unused-vars` /
+      //    `no-unnecessary-type-assertion` ⇒ `pnpm lint` 变红，而**红的是探针、不是产品代码**。
+      'packages/*/test/_*',
       // Python 侧的 uv 虚拟环境。里面装着 Playwright 自带的 Node 驱动
       // （成千上万个打包过的 .js），既不该检查也解析不了。
       '.venv/**',

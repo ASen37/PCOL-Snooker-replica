@@ -32,6 +32,7 @@ import {
   makeCushion,
   makeCushions,
   maxTipOffset,
+  PoseSmoother,
   solveStickConstraint,
   type StickConstraintInput,
 } from '../src/view/stickStroke.js';
@@ -673,5 +674,173 @@ describe('其它球的限制（others）必须真的生效', () => {
     expect(away.tip.x).toBe(without.tip.x);
     expect(away.tip.y).toBe(without.tip.y);
     expect(away.tip.z).toBe(without.tip.z);
+  });
+});
+
+/**
+ * 🔴 2026-11 回归：**「球杆在球的右侧的时候还是会穿模」**（主人实测）。
+ *
+ * ## 根因（两处，都已修，详见 `stickStroke.ts` 里 `cylinderTouches` 的长注释）
+ *
+ * 1. **`escape` 的投影向量错了**：原版 `_i` 用 `normal` 算 `d`/截面圆、用
+ *    `side = normalize(cross(normal, axis))` 算 `escape`；我们两处都投到了 `normal` 上。
+ *    因 `(ball − tip)·normal ≡ d`，于是 `escape_我们 = sqrt(h²−d²) + d = R + d`（错），
+ *    正确值是 `R + a2`。
+ * 2. **分支 A 不校验画面几何**：`maxEscape` 偏小 ⇒ 本该公司旋转却走了平移；
+ *    更糟的是 `d ≤ −R` 时 `escape ≤ 0` ⇒ `maxEscape` 保持 0 ⇒ **空转**
+ *    （`corrected === true` 但几何逐位不变）。
+ *
+ * 因为 `d = normal·(ball − tip)`，`aim = +X` 时 `normal = (0,0,−1)` ⇒
+ * `d < 0 ⟺ ball.z > 0`，而 `+Z` 正是玩家面向 +X 时的**右手侧**
+ * ⇒ **只有右手侧的球会穿** —— 与主人那句「球的右侧」逐字吻合。
+ *
+ * ## 这套用例钉什么
+ *
+ * 1. **左右对称**：同一几何镜像到两侧，`corrected`、让位量、画面间隙都必须对称；
+ * 2. **网格扫描**：所有「不限制会撞」的位形，让位后画面杆都不许再穿；
+ * 3. **不许空转**：触发校正的位形，几何必须真的变了（`shift` 非零 **或** 摆姿角变了）。
+ */
+describe('🔴 侧方球：检测与让位必须左右对称（「球的右侧穿模」回归）', () => {
+  /** 杆身中段半径（`MID_R` 在另一个 describe 里是局部的，这里自带一份） */
+  const MID_R = 0.5 * (TIP_R + BUTT_R);
+
+  /** 点到线段的距离（本 describe 自带一份，不动上面那个 describe 的局部实现） */
+  function segDist(a: V3, b: V3, p: V3): number {
+    const abx = b.x - a.x, aby = b.y - a.y, abz = b.z - a.z;
+    const apx = p.x - a.x, apy = p.y - a.y, apz = p.z - a.z;
+    const dd = abx * abx + aby * aby + abz * abz;
+    const u = dd < 1e-18 ? 0 : Math.max(0, Math.min(1, (apx * abx + apy * aby + apz * abz) / dd));
+    return Math.hypot(apx - u * abx, apy - u * aby, apz - u * abz);
+  }
+
+  /** 画面杆到球心的间隙（减去 `R + MID_R`；< 0 = 穿） */
+  function gapTo(r: ReturnType<typeof solveStickConstraint>, ball: V3): number {
+    const { vertex, butt } = rigOf(r);
+    return segDist(vertex, butt, ball) - (BALL_R + MID_R);
+  }
+
+  it('同一几何镜像到「左手侧 / 右手侧」：两侧都不许穿（修复前右侧穿 13 mm）', () => {
+    for (const dz of [0.015, 0.018, 0.02, 0.0256, 0.03]) {
+      const mk = (z: number) =>
+        solveStickConstraint(
+          input({ others: [{ position: { x: -0.35, y: CUE_Y, z }, radius: BALL_R }] }),
+        );
+      const left = mk(-dz);
+      const right = mk(dz);
+      const gl = gapTo(left, { x: -0.35, y: CUE_Y, z: -dz });
+      const gr = gapTo(right, { x: -0.35, y: CUE_Y, z: dz });
+      // 两侧都必须让开
+      expect(gl).toBeGreaterThanOrEqual(-1e-6);
+      expect(gr).toBeGreaterThanOrEqual(-1e-6);
+      // 镜像几何 ⇒ 让位量大小应当一致（修复前右侧只有左侧的 1/4）
+      expect(Math.abs(right.poseElevation)).toBeCloseTo(Math.abs(left.poseElevation), 9);
+    }
+  });
+
+  it('🔴 不许「空转」：触发校正 ⇒ 几何必须真的变了', () => {
+    for (const z of [0.018, 0.0256, 0.03, 0.035, -0.03]) {
+      const r = solveStickConstraint(
+        input({ others: [{ position: { x: -0.35, y: CUE_Y, z }, radius: BALL_R }] }),
+      );
+      if (!r.corrected) continue;
+      const moved = Math.hypot(r.shift.x, r.shift.y, r.shift.z);
+      const turned = Math.abs(r.poseElevation - r.elevation);
+      // 平移量为 0 **且** 角度没变 = 空转（修复前 `d ≤ −R` 时必然如此）
+      expect(moved > 1e-6 || turned > 1e-6).toBe(true);
+    }
+  });
+
+  it('网格扫描（3 yaw × 21 x × 21 z，母球台心）：让位后**一个都不许穿**', () => {
+    const yaws = [-0.6, 0, 0.6];
+    let trigger = 0;
+    let still = 0;
+    let worst = 0;
+    for (const yaw of yaws) {
+      const cue: V3 = { x: 0, y: CUE_Y, z: 0 };
+      for (let i = 0; i <= 20; i += 1) {
+        for (let j = 0; j <= 20; j += 1) {
+          const ball: V3 = { x: -1.0 + i * 0.045, y: CUE_Y, z: -0.09 + j * 0.009 };
+          // 「不限制」时的画面杆（杆头 = 球心、杆轴 = 瞄准方向）
+          const f = { x: Math.cos(yaw), y: 0, z: Math.sin(yaw) };
+          const back = REST_LEAD - BALL_R - TIP_R;
+          const org = { x: cue.x + f.x * back, y: cue.y, z: cue.z + f.z * back };
+          const vtx = { x: org.x + f.x * TIP_LOCAL, y: org.y + f.y * TIP_LOCAL, z: org.z + f.z * TIP_LOCAL };
+          const btt = {
+            x: vtx.x - f.x * STICK_LOCAL_LEN,
+            y: vtx.y - f.y * STICK_LOCAL_LEN,
+            z: vtx.z - f.z * STICK_LOCAL_LEN,
+          };
+          if (segDist(vtx, btt, ball) - (BALL_R + MID_R) >= -1e-6) continue;
+          trigger += 1;
+          const r = solveStickConstraint(
+            input({ cue, aimYaw: yaw, others: [{ position: ball, radius: BALL_R }] }),
+          );
+          const g = gapTo(r, ball);
+          if (g < -1e-6) {
+            still += 1;
+            worst = Math.min(worst, g);
+          }
+        }
+      }
+    }
+    // 修复前：215 个触发里 27.5% 仍穿（最坏 −13.00 mm）
+    expect(trigger).toBeGreaterThan(100);
+    expect(still).toBe(0);
+    expect(worst).toBe(0);
+  });
+});
+
+/**
+ * 🔴 2026-11 回归：**「球杆抬升时视角有明显阶梯变化」**（主人实测，边旋转视角边看最明显）。
+ *
+ * ## 根因
+ *
+ * 让位角是「取最小可行角」求出来的，而可行性判据 `rendersClear` 里有**几何开关**
+ * （球落到杆尖前方就跳过检测、杆身高过库边顶就跳过库边检测）
+ * ⇒ 解在位形上**不连续**：实测贴库旋转 360 帧里逐帧最大跳变 **2.95°**。
+ *
+ * 原版没有这个问题（连续解析式），所以它那层 `_lerpFactor`（下限 `0.5`）只是锦上添花。
+ * 我们必须把它加强，并且**在 `corrected` 状态翻转的那一帧也生效**
+ * （实测跳变正好发生在「修正 → 未修正」的切换帧，那一帧 `corrected` 已变 false）。
+ *
+ * 下面用 `PoseSmoother` 逐帧喂连续位形，量**平滑后**的逐帧跳变 —— 那就是玩家看到的视角连续性。
+ */
+describe('🔴 姿态连续性：让位角突变必须被平滑（「视角阶梯」回归）', () => {
+  it('贴 +Z 库连续旋转 360 帧：平滑后逐帧跳变 ≤ 1°（修复前 2.95°）', () => {
+    const sm = new PoseSmoother();
+    let worstRaw = 0;
+    let worstSmoothed = 0;
+    let prevRaw: number | null = null;
+    let prevSmoothed: number | null = null;
+    for (let i = 0; i <= 360; i += 1) {
+      const r = solveStickConstraint(
+        input({ cue: { x: 0, y: CUE_Y, z: 0.897 - BALL_R }, aimYaw: (i * Math.PI) / 180 }),
+      );
+      sm.update(r.poseYaw, r.poseElevation, r.support.y, r.corrected);
+      const raw = (r.poseElevation * 180) / Math.PI;
+      const smo = (sm.elevation * 180) / Math.PI;
+      if (prevRaw !== null) {
+        worstRaw = Math.max(worstRaw, Math.abs(raw - prevRaw));
+        worstSmoothed = Math.max(worstSmoothed, Math.abs(smo - prevSmoothed!));
+      }
+      prevRaw = raw;
+      prevSmoothed = smo;
+    }
+    // 原始解确实是不连续的（这一条记录事实，不要求它连续）
+    expect(worstRaw).toBeGreaterThan(2);
+    // 平滑后必须落在「连续转动」的量级
+    expect(worstSmoothed).toBeLessThan(1);
+  });
+
+  it('常态（未触发修正）完全不受平滑影响 ⇒ 跟手无延迟', () => {
+    const sm = new PoseSmoother();
+    // 第一帧吸附
+    sm.update(0.1, 0.02, 0.9, false);
+    // 之后目标稳步变化 ⇒ `lerp` 保持 1 ⇒ 平滑值逐位等于目标
+    for (let i = 1; i <= 30; i += 1) {
+      const elev = 0.02 + i * 0.01;
+      sm.update(0.1 + i * 0.01, elev, 0.9, false);
+      expect(sm.elevation).toBeCloseTo(elev, 12);
+    }
   });
 });

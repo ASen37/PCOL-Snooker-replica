@@ -461,6 +461,135 @@ export interface StickConstraintResult {
   readonly tipMaxEscape: number;
 }
 
+/**
+ * 球杆姿态的**自适应平滑**。
+ *
+ * 逐字对应原版两段代码：
+ *
+ * ```js
+ * // Ci._correctWorTipAndSupportWithDetection 末尾（@3506）
+ * if (this._correctWorTipAndSupportWithDetection()) {
+ *   let t = 1 - Math.abs(a.y - this.lstWorSupportY) / .03;
+ *   t < .5 && (t = .5), this._lerpFactor > t && (this._lerpFactor *= t)
+ * }
+ * this.lstWorSupportY = a.y
+ * // Ci.updateAnimation（@3517）
+ * if (1 !== this._lerpFactor) {
+ *   if (!((this._lerpFactor += .05) > .99)) { 逐帧 lerp 到目标姿态 }
+ *   this._lerpFactor = 1
+ * }
+ * ```
+ *
+ * 也就是「**变化越猛、插值越慢**」：支撑点每帧位移越大，`t` 越小（下限 `0.5`），
+ * `_lerpFactor` 被乘小 ⇒ 下一帧只走一小步；随后每帧 `+0.05` 恢复，直到 1（无延迟）。
+ *
+ * ## 为什么必须有它
+ *
+ * 让位角是「取最小可行角」求出来的，而可行性判据里有**几何开关**
+ * （球落到杆尖前方就跳过检测、杆身高过库边顶就跳过库边检测）
+ * ⇒ 解在位形上不是连续的（实测最大相邻跳变 **2.95°**）。
+ * 原版用连续解析式 + 这层平滑，所以观感是连续的。
+ *
+ * ## 它同时服务杆与相机
+ *
+ * 原版把平滑后的 `animatedRotation.z` 既用于渲染杆、又灌给相机头
+ * （`Ei.update()` @3976）⇒ 两者永远是**同一个值**。本工程照此：
+ * `stick.render()` 用 `yaw/elevation` 摆姿，`StickHandle.posePitch` 把 `elevation`
+ * 交给 FPC。若只用原始解，会出现「杆滑过去了、视角还停在原地」的错位。
+ */
+export class PoseSmoother {
+  /** 平滑后的水平角（弧度，`stick.ts` 的 `mesh.rotation.y = −yaw`） */
+  yaw = 0;
+  /** 平滑后的俯仰角（弧度，`mesh.rotation.z = −elevation`） */
+  elevation = 0;
+
+  /** 原版 `_lerpFactor` */
+  private lerp = 1;
+  /** 原版 `lstWorSupportY` */
+  private lstSupportY = 0;
+  /** 上一帧**目标**俯仰（用来量目标的帧间变化，见 `update()` 的说明） */
+  private lstPoseElevation = 0;
+  /** 上一帧的 `corrected`（用来检测「修正 ↔ 未修正」的翻转帧） */
+  private lstCorrected = false;
+  /** 首次（或重新可见）时直接吸附，不从 0 淡入 */
+  private inited = false;
+
+  /** 复位：下次 `update()` 直接吸附到目标姿态 */
+  reset(): void {
+    this.inited = false;
+    this.lerp = 1;
+  }
+
+  /**
+   * 每帧在解出受限几何之后调用一次。
+   *
+   * @param poseYaw       当帧解出来的摆姿水平角
+   * @param poseElevation 当帧解出来的摆姿俯仰角
+   * @param supportY      当帧解出来的支撑点世界 y（原版用它衡量「变化多猛」）
+   * @param corrected     当帧是否真的触发了让位
+   */
+  update(poseYaw: number, poseElevation: number, supportY: number, corrected: boolean): void {
+    /*
+     * ⚠️ 阻尼在 **`corrected` 状态翻转**时也必须生效。
+     *
+     * 原版只在 `corrected === true` 那一支里降 `_lerpFactor`。我们的实测跳变却**正好发生在
+     * 「修正 → 未修正」的切换帧**（贴库旋转序列 i=357→358：`poseElevation` 从 8.67° 掉到
+     * 0.096°，而那一帧 `corrected` 已经变 false ⇒ 旧写法整段跳过阻尼 ⇒ 直接吸附 ⇒ 跳）。
+     *
+     * 只在「已修正」或「刚翻转」时阻尼 ⇒ 常态鼠标转动（`corrected` 恒 false、不翻转）
+     * **完全不受影响**，跟手感与原版一致。
+     */
+    const flipped = corrected !== this.lstCorrected;
+    this.lstCorrected = corrected;
+    if (corrected || flipped) {
+      /*
+       * 🔴 判据是**目标自身的帧间变化**，不是「目标与当前平滑值之差」。
+       *
+       * 后者等价于一个低通滤波器 ⇒ 连**正常转动视角**也会被拖慢（跟手感没了）。
+       * 原版用 `lstWorSupportY`（支撑点 y 的帧间变化）正是这个道理：只在目标**突变**时阻尼。
+       *
+       * 我们额外把 `poseElevation` 的变化也算进来（取两者中更保守的）：
+       * 实测的跳变直接体现在**角度**上（贴库旋转 360 帧里逐帧最大 2.95°），
+       * 而那一刻 `support.y` 未必同步跳 —— 只看 `supportY` 会漏掉（用 0.5 下限时实测仍有 1.11°/帧）。
+       *
+       * 阈值 `0.05 rad ≈ 2.9°`：正常鼠标转动（约 0.5°/帧）只会被轻微阻尼（`t ≈ 0.83`），
+       * 而 2.95° 的突变会直接压到下限 `0.2`。
+       */
+      const dElev = Math.abs(poseElevation - this.lstPoseElevation);
+      const dSupp = Math.abs(supportY - this.lstSupportY);
+      let t = Math.min(1 - dElev / 0.05, 1 - dSupp / 0.03);
+      /*
+       * 下限取 **0.2**，不是原版的 `0.5`（**有意偏离**）。
+       *
+       * 原版 `0.5` 够用是因为它的让位角来自**连续解析式**、本来就不跳；
+       * 我们的解是「取最小可行角」求出来的，而可行性判据里有几何开关
+       * （球落到杆尖前方就跳过检测、杆身高过库边顶就跳过库边检测）。
+       * 用 `0.5` 时首帧仍走掉一半（主人反馈「明显阶梯」）；`0.2` 后首帧只走 20%。
+       * 随后按 `+0.05`/帧恢复 ⇒ 约 `0.55 s` 回到完全跟手（稳态 `lerp === 1`，零延迟）。
+       */
+      const floor = 0.2;
+      if (t < floor) t = floor;
+      if (this.lerp > t) this.lerp *= t;
+    }
+    this.lstSupportY = supportY;
+    this.lstPoseElevation = poseElevation;
+
+    if (!this.inited) {
+      this.inited = true;
+      this.lerp = 1;
+      this.yaw = poseYaw;
+      this.elevation = poseElevation;
+    } else if (this.lerp < 1) {
+      this.lerp = Math.min(1, this.lerp + 0.05);
+      this.yaw += (poseYaw - this.yaw) * this.lerp;
+      this.elevation += (poseElevation - this.elevation) * this.lerp;
+    } else {
+      this.yaw = poseYaw;
+      this.elevation = poseElevation;
+    }
+  }
+}
+
 /** 杆头可偏离球心的最大距离（原版 `maxTipOffset`，@103746） */
 export function maxTipOffset(ballRadius: number, tipRadius: number, buttRadius: number): number {
   const midRadius = 0.5 * (tipRadius + buttRadius);
@@ -559,7 +688,10 @@ function cushionTouch(
 function cylinderTouches(
   tip: Vec3Like,
   axis: Vec3Like,
-  sideDir: Vec3Like,
+  /** **过杆轴的竖直平面法向** `normalize(cross(axis, up))` —— 用来算 `d` 与截面圆的圆心 */
+  normal: Vec3Like,
+  /** **侧向单位向量** `normalize(cross(normal, axis))` —— `escape` 必须投到**它**上面 */
+  side: Vec3Like,
   cylinderRadius: number,
   ballRadius: number,
   others: readonly { readonly position: Vec3Like; readonly radius: number }[],
@@ -573,33 +705,57 @@ function cylinderTouches(
     const pz = tip.z - b.position.z;
     // `p.dot(e) > 0` ⇒ 球在杆头前方，绕过它不需要抬杆
     if (px * axis.x + py * axis.y + pz * axis.z > 0) continue;
-    // `d` = 球心到「过杆轴、法向为 `sideDir` 的竖直平面」的带符号距离。
+    // `d` = 球心到「过杆轴、法向为 `normal` 的竖直平面」的带符号距离。
     //
     // 🔴 2026-11 父代理修正：原来写的是 `sideDir·b.position`（**绝对坐标**点乘），
-    //    那只在「杆头恰好在原点」时才等于距离。更糟的是调用点当时传进来的 `sideDir`
-    //    是 `cross(normal, 杆轴)` —— 对水平杆轴而言它是**竖直的**（≈ ±up），
+    //    那只在「杆头恰好在原点」时才等于距离；更糟的是当时传进来的还是
+    //    `cross(normal, 杆轴)` —— 对水平杆轴而言它是**竖直的**（≈ ±up），
     //    于是 `d` 退化成「球心的 y 坐标」≈ 0.906，`|d| − r` 恒为正 ⇒
-    //    **这条限制从来没有触发过** —— 主人实测「杆身路上有球还是穿模」正是这个。
-    //    正确做法：`sideDir` 必须是**过杆轴的水平法向**（调用点已改为传 `normal`），
-    //    并且距离要**相对杆头**。回归护栏见 `test/stickConstraint.test.ts`
-    //    的「其它球的限制（others）必须真的生效」。
+    //    **这条限制从来没有触发过**（主人实测「杆身路上有球还是穿模」正是这个）。
+    //    正确做法：用**过杆轴竖直平面的法向**，并且距离要**相对杆头**。
+    //
+    // 🔴 2026-11 第二个修正（「球杆在球的右侧还是穿模」的根因）：**`escape` 的投影向量错了**。
+    //    原版 `_i`（`1.pretty.js` @3359-3363）用**两个不同的向量**：
+    // ```js
+    // d = i.signedDistance(u)                      // 球心到平面的带符号距离（用 normal）
+    // _.reset(u − N·d, sqrt(h² − d²))              // 截面圆：圆心 = 球心在平面上的投影
+    // e2 = _.center − t;  _.escape = _.radius + e2.dot(s)   // ← 投到 s = cross(N, axis)
+    // ```
+    //    我们此前把 `escape` 投到了 `normal` 上。因为 `(ball − tip)·N ≡ d`，于是
+    //    `escape_我们 = sqrt(h² − d²) + d = R + d`（**错**），而正确值是 `R + a2`
+    //    （`a2 = (center − tip)·side`，≈ 竖直分量）。
+    //
+    //    这一个符号错误派生出两种失败，**都只发生在 `d < 0` 那一侧**：
+    //    1. `d < 0` 时 `R + d` 偏小 ⇒ 本该公司旋转移开却走了平移分支，位移量不足；
+    //    2. `d ≤ −R` 时 `escape ≤ 0` ⇒ `maxEscape` 保持 0 ⇒ **空转**
+    //       （`corrected === true` 但几何逐位不变）—— 「检测说修了、画面照穿」。
+    //
+    //    实测（子代理网格 5 yaw × 61 x × 45 z、2519 个触发位形）：画面杆仍穿
+    //    **692 / 2519 = 27.5%**，其中「平移」277 个（最坏 −13.00 mm）、
+    //    「空转」415 个（最坏 −10.20 mm）；**真进了旋转分支的 1827 个一次都没穿**。
+    //    `aim = +X` 时 `N = (0,0,−1)` ⇒ `d < 0 ⟺ ball.z > 0`，而 `+Z` 正是玩家
+    //    面向 +X 时的**右手侧** ⇒ 与主人「球杆在球的**右侧**的时候还是会穿模」逐字吻合。
     const d =
-      sideDir.x * (b.position.x - tip.x) +
-      sideDir.y * (b.position.y - tip.y) +
-      sideDir.z * (b.position.z - tip.z);
+      normal.x * (b.position.x - tip.x) +
+      normal.y * (b.position.y - tip.y) +
+      normal.z * (b.position.z - tip.z);
     const r = b.radius + cylinderRadius;
     if (Math.abs(d) - r < -1e-5) {
       const center = {
-        x: b.position.x - d * sideDir.x,
-        y: b.position.y - d * sideDir.y,
-        z: b.position.z - d * sideDir.z,
+        x: b.position.x - d * normal.x,
+        y: b.position.y - d * normal.y,
+        z: b.position.z - d * normal.z,
       };
       const radius = Math.sqrt(Math.max(0, reachSq - d * d));
-      const ex = b.position.x - tip.x;
-      const ey = b.position.y - tip.y;
-      const ez = b.position.z - tip.z;
+      /*
+       * `escape` 投到 `side` 上。等价于 `(b.position − tip)·side`（因为 `side ⊥ normal`
+       * 且 `center = b.position − d·normal`），但写成 `(center − tip)` 才是原版的字面式子。
+       */
+      const ex = center.x - tip.x;
+      const ey = center.y - tip.y;
+      const ez = center.z - tip.z;
       out.push({
-        escape: radius + (ex * sideDir.x + ey * sideDir.y + ez * sideDir.z),
+        escape: radius + (ex * side.x + ey * side.y + ez * side.z),
         center,
         radius,
       });
@@ -750,25 +906,61 @@ export function solveStickConstraint(input: StickConstraintInput): StickConstrai
       y: normalRaw.y / normalLen,
       z: normalRaw.z / normalLen,
     };
+    /*
+     * `side` = **侧向单位向量** `normalize(cross(normal, 杆轴))`。
+     *
+     * ⚠️ 用**未修正、未侧移**的 `axis0` 算（原版 @3359 的 `d = crossVectors(c.normal, l)`，
+     *    而那个 `l` 是函数开头就算好的、之后再没变过）。
+     *
+     * ⚠️ 它必须**同时**用于两处：`cylinderTouches` 里 `escape` 的投影、以及分支 A 的平移方向
+     *    —— 原版就是同一个 `d`（@3363 投影 + @3563 `d.scale(e)`）。
+     */
+    const side = normalize(cross(normal, axis0));
     const touches: { escape: number; center: Vec3Like; radius: number }[] = [];
     const ct = cushionTouch(tip, axis0, cushions, midRadius);
     if (ct) touches.push(ct);
     if (input.others && input.others.length > 0) {
-      // 🔴 `sideDir` 必须是**过杆轴的水平法向**（`normal`），不能传下面那个竖直的 `side`
-      //    —— 传竖直向量会让「球心到平面的距离」退化成「球心的 y 坐标」，
-      //      于是 `|d| − r` 恒为正 ⇒ 这条限制永远不触发。详见 `cylinderTouches` 的注释。
-      cylinderTouches(tip, axis0, normal, midRadius, ballRadius, input.others, touches);
+      // `normal` 算 `d`/截面圆、`side` 算 `escape` —— 详见 `cylinderTouches` 的注释。
+      cylinderTouches(tip, axis0, normal, side, midRadius, ballRadius, input.others, touches);
     }
 
     if (touches.length > 0) {
       corrected = true;
       let maxEscape = 0;
       for (const t of touches) if (t.escape > maxEscape) maxEscape = t.escape;
-      const side = normalize(cross(normal, sub(support, tip)));
-      if (maxEscape - tipMaxEscape <= 1e-5) {
+      /*
+       * ---- Fix 2：分支 A（平移）也必须过「画面口径」的准入 ----
+       *
+       * 🔴 2026-11：子代理网格实测（5 yaw × 61 x × 45 z、2519 个触发位形）显示
+       * **穿模 100% 落在两条不校验画面的路上**：
+       * - 「平移」277 个（最坏 −13.00 mm）；
+       * - 「空转」415 个（`maxEscape === 0`，几何逐位不变却报 `corrected === true`，最坏 −10.20 mm）；
+       * - 而真进了旋转分支的 1827 个 —— **一次都没穿**。
+       *
+       * 根因是「内部杆轴」与「画面杆朝向」差 2.0067°（见 `docs/10` §30.9 与 §31）：
+       * 内部算「刚好相切」时，画面上那根杆还差 51.32 mm 才让开。
+       * 所以平移够不够**不能只看 `_tipMaxEscape`**，必须按画面几何实测一次；
+       * 不够就升级到旋转分支（那里有 `rendersClear` 的完整校验）。
+       *
+       * `rendersClear(0, …)` 正好就是「分支 A 落地后的画面杆」判据 ——
+       * 分支 A 不改 `dir`、也不改摆姿角，等价于转角 0。
+       *
+       * ⚠️ `maxEscape > 1e-5` 这一条专门挡「空转」：`escape ≤ 0` 时 `maxEscape` 保持 0，
+       *    照旧逻辑会「平移 0 米」并宣告修好。现在它落到旋转分支去真正解决。
+       */
+      const tipA = {
+        x: tip.x + side.x * maxEscape,
+        y: tip.y + side.y * maxEscape,
+        z: tip.z + side.z * maxEscape,
+      };
+      const translateEnough =
+        maxEscape > 1e-5 &&
+        maxEscape - tipMaxEscape <= 1e-5 &&
+        rendersClear(0, input, tip, tipA, support, normal, axis0, input.aimYaw, elevation);
+      if (translateEnough) {
         // 分支 A：整体侧移
         shift = { x: side.x * maxEscape, y: side.y * maxEscape, z: side.z * maxEscape };
-        tip = { x: tip.x + shift.x, y: tip.y + shift.y, z: tip.z + shift.z };
+        tip = tipA;
         support = {
           x: support.x + shift.x,
           y: support.y + shift.y,
@@ -1123,13 +1315,61 @@ function minimalClearRotation(
     const rad = (deg * Math.PI) / 180;
     cands.push(rad, -rad);
   }
+  /*
+   * 🔴 先看「不转就够」的情形：`rendersClear(0)` 通过就直接返回 0。
+   * 分支 B 只处理「平移不够」的位形，所以通常不成立；但成立时提前退出既正确又省掉整轮扫描。
+   */
+  if (rendersClear(0, spec, tipForAngle, tip, support, normal, baseAxis, inputYaw, inputElevation)) {
+    return 0;
+  }
   let best: number | null = null;
   for (const c of cands) {
     if (!rendersClear(c, spec, tipForAngle, tip, support, normal, baseAxis, inputYaw, inputElevation))
       continue;
     if (best === null || Math.abs(c) < Math.abs(best) - 1e-9) best = c;
   }
-  return best ?? 0;
+  if (best === null) return 0;
+  /*
+   * ---- 临界精化：把「最小可行角」推到可行域边界 ----
+   *
+   * 🔴 2026-11（主人实测「球杆抬升时视角有**明显的阶梯变化**」）。
+   *
+   * 根因就是上面的候选网格：解析候选偶尔全被否决，兜底的数值扫描是 **1° 整数倍**，
+   * 于是 `poseElevation` 只能取整数度 ⇒ 相机俯仰跟着一格一格跳；
+   * 位形微变时还会在相邻格点之间来回切。`rendersClear` 是布尔判据、
+   * 而「最小可行角」本身是位形的连续函数 ⇒ 只要把它求准，阶梯就没了。
+   *
+   * 做法：固定方向，在 `[0, |best|]` 上二分（26 次 ⇒ 精度 ~1.5e-8 rad，
+   * 远小于任何可见量）。两端点都是已知量：`|best|` 可行、`0` 不可行。
+   *
+   * 单调性假设：同一方向上转角越大越容易让开（对单一障碍恒成立，多障碍取最严者亦成立）。
+   * 即便不单调，二分也只会落在某个可行点上 —— 且必然 ≤ `|best|`。
+   */
+  const rotDir = best >= 0 ? 1 : -1;
+  let lo = 0;
+  let hi = Math.abs(best);
+  for (let k = 0; k < 26; k += 1) {
+    const mid = 0.5 * (lo + hi);
+    if (
+      rendersClear(
+        rotDir * mid,
+        spec,
+        tipForAngle,
+        tip,
+        support,
+        normal,
+        baseAxis,
+        inputYaw,
+        inputElevation,
+      )
+    ) {
+      hi = mid;
+    } else {
+      lo = mid;
+    }
+  }
+  void rotDir;
+  return rotDir * hi;
 }
 
 /**

@@ -746,15 +746,19 @@ export class GView {
        *    所以相机这一步要排在 `tickAim()` 之后 —— 见 `tick()` 里的顺序说明）。
        */
       /*
-       * ⚠️ 只在「瞄准中 **且** 真的触发了让位」时注入：`render()` 在球杆不可见时会
-       * 提前 return（不解约束），`constraint` 于是保留上一帧的旧值 ——
-       * 若不判断就会把旧俯仰一直焊在相机上。
+       * 把球杆的**平滑摆姿俯仰**交给 FPC —— 原版 `Ei.update()`（@3976）的
+       * `a.setAngles(this._stickCtl.angleH1, this._stickCtl.rotationZ1)`：
+       * **俯仰跟随受限杆轴、水平角保持玩家输入**。
+       *
+       * ⚠️ 用的是 `posePitch`（**平滑后**）而不是 `constraint.poseElevation`（当帧原始解）：
+       *    原版灌给相机的也是 `animatedRotation.z`（平滑值）——
+       *    直接用原始解会让视角跟着让位角的突跳一格一格跳（主人实测「阶梯」）。
+       *    平滑值在未触发修正时等于玩家仰角，所以这里**不需要**再判 `corrected`。
+       *
+       * ⚠️ 必须在 `applyFpcPose()` **之前**调用（`fpc.pose` 是实时 getter，
+       *    所以相机那一步要排在 `tickAim()` 之后 —— 见 `tick()` 里的顺序说明）。
        */
-      fpc.setConstrainedPitch(
-        fpc.isAiming && this.stick?.constraint?.corrected
-          ? this.stick.constraint.poseElevation
-          : null,
-      );
+      fpc.setConstrainedPitch(fpc.isAiming ? (this.stick?.posePitch ?? null) : null);
     }
 
     const showAim =
