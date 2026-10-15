@@ -44,9 +44,15 @@ export class SSContact extends Contact {
 
     if (d > 0) this._normal.scale(1 / d);
 
-    // 弹性取两侧较小值、摩擦取几何平均（与原版 Contact 的语义一致）
+    /*
+     * 弹性取 **min**、摩擦取 **max** —— 与原版 `Contact.startResting()`
+     * （`1.pretty.js:6312`）一致。详见 `SPContact.ts` 里那段「差 3.87 倍」的说明。
+     *
+     * ⚠️ 球-球两侧都是 `frictionS = 0.01`，所以 `max` 与旧的 `sqrt` **今天数值相同**；
+     *    但一旦两侧摩擦不同（调参面板可改 `frictionS`，或将来引入不同材质）就会分叉。
+     */
     this.restitution = Math.min(ball1.restitution, ball2.restitution);
-    this.friction = Math.sqrt(ball1.friction * ball2.friction);
+    this.friction = Math.max(ball1.friction, ball2.friction);
 
     this.updateForceArm();
   }

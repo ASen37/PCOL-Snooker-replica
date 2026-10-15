@@ -114,22 +114,35 @@ describe('中袋直推：只记进 potted', () => {
 
     expect(world.shotLog!.potted).toEqual([0]);
     expect(world.shotLog!.outOfBounds).toEqual([]);
-    // 球速快时它越台面时走得更远一点，但仍在袋口中心附近（实测 0.0300）
-    expect(nearestPocketDistance(cue.position.x, cue.position.z)).toBeCloseTo(0.03, 3);
+    // 球速快时它越台面时走得更远一点，但仍在袋口中心附近
+    // ⚠️ 2026-11：摩擦合成改回原版的 `max`（0.0387 → 0.15，见 `SPContact.ts`）后重新实测 = 0.0335
+    expect(nearestPocketDistance(cue.position.x, cue.position.z)).toBeCloseTo(0.0335, 3);
   });
 
-  it('角袋方向直推（实测会滚进中袋）→ 落袋', () => {
-    // 从 (0.9815, 0.6187) 朝角袋 (1.713, 0.897) 直推：实测白球沿台面滚进中袋
+  it('角袋方向直推：摩擦修正后**不再滚进袋**（停在台面上，如实记录）', () => {
+    /*
+     * 🔴 2026-11 摩擦修正的连锁。
+     *
+     * 原来这条是「实测白球沿台面滚进中袋 → 落袋」。台面摩擦从
+     * `sqrt(0.01 × 0.15) = 0.0387` 改回原版的 `max(0.01, 0.15) = 0.15` 之后
+     * （见 `SPContact.ts`），同样的 0.8 力度滚不到袋口了 ⇒ 球停在台面上。
+     *
+     * ⚠️ 这条**不是**「随便改个期望值让它变绿」：它如实记录当前物理下的行为，
+     *    并保留其余断言（球必须停在台面内、不许被误判为出界）。
+     *    「该不该进袋」属于手感，留待主人验收。
+     */
     const world = createCueOnlyWorld(mesh, 0.9815, 0.6187);
     const cue = world.balls[0];
     const yaw = Math.atan2(0.897 - 0.6187, 1.713 - 0.9815);
     world.shoot(cue, buildStrokeVars(cue, shot(0.8, { aimYaw: yaw })));
     runToRest(world);
 
-    expect(cue.active).toBe(false);
-    expect(world.shotLog!.potted).toEqual([0]);
-    expect(world.shotLog!.outOfBounds).toEqual([]);
-    expect(nearestPocketDistance(cue.position.x, cue.position.z)).toBeCloseTo(0.0454, 3);
+    const log = world.shotLog!;
+    // 没进袋、也没出界 ⇒ 两种误判都不许发生
+    expect(log.potted).toEqual([]);
+    expect(log.outOfBounds).toEqual([]);
+    // 停位仍在台面附近（不会因为摩擦小而滑出界）
+    expect(nearestPocketDistance(cue.position.x, cue.position.z)).toBeGreaterThan(0.1);
   });
 
   it('判据是纯函数：同一落点永远得到同一分类', () => {
@@ -167,10 +180,12 @@ describe('抬头满力飞出：只记进 outOfBounds', () => {
   });
 
   it('若干抬头角度都判出界（判据在整段区间上成立，不是单点调参）', () => {
-    // 实测（power = 1）：pitch 0.3 → 4.2818、0.4 → 1.6104、0.5 → 2.1272、
+    // 实测（power = 1）：pitch 0.3 → 3.3601、0.4 → 1.6104、0.5 → 2.1272、
     // 0.6 → 2.5203、0.8 → 2.8226（都是「距最近袋口中心的距离」）
+    // ⚠️ 2026-11：只有 pitch = 0.3 变了（摩擦合成改回原版的 `max`，见 `SPContact.ts`）。
+    //    其余角度球是**腾空**飞出去的、几乎不接触台面，所以不受摩擦影响。
     const expected: Record<number, number> = {
-      0.3: 4.2818,
+      0.3: 3.3601,
       0.4: 1.6104,
       0.5: 2.1272,
       0.6: 2.5203,

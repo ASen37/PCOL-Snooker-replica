@@ -56,9 +56,14 @@ export class Solver {
   private readonly _velI = new Vec3();
   private readonly _velJ = new Vec3();
   private readonly _rel = new Vec3();
-  private readonly _tangent = new Vec3();
   private readonly _impulse = new Vec3();
   private readonly _dw = new Vec3();
+  /** 局部接触系的切向基（`e1`） */
+  private readonly _t1 = new Vec3();
+  /** 局部接触系的切向基（`e2`） */
+  private readonly _t2 = new Vec3();
+  /** 有效质量矩阵 `K`（行主序 3×3；求逆后原地变成 `K⁻¹`） */
+  private readonly _K = new Float64Array(9);
 
   readonly stats: SolveStats = { nIslands: 0, nSolvedCts: 0, nInterrupts: 0 };
 
@@ -265,63 +270,113 @@ export class Solver {
     const n = contact.normal;
     const bi = contact.bi;
     const bj = contact.bj;
+    const armI = contact.armI;
+    const armJ = contact.armJ;
 
     // ---- 1. 接触点的相对速度（含角速度项 w × r）----
     this.computeRelativeVelocity(contact, this._rel);
     const vN = this._rel.dot(n);
     if (vN >= 0) return; // 已在分离，不处理
 
-    // ---- 2. 等效质量（平动 + 转动）----
-    const invMassSum = bi.invMass + bj.invMass;
-    const armI = contact.armI;
-    const armJ = contact.armJ;
-
-    // 转动贡献：(I⁻¹ (r × n)) × r · n
-    const rotI = this.angularTerm(bi, armI, n);
-    const rotJ = this.angularTerm(bj, armJ, n);
-    const denom = invMassSum + rotI + rotJ;
-    if (denom <= 0) return;
-
-    // ---- 3. 弹性：接触级 restitution + bounceThreshold 抑制低速弹跳 ----
     const e = this.effectiveRestitution(contact, vN);
-
-    // ---- 4. 法向冲量（bias 处理残余穿透，避免抖动）----
     const bias = this.penetrationBias(contact.getOverlap());
-    const jn = (-(1 + e) * vN + bias) / denom;
+    const targetN = -(1 + e) * vN + bias;
+    if (targetN <= 0) return;
+
+    /*
+     * ---- 2. 局部接触系：`e0` = 法向、`e1`/`e2` = 切向正交补 ----
+     *
+     * 🔴 2026-11 重构（**照原版 `solveContact`，`1.pretty.js:6195-6213`**）。
+     *
+     * ## 为什么必须改成「一次求解」
+     *
+     * 旧实现是**顺序**的：先解法向 `jn` → 施加 → **重算**相对速度 → 再解切向 `jt`。
+     * 在 `K` 为对角阵时它与原版的 `K⁻¹·target` **数值等价**（子代理在两引擎对拍里
+     * 验证过，逐位一致到 8 位小数），所以「有效质量算错」的说法**不成立**。
+     *
+     * 但**等价只在"单次求解"的意义上成立**。一旦写成"先法向、重算、再切向"，
+     * 有削顶的非线性摩擦就会让切向冲量反过来改变下一步的法向解 ⇒ **注入能量**。
+     * 摩擦小的时候（旧 μ = 0.0387）看不出来；`μ` 改回原版的 `0.15` 之后立刻显形：
+     * `test/physics/shotLog.test.ts` 的「平推一颗球，白球从未真正离台」实测
+     * 弹起 **8.2 mm**（设计容差是 <1 mm 的穿透量级）。
+     *
+     * ## 原版的做法（`1.pretty.js:6195-6213` 逐字）
+     *
+     * ```js
+     * i.transformTranspose(t.getRelativeVelocity(), s)      // 相对速度转到局部系
+     * r = s.x >= t.bounceThreshold ? -s.x : n * s.x         // 法向目标
+     * c = o.set(r, -s.y, -s.z)                              // ★ 法向 + 切向一次写好
+     * e.transform(c, d)                                     // ★ impulse = K⁻¹ · target
+     * _ = sqrt(d.y*d.y + d.z*d.z), p = d.x * t.friction     // 库仑锥
+     * 超限则 d.y *= p/_, d.z *= p/_                          // 只**削顶**，不回代重解
+     * i.transform(d, u)                                     // 转回世界系
+     * t.bi.applyImpulseAtPoint(u, t.armI, p / t.armLenI)
+     * ```
+     *
+     * 所以我们照抄：**一次 `K⁻¹·target` 拿到全部冲量，再只对切向削顶**。
+     *
+     * ## 与旧实现的两处**有意保留**的差异
+     *
+     * 1. 保留 `bias`（Baumgarte 穿透偏置）—— 原版不在这里做，而是靠 `solveChildrenPene`
+     *    单独推位置；我们保留是为了不改变既有稳定性。
+     * 2. 不在这里施加滚动摩擦（原版在这个函数尾部有 `rfPower`）—— 我们的滚动阻力在
+     *    `World.ts` 里单独实现，语义不同但实测影响 < 1 mm，本轮不动。
+     */
+    const e0 = n;
+    const e1 = this._t1;
+    const e2 = this._t2;
+    buildTangentBasis(n, e1, e2);
+
+    // ---- 3. 有效质量矩阵 `K`（局部基下的 3×3）----
+    //
+    // `K(a,b) = invMassSum·(a·b) + C_I(a,b) + C_J(a,b)`，其中球体的逆惯性张量各向同性，
+    // 于是 `C(a,b) = invI · ((r·r)(a·b) − (r·a)(r·b))`。
+    // 参照原版 `updateImpulseTransform`：`K = 1/m·I − [r]ₓ I⁻¹ [r]ₓ`（局部系），两者等价。
+    const invMassSum = bi.invMass + bj.invMass;
+    const cI = bi.invInertiaScalar;
+    const cJ = bj.invInertiaScalar;
+    const basis = [e0, e1, e2];
+    const K = this._K;
+    for (let a = 0; a < 3; a += 1) {
+      for (let b = 0; b < 3; b += 1) {
+        const aa = basis[a];
+        const bb = basis[b];
+        const ab = aa.dot(bb);
+        K[a * 3 + b] = invMassSum * ab + rotCoupling(cI, armI, aa, bb, ab) + rotCoupling(cJ, armJ, aa, bb, ab);
+      }
+    }
+
+    // ---- 4. `K⁻¹`（完整 3×3；奇异则放弃这次接触）----
+    if (!invert3x3InPlace(K)) return;
+
+    // ---- 5. `target = (法向目标, −切向相对速度)` ⇒ `impulse = K⁻¹ · target` ----
+    const vt1 = this._rel.dot(e1);
+    const vt2 = this._rel.dot(e2);
+    const t1 = -vt1;
+    const t2 = -vt2;
+    const jn = K[0] * targetN + K[1] * t1 + K[2] * t2;
+    let jt1 = K[3] * targetN + K[4] * t1 + K[5] * t2;
+    let jt2 = K[6] * targetN + K[7] * t1 + K[8] * t2;
     if (jn <= 0) return;
 
-    this._impulse.scaleVector(jn, n);
+    // ---- 6. 库仑摩擦锥：只**削顶**（不回代重解）----
+    const tangentLen = Math.sqrt(jt1 * jt1 + jt2 * jt2);
+    const maxFriction = contact.friction * jn;
+    if (tangentLen > maxFriction) {
+      const scale = maxFriction / tangentLen;
+      jt1 *= scale;
+      jt2 *= scale;
+    }
+
+    // ---- 7. 转回世界系并施加 ----
+    this._impulse.set(
+      jn * e0.x + jt1 * e1.x + jt2 * e2.x,
+      jn * e0.y + jt1 * e1.y + jt2 * e2.y,
+      jn * e0.z + jt1 * e1.z + jt2 * e2.z,
+    );
     this.applyImpulse(bi, armI, this._impulse, 1);
     this.applyImpulse(bj, armJ, this._impulse, -1);
     this.stats.nSolvedCts++;
-
-    // ---- 5. 切向摩擦 ----
-    // 重新计算相对速度（法向冲量已改变速度）
-    this.computeRelativeVelocity(contact, this._rel);
-    const vnAfter = this._rel.dot(n);
-    this._tangent.copy(this._rel).addScaled(n, -vnAfter);
-    const tangentLen = this._tangent.length();
-    if (tangentLen < EPSILON) return;
-    this._tangent.scale(1 / tangentLen);
-
-    // 切向等效质量
-    const rotIT = this.angularTerm(bi, armI, this._tangent);
-    const rotJT = this.angularTerm(bj, armJ, this._tangent);
-    const denomT = invMassSum + rotIT + rotJT;
-    if (denomT <= 0) return;
-
-    const vt = this._rel.dot(this._tangent);
-    let jt = -vt / denomT;
-
-    // Coulomb 摩擦锥：|jt| ≤ μ · jn
-    // ⚠️ μ 来自 **contact.friction**（接触级），不是求解时临时算的
-    const maxFriction = contact.friction * jn;
-    if (jt > maxFriction) jt = maxFriction;
-    else if (jt < -maxFriction) jt = -maxFriction;
-
-    this._impulse.scaleVector(jt, this._tangent);
-    this.applyImpulse(bi, armI, this._impulse, 1);
-    this.applyImpulse(bj, armJ, this._impulse, -1);
   }
 
   /**
@@ -352,26 +407,6 @@ export class Solver {
     this._velI.crossVectors(bi.w, contact.armI).add(bi.v);
     this._velJ.crossVectors(bj.w, contact.armJ).add(bj.v);
     out.subVectors(this._velI, this._velJ);
-  }
-
-  /**
-   * 转动对法向等效质量的贡献：`((I⁻¹ (r × n)) × r) · n`
-   *
-   * 球体的逆惯性张量是**各向同性**的（实心球 `I = 2/5 m r²`），
-   * 所以 `I⁻¹` 可以当作标量处理，无需矩阵乘法。
-   */
-  private angularTerm(
-    body: { invInertiaScalar: number },
-    arm: Readonly<Vec3>,
-    axis: Readonly<Vec3>,
-  ): number {
-    const invI = body.invInertiaScalar;
-    if (invI <= 0) return 0;
-    // (r × axis)
-    this._tmpA.crossVectors(arm, axis);
-    // (I⁻¹ (r × axis)) × r
-    this._tmpB.crossVectors(this._tmpA.scale(invI), arm);
-    return this._tmpB.dot(axis);
   }
 
   /**
@@ -422,4 +457,76 @@ export class Solver {
     const beta = 0.2;
     return (beta / getParams().solver.stepSize) * Math.max(0, penetration - slop);
   }
+}
+
+/**
+ * 造一组与 `n` 正交的切向基 `(t1, t2)`（右手系：`t2 = n × t1`）。
+ *
+ * 原版是在 `Contact.updateSpaceTransform` 里用 `setComponents(n, a, o)` 一次造出
+ * 「局部 x = 法向」的整张变换矩阵（`1.pretty.js:6347-6357`）；这里只需要两个切向基向量，
+ * 因为球体的逆惯性张量各向同性 ⇒ 两个切向方向的**有效质量相同**，取哪组基都不影响结果
+ * （只影响中间量的数值表示）。
+ */
+function buildTangentBasis(n: Readonly<Vec3>, t1: Vec3, t2: Vec3): void {
+  // 取一个与 n 不平行的参考轴，避免退化
+  if (Math.abs(n.y) < 0.9) t1.set(0, 1, 0);
+  else t1.set(1, 0, 0);
+  t1.addScaled(n, -t1.dot(n)).normalize();
+  t2.crossVectors(n, t1);
+}
+
+/**
+ * 有效质量矩阵里**转动那一份**的贡献：
+ * `C(a,b) = invI · ((r·r)(a·b) − (r·a)(r·b))`。
+ *
+ * 由 `C(a,b) = ((I⁻¹(r×a)) × r)·b` 在「逆惯性张量各向同性」时展开而来
+ * （用 `(r×a) × r = a(r·r) − r(r·a)`）。与原版
+ * `K = 1/m·I − [r]ₓ I⁻¹ [r]ₓ` 等价（同一项，符号由 `[r]ₓ` 的自反对称性给出）。
+ */
+function rotCoupling(
+  invI: number,
+  arm: Readonly<Vec3>,
+  a: Readonly<Vec3>,
+  b: Readonly<Vec3>,
+  ab: number,
+): number {
+  if (invI <= 0) return 0;
+  const rr = arm.dot(arm);
+  return invI * (rr * ab - arm.dot(a) * arm.dot(b));
+}
+
+/**
+ * 3×3 求逆（行主序，**原地**把 `m` 变成 `m⁻¹`）。
+ *
+ * 标准伴随矩阵公式；`det` 过小（奇异，例如两侧都无质量、力臂全零）时返回 `false`
+ * 并**不修改** `m`，调用方据此放弃这次接触。
+ */
+function invert3x3InPlace(m: Float64Array): boolean {
+  const a = m[0];
+  const b = m[1];
+  const c = m[2];
+  const d = m[3];
+  const e = m[4];
+  const f = m[5];
+  const g = m[6];
+  const h = m[7];
+  const i = m[8];
+
+  const A = e * i - f * h;
+  const B = c * h - b * i;
+  const C = b * f - c * e;
+  const det = a * A + d * B + g * C;
+  if (Math.abs(det) < 1e-12) return false;
+  const s = 1 / det;
+
+  m[0] = A * s;
+  m[1] = B * s;
+  m[2] = C * s;
+  m[3] = (f * g - d * i) * s;
+  m[4] = (a * i - c * g) * s;
+  m[5] = (c * d - a * f) * s;
+  m[6] = (d * h - e * g) * s;
+  m[7] = (b * g - a * h) * s;
+  m[8] = (a * e - b * d) * s;
+  return true;
 }

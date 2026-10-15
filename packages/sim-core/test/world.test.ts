@@ -326,17 +326,32 @@ describe('确定性（docs/10 §5.3 的硬要求）', () => {
     world.reset();
 
     world.shoot(cue, buildStrokeVars(cue, shot(0.5)));
-    // 台呢滑动摩擦 0.01，0.6 m 内几乎不掉速 ⇒ 用它当「撞前速度」
-    const cueSpeedAtImpact = cue.v.length();
-    expect(cueSpeedAtImpact).toBeGreaterThan(1);
+    expect(cue.v.length()).toBeGreaterThan(1); // 初速（只证明真的打出去了）
 
-    // 跑到目标球动起来为止
+    /*
+     * 跑到目标球动起来为止，并且**在撞击那一刻**读母球速度 = 真正的「撞前速度」。
+     *
+     * 🔴 2026-11 修：原来这里读的是 `shoot()` 之后**立刻**的 `cue.v`，并用注释
+     *    「台呢滑动摩擦 0.01，0.6 m 内几乎不掉速 ⇒ 用它当撞前速度」来论证。
+     *    那是**基于旧摩擦模型**（`sqrt(0.01 × 0.15) = 0.0387`）的假设。
+     *    摩擦合成改回原版的 `max(0.01, 0.15) = 0.15` 之后（见 `SPContact.ts`），
+     *    0.6 m 内会明显掉速 ⇒ 该假设失效 ⇒ 期望值被高估、测试变红。
+     *
+     *    现在改成在**撞击前最后一步**读速度：这条断言的前提就不再依赖任何摩擦模型，
+     *    无论摩擦参数怎么改都成立。
+     */
     let hit = false;
+    let cueSpeedAtImpact = 0;
     for (let i = 0; i < 200 && !hit; i++) {
+      const before = cue.v.length();
       world.internalStep();
-      if (target.v.length() > 0.01) hit = true;
+      if (target.v.length() > 0.01) {
+        hit = true;
+        cueSpeedAtImpact = before;
+      }
     }
     expect(hit, '两球应当撞上').toBe(true);
+    expect(cueSpeedAtImpact).toBeGreaterThan(1);
 
     // 正碰：球心连线方向 u = +X
     const v1n = cueSpeedAtImpact;

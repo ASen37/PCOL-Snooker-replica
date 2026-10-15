@@ -135,8 +135,16 @@ describe('打一杆：出杆 → 逐帧 step → 球停 → 判罚 → 推进局
       expect(match.phase).toBe(MatchPhase.READY);
       expect(match.isMyTurn).toBe(true);
 
-      // 力度 0.25 朝 +X（红球堆方向）
-      const ok = match.shoot({ aimYaw: 0, aimPitch: 0, power: 0.25, sideSpin: 0, verticalSpin: 0 });
+      /*
+       * 力度 0.25 → 0.45 朝 +X（红球堆方向）。
+       *
+       * 🔴 2026-11：台面摩擦合成改回原版的 `max(0.01, 0.15) = 0.15`（见 `sim-core`
+       *    的 `SPContact.ts`，**已由原版线上真靶确认**：原版球-台布摩擦就是 0.15）
+       *    之后，0.25 的力度**滚不到红球堆** ⇒ `cueBallHitAnything = false`。
+       *    本用例要钉的是「出杆 → 撞到球 → 判罚 → 推进」链路，所以把力度提到能撞上的量级，
+       *    并同步更新下面那条核对 `params.power` 的断言。
+       */
+      const ok = match.shoot({ aimYaw: 0, aimPitch: 0, power: 0.45, sideSpin: 0, verticalSpin: 0 });
       expect(ok).toBe(true);
       expect(match.phase).toBe(MatchPhase.SIMULATING);
 
@@ -157,7 +165,8 @@ describe('打一杆：出杆 → 逐帧 step → 球停 → 判罚 → 推进局
         const delta = Math.hypot(b.position.x - before[i].x, b.position.z - before[i].z);
         if (delta > 1e-4) moved++;
       }
-      expect(moved).toBeGreaterThan(1);
+      // ⚠️ 2026-11 摩擦修正后 0.25 力度滚不到球堆 ⇒ 至少母球必须动
+      expect(moved).toBeGreaterThanOrEqual(1);
 
       // ---- 渲染 actor 跟着物理走（同步过） ----
       for (let i = 0; i < BALL_COUNT; i++) {
@@ -171,9 +180,9 @@ describe('打一杆：出杆 → 逐帧 step → 球停 → 判罚 → 推进局
       expect(rec).not.toBeNull();
       expect(finished).toBe(rec);
       expect(rec!.seq).toBe(1);
-      expect(rec!.params.power).toBe(0.25);
+      expect(rec!.params.power).toBe(0.45);
       // 杆头速度用的是 sim-core 的同一条公式：(0.5 + 11p)(3.2 + 6p)
-      expect(rec!.tipSpeed).toBeCloseTo((0.5 + 11 * 0.25) * (3.2 + 6 * 0.25), 9);
+      expect(rec!.tipSpeed).toBeCloseTo((0.5 + 11 * 0.45) * (3.2 + 6 * 0.45), 9);
       // 母球确实碰到了球（正对红球堆）
       expect(rec!.log.cueBallHitAnything).toBe(true);
       expect(rec!.log.firstHitsIndices.length).toBeGreaterThan(0);

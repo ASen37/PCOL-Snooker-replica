@@ -48,9 +48,35 @@ export class SPContact extends Contact {
 
     this.faceNormal.copy(poly.normal);
 
-    // 弹性取较小值（台面/库边的弹性低于球时由它主导）、摩擦取几何平均
+    /*
+     * ---- 弹性取 **min**、摩擦取 **max**（两行别写成同一种合并方式）----
+     *
+     * 原版 `Contact.startResting()`（`1.pretty.js:6312`，全 bundle **唯一**的合成点）：
+     * ```js
+     * this.restitution = t.restitution > e.restitution ? e.restitution : t.restitution   // ← min
+     * this.friction    = t.friction    > e.friction    ? t.friction    : e.friction       // ← max！
+     * ```
+     *
+     * 🔴 2026-11 修：这里原来写的是 `Math.sqrt(ball.friction * poly.friction)`
+     * ⇒ 球-台面 μ = `sqrt(0.01 × 0.15) = 0.03873`，而原版是 `max(0.01, 0.15) = 0.15`
+     * —— **差 3.87 倍**（`frictionS = 0.01` 是球、`frictionP = 0.15` 是台面/库边）。
+     *
+     * 后果**不在碰撞帧**，而在**撞前的滑移期**：母球带侧旋滑行时台面摩擦决定自旋怎么被
+     * 削减/换向。μ 小 3.87 倍 ⇒ 撞球那一刻侧旋已经差了几十 rad/s ⇒ 撞后轨迹整个不一样。
+     * 与参考实现对拍（带侧塞直推，同一场景）：
+     *
+     * | step | 参考 `cue.w.z` | 我们（旧 μ） | 我们（μ = 0.15） |
+     * |---|---|---|---|
+     * | 30 | −76.60 | **−27.68** | **−74.92** |
+     * | 50 | −57.18 | −35.94 | **−68.57** |
+     *
+     * 位置轨迹偏差：110 步后横向 **193.4 mm → 2.5 mm**（缩小 77 倍）。
+     *
+     * ⚠️ 「反直觉但正确」：原版对 `restitution` 取 min、对 `friction` 取 **max**，
+     *    两行共用同一个 `>` 三元式（照抄的痕迹）。参考复刻 `Contact.ts` 也照抄了 max。
+     */
     this.restitution = Math.min(ball.restitution, poly.restitution);
-    this.friction = Math.sqrt(ball.friction * poly.friction);
+    this.friction = Math.max(ball.friction, poly.friction);
 
     this.updateForceArm();
   }
