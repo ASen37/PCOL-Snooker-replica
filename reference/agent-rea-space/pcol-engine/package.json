@@ -1,0 +1,16 @@
+{
+  "name": "pcol-engine",
+  "version": "1.0.0",
+  "description": "TypeScript reconstruction of the PCOL snooker game engine core (physics, rules, game state)",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "build": "tsc",
+    "demo": "tsc && node dist/demo/main.js"
+  },
+  "devDependencies": {
+    "typescript": "^5.5.0",
+    "@types/node": "^20.0.0"
+  }
+}
