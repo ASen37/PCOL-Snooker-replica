@@ -453,8 +453,17 @@ export async function loadStick(
       };
       const solved = solveStickConstraint(constraintInput);
       constraint = solved;
-      // ---- 自适应平滑（逐字对应 `PoseSmoother` 的注释）----
-      smoother.update(solved.poseYaw, solved.poseElevation, solved.support.y, solved.corrected);
+      // ---- 自适应平滑（位置 + 朝向一起平滑；见 `PoseSmoother` 的注释）----
+      smoother.update(
+        solved.poseYaw,
+        solved.poseElevation,
+        solved.support.y,
+        solved.corrected,
+        solved.tip,
+        -solved.dir.x,
+        -solved.dir.y,
+        -solved.dir.z,
+      );
       /*
        * 「修复前」的对照几何（只在 `setConstraintEnabled(false)` 时走）：
        * 球杆**中心线**直接从球心沿瞄准方向伸出去 —— 没有球半径的余量。
@@ -468,10 +477,21 @@ export async function loadStick(
        *      几何上做不到），于是 `solved.shift` 恒为 0，那一改动是死代码 ——
        *    这里**保持原式**，把行为差异降到零。
        */
-      const tip = constraintEnabled ? solved.tip : base;
-      const dirX = constraintEnabled ? -solved.dir.x : Math.cos(pose.elevation) * Math.cos(pose.aimYaw);
-      const dirY = constraintEnabled ? -solved.dir.y : -Math.sin(pose.elevation);
-      const dirZ = constraintEnabled ? -solved.dir.z : Math.cos(pose.elevation) * Math.sin(pose.aimYaw);
+      /*
+       * ⚠️ 2026-11（主人报「抬杆是**瞬时**的」）：位置与方向都必须用**平滑后**的值。
+       *
+       * 只平滑朝向是不够的 —— 让位时 `solved.dir` 会突跳，而网格位置
+       * `origin = tip + f·(leadingSpace − R − tipR)` 正是由它算出来的
+       * ⇒ 朝向在慢慢转、**位置已经跳完了**，看上去就是「杆被瞬间抬起来」。
+       * 原版 `Ci.updateAnimation`（@3517）的 `_lerpFactor` 是同时 lerp
+       * `animatedPosition` 与 `animatedRotation` 的。
+       */
+      const tip = constraintEnabled
+        ? { x: smoother.tipX, y: smoother.tipY, z: smoother.tipZ }
+        : base;
+      const dirX = constraintEnabled ? smoother.aimX : Math.cos(pose.elevation) * Math.cos(pose.aimYaw);
+      const dirY = constraintEnabled ? smoother.aimY : -Math.sin(pose.elevation);
+      const dirZ = constraintEnabled ? smoother.aimZ : Math.cos(pose.elevation) * Math.sin(pose.aimYaw);
 
       // ---- state1（瞄准态）的目标位姿 ----
       /*

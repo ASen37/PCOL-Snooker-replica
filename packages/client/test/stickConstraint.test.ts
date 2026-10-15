@@ -816,7 +816,7 @@ describe('🔴 姿态连续性：让位角突变必须被平滑（「视角阶�
       const r = solveStickConstraint(
         input({ cue: { x: 0, y: CUE_Y, z: 0.897 - BALL_R }, aimYaw: (i * Math.PI) / 180 }),
       );
-      sm.update(r.poseYaw, r.poseElevation, r.support.y, r.corrected);
+      sm.update(r.poseYaw, r.poseElevation, r.support.y, r.corrected, r.tip, -r.dir.x, -r.dir.y, -r.dir.z);
       const raw = (r.poseElevation * 180) / Math.PI;
       const smo = (sm.elevation * 180) / Math.PI;
       if (prevRaw !== null) {
@@ -835,11 +835,11 @@ describe('🔴 姿态连续性：让位角突变必须被平滑（「视角阶�
   it('常态（未触发修正）完全不受平滑影响 ⇒ 跟手无延迟', () => {
     const sm = new PoseSmoother();
     // 第一帧吸附
-    sm.update(0.1, 0.02, 0.9, false);
+    sm.update(0.1, 0.02, 0.9, false, { x: 0, y: 0.9, z: 0 }, 1, 0, 0);
     // 之后目标稳步变化 ⇒ `lerp` 保持 1 ⇒ 平滑值逐位等于目标
     for (let i = 1; i <= 30; i += 1) {
       const elev = 0.02 + i * 0.01;
-      sm.update(0.1 + i * 0.01, elev, 0.9, false);
+      sm.update(0.1 + i * 0.01, elev, 0.9, false, { x: 0, y: 0.9, z: 0 }, 1, 0, 0);
       expect(sm.elevation).toBeCloseTo(elev, 12);
     }
   });

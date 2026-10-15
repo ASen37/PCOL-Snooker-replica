@@ -502,6 +502,14 @@ export class PoseSmoother {
   yaw = 0;
   /** 平滑后的俯仰角（弧度，`mesh.rotation.z = −elevation`） */
   elevation = 0;
+  /** 平滑后的**杆头世界位置**（`stick.ts` 的摆姿锚点） */
+  tipX = 0;
+  tipY = 0;
+  tipZ = 0;
+  /** 平滑后的**击球方向**（单位向量，= `−dir`，`dir` 是杆头 → 杆尾） */
+  aimX = -1;
+  aimY = 0;
+  aimZ = 0;
 
   /** 原版 `_lerpFactor` */
   private lerp = 1;
@@ -527,8 +535,29 @@ export class PoseSmoother {
    * @param poseElevation 当帧解出来的摆姿俯仰角
    * @param supportY      当帧解出来的支撑点世界 y（原版用它衡量「变化多猛」）
    * @param corrected     当帧是否真的触发了让位
+   * @param tip           当帧解出来的**杆头世界位置**（`solveStickConstraint` 的 `tip`）
+   * @param aimX/aimY/aimZ 当帧的**击球方向**（= `−dir`，`dir` 是杆头 → 杆尾）
+   *
+   * 🔴 **位置与方向也必须平滑**（2026-11 主人报「抬杆是瞬时的」）。
+   *    原版 `Ci.updateAnimation`（@3517）里 `_lerpFactor` 是**同时**作用在
+   *    `animatedPosition` 与 `animatedRotation` 上的：
+   * ```js
+   * i.x += (r.x - i.x) * this._lerpFactor;   // animatedPosition ← 目标位置
+   * s.x += (n.x - s.x) * this._lerpFactor;   // animatedRotation ← 目标角度
+   * ```
+   *    只平滑角度是不够的：让位时 `solved.dir` 会突跳，而网格位置是由它算出来的
+   *    ⇒ 朝向在慢慢转、**位置已经跳完了**，看上去就是「杆瞬间被抬起来」。
    */
-  update(poseYaw: number, poseElevation: number, supportY: number, corrected: boolean): void {
+  update(
+    poseYaw: number,
+    poseElevation: number,
+    supportY: number,
+    corrected: boolean,
+    tip: Vec3Like,
+    aimX: number,
+    aimY: number,
+    aimZ: number,
+  ): void {
     /*
      * ⚠️ 阻尼在 **`corrected` 状态翻转**时也必须生效。
      *
@@ -579,13 +608,37 @@ export class PoseSmoother {
       this.lerp = 1;
       this.yaw = poseYaw;
       this.elevation = poseElevation;
+      this.tipX = tip.x;
+      this.tipY = tip.y;
+      this.tipZ = tip.z;
+      this.aimX = aimX;
+      this.aimY = aimY;
+      this.aimZ = aimZ;
     } else if (this.lerp < 1) {
       this.lerp = Math.min(1, this.lerp + 0.05);
-      this.yaw += (poseYaw - this.yaw) * this.lerp;
-      this.elevation += (poseElevation - this.elevation) * this.lerp;
+      const k = this.lerp;
+      this.yaw += (poseYaw - this.yaw) * k;
+      this.elevation += (poseElevation - this.elevation) * k;
+      this.tipX += (tip.x - this.tipX) * k;
+      this.tipY += (tip.y - this.tipY) * k;
+      this.tipZ += (tip.z - this.tipZ) * k;
+      // 方向 lerp 后必须重新归一化（两个方向接近相反时中间会经过零向量）
+      const nx = this.aimX + (aimX - this.aimX) * k;
+      const ny = this.aimY + (aimY - this.aimY) * k;
+      const nz = this.aimZ + (aimZ - this.aimZ) * k;
+      const len = Math.hypot(nx, ny, nz) || 1;
+      this.aimX = nx / len;
+      this.aimY = ny / len;
+      this.aimZ = nz / len;
     } else {
       this.yaw = poseYaw;
       this.elevation = poseElevation;
+      this.tipX = tip.x;
+      this.tipY = tip.y;
+      this.tipZ = tip.z;
+      this.aimX = aimX;
+      this.aimY = aimY;
+      this.aimZ = aimZ;
     }
   }
 }
