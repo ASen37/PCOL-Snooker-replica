@@ -749,6 +749,21 @@ function cylinderTouches(
   ballRadius: number,
   others: readonly { readonly position: Vec3Like; readonly radius: number }[],
   out: { escape: number; center: Vec3Like; radius: number }[],
+  /**
+   * **杆身长度**（沿 `axis`，从杆头量到杆尾）。
+   *
+   * 🔴 2026-11 新增参数（主人报「**没有障碍球时杆也会抬起一下**」）。
+   *
+   * 原来这里只判「球在杆头**前方**就跳过」（原版 @3359 的 `p.dot(e) > 0`），
+   * 剩下的球一律按**无限长直线**处理 —— 于是**杆尾之外**（母球**侧后方**）的球，
+   * 只要离杆轴的**离面距离** `|d|` 小于半径和，就会被当成障碍、把杆抬起来。
+   * 主人截图里的位形正是这样：黄球在左、棕球在右，两颗都在**母球侧后方**、
+   * 根本不在杆身路上，杆却抬了一下。
+   *
+   * 杆身是**有限长**的（`rendersClear` 判「能不能过去」时用的就是有限线段），
+   * 两个口径必须一致 ⇒ 这里补上「超出杆尾就跳过」。
+   */
+  axisLength: number,
 ): void {
   const reach = cylinderRadius + ballRadius;
   const reachSq = reach * reach;
@@ -756,8 +771,18 @@ function cylinderTouches(
     const px = tip.x - b.position.x;
     const py = tip.y - b.position.y;
     const pz = tip.z - b.position.z;
-    // `p.dot(e) > 0` ⇒ 球在杆头前方，绕过它不需要抬杆
-    if (px * axis.x + py * axis.y + pz * axis.z > 0) continue;
+    /*
+     * `p = tip − ballPos`；`p·axis` 是球沿「杆头 → 杆尾」方向的投影：
+     *  - `> 0`   ⇒ 球在杆头**前方**（击球方向那一侧）⇒ 绕过它不需要抬杆（原版 `p.dot(e) > 0`）；
+     *  - `< −L`  ⇒ 球在**杆尾之外**（母球侧后方）⇒ 杆身根本够不到它。
+     *
+     * 🔴 第二个条件是 2026-11 补的（主人报「**没有障碍球时杆也会抬起一下**」）：
+     *    原来只有第一条，其余一律按**无限长直线**处理 ⇒ 侧后方的球只要离杆轴近
+     *    就会被当成障碍。截图里的位形正是如此（黄球棕球都在母球侧后方，杆却抬了）。
+     */
+    const along = px * axis.x + py * axis.y + pz * axis.z;
+    if (along > 0) continue;
+    if (-along > axisLength) continue;
     // `d` = 球心到「过杆轴、法向为 `normal` 的竖直平面」的带符号距离。
     //
     // 🔴 2026-11 父代理修正：原来写的是 `sideDir·b.position`（**绝对坐标**点乘），
@@ -973,8 +998,15 @@ export function solveStickConstraint(input: StickConstraintInput): StickConstrai
     const ct = cushionTouch(tip, axis0, cushions, midRadius);
     if (ct) touches.push(ct);
     if (input.others && input.others.length > 0) {
-      // `normal` 算 `d`/截面圆、`side` 算 `escape` —— 详见 `cylinderTouches` 的注释。
-      cylinderTouches(tip, axis0, normal, side, midRadius, ballRadius, input.others, touches);
+      /*
+       * `axisLen` = **杆身全长**（杆头 → 杆尾），用来排除「杆尾之外的球」。
+       *
+       * ⚠️ 不能用 `|support − tip|`：`support` 是**支撑点/锚点**（≈ `STICK_ANCHOR_ARM = 0.66`），
+       *    只是杆身的一小段，用它会把杆**后半段**的球漏检 ⇒ 实测网格扫描立刻复发穿模。
+       *    再加一个球半径的余量（球心略超出杆尾时杆身仍可能碰到它）。
+       */
+      const axisLen = STICK_FULL_LEN + ballRadius;
+      cylinderTouches(tip, axis0, normal, side, midRadius, ballRadius, input.others, touches, axisLen);
     }
 
     if (touches.length > 0) {

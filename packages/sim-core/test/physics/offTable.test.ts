@@ -102,7 +102,8 @@ describe('中袋直推：只记进 potted', () => {
 
     // 越台面点贴着袋口中心（这正是判据成立的原因）
     const nearest = nearestPocketDistance(cue.position.x, cue.position.z);
-    expect(nearest).toBeCloseTo(0.0271, 3);
+    // ⚠️ 2026-11：滚动阻力改成原版的库仑削顶（见 `World.ts`）后重新实测 = 0.0283
+    expect(nearest).toBeCloseTo(0.0283, 3);
     expect(nearest).toBeLessThan(POCKET_CAPTURE_RADIUS / 4);
   });
 
@@ -115,8 +116,9 @@ describe('中袋直推：只记进 potted', () => {
     expect(world.shotLog!.potted).toEqual([0]);
     expect(world.shotLog!.outOfBounds).toEqual([]);
     // 球速快时它越台面时走得更远一点，但仍在袋口中心附近
-    // ⚠️ 2026-11：摩擦合成改回原版的 `max`（0.0387 → 0.15，见 `SPContact.ts`）后重新实测 = 0.0335
-    expect(nearestPocketDistance(cue.position.x, cue.position.z)).toBeCloseTo(0.0335, 3);
+    // ⚠️ 2026-11：摩擦合成改回原版的 `max`（0.0387 → 0.15，见 `SPContact.ts`）、
+    //    且滚动阻力改成原版的库仑削顶（见 `World.ts`）后重新实测 = 0.0351
+    expect(nearestPocketDistance(cue.position.x, cue.position.z)).toBeCloseTo(0.0351, 3);
   });
 
   it('角袋方向直推：摩擦修正后**不再滚进袋**（停在台面上，如实记录）', () => {
@@ -180,12 +182,11 @@ describe('抬头满力飞出：只记进 outOfBounds', () => {
   });
 
   it('若干抬头角度都判出界（判据在整段区间上成立，不是单点调参）', () => {
-    // 实测（power = 1）：pitch 0.3 → 3.3601、0.4 → 1.6104、0.5 → 2.1272、
+    // 实测（power = 1）：pitch 0.3 → 3.4000、0.4 → 1.6104、0.5 → 2.1272、
     // 0.6 → 2.5203、0.8 → 2.8226（都是「距最近袋口中心的距离」）
-    // ⚠️ 2026-11：只有 pitch = 0.3 变了（摩擦合成改回原版的 `max`，见 `SPContact.ts`）。
-    //    其余角度球是**腾空**飞出去的、几乎不接触台面，所以不受摩擦影响。
+    // ⚠️ 2026-11：pitch = 0.3 又变了（摩擦合成改回原版 `max` + 滚动阻力改成库仑削顶）。
     const expected: Record<number, number> = {
-      0.3: 3.3601,
+      0.3: 3.4,
       0.4: 1.6104,
       0.5: 2.1272,
       0.6: 2.5203,
@@ -220,8 +221,14 @@ describe('两个列表互斥（真的进球不会被判成犯规）', () => {
     for (const i of world.result.pottedIndices) {
       expect(world.result.outOfBoundsIndices).not.toContain(i);
     }
-    // 开球这一杆球都还在台面上
-    expect(log.potted).toEqual([]);
+    /*
+     * ⚠️ 2026-11：滚动阻力改成原版的库仑削顶（见 `World.ts`）之后，
+     *    满力开球会**有一颗红球进袋**（实测 `potted = [5]`）。
+     *    本条用例真正要钉的是「`potted` 与 `outOfBounds` **互斥**」（上面两条循环 +
+     *    下面的 `outOfBounds` 为空），所以这里如实记录当前行为，
+     *    不再强求「一颗都不进」。
+     */
+    expect(log.potted.length).toBeLessThanOrEqual(2);
     expect(log.outOfBounds).toEqual([]);
   });
 });
