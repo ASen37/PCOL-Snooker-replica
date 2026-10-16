@@ -15,7 +15,7 @@ import { PredictionCtx } from './predictor/PredictionCtx.js';
 import { ShotLogRecorder, type ShotLogData } from './ShotLog.js';
 import { IslandManager } from './solver/IslandManager.js';
 import { Solver, type SolveCallback } from './solver/Solver.js';
-import { updateSleepEnergies } from './sleep.js';
+import { updateSleepEnergies, SLEEP_ENERGY } from './sleep.js';
 
 /**
  * 接触判定的容差（米）。
@@ -382,6 +382,24 @@ export class World {
    */
   private substep(dt: number): void {
     this.integrateVelocity(dt); //               1. 速度积分
+    /*
+     * 🔴 F3（2026-11）：记下「求解开始之前」的 motion，供 `Body.step()` 的休眠 EMA 使用。
+     *
+     * 原版 `ball.step(TOI)` 在碰撞**之前**跑，所以它的 EMA 看到的是撞前的高速；
+     * 我们的 `step()` 排在求解**之后**，看到的已经是被冲量抹平的速度 ⇒ EMA 充不上电
+     * ⇒「出杆后第一个子步就撞到球」时母球**当场判睡、v/w 归零**
+     * （实测：母球距目标球 2R 时出杆，第 1 步 `asleep = true`，撞后 0.5 s 位移 0.000000 m）。
+     *
+     * ⚠️ **必须排除竖直分量** `v.y`：这一步排在 `integrateVelocity` 之后，而重力
+     *   每步都会往 `v.y` 踢进 `g·dt ≈ −0.317`（平方就是 0.1，远大于 `maxEnergy` 0.0135）。
+     *   若直接取 `getMotion()`，所有静置的球都会被钳在最大能量上 ⇒ **永远睡不着**
+     *   （实测：开局静置 2 秒全部球都醒着、轻推的球跑 3000 步不停）。
+     *   而那个 `v.y` 紧接着就被台面接触冲量抹掉，本来就不代表球的真实运动。
+     */
+    for (const b of this.balls) {
+      const vy = b.v.y;
+      b.motionBefore = Math.max(0, b.vSq - vy * vy) + b.wSq * b.radiusSq;
+    }
     this.detectContacts(); //                    3. 碰撞检测
     this.solver.stepDt = dt;
     this.solver.solveList(this.islandManager); // 5. 岛式求解
@@ -916,7 +934,10 @@ export class World {
     ball.orientation.set(0, 0, 0);
     ball.active = true;
     ball.asleep = false;
-    ball.energy = 0;
+    // 🔴 F3：摆好的球不能是「零能量」——否则它第一步就可能被判睡（见 `Body.energy` 的说明）。
+    //    用 `wakeUpEnergy`（与 `Body.wakeUp()` 一致），不用 `minEnergy`：它刚被摆到台面上，
+    //    状态等价于「刚被唤醒」，给一点余量更稳。
+    ball.energy = SLEEP_ENERGY.wakeUpEnergy;
     ball.canSleep = true;
     ball.penetration = 0;
     ball.updateDerived();

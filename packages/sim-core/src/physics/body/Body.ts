@@ -58,8 +58,27 @@ export abstract class Body {
 
   /** 是否已休眠（速度归零、跳过积分） */
   asleep = false;
-  /** 休眠能量（EMA） */
-  energy = 0;
+  /**
+   * 休眠能量（EMA）。
+   *
+   * 🔴 2026-11 修（F3）：初值从 `0` 改成 `minEnergy`。
+   *
+   * 原版 `RigidBody` 构造时给的是 `minEnergy`；我们原来给 0，于是「刚创建/刚摆好、
+   * 还没跑过任何一步」的球能量是 0 ⇒ 只要它第一步的 motion 低于 `minEnergy`
+   * （碰撞把速度抹掉之后极易发生）就**当场判睡**。
+   * 实测：母球距目标球 2R（相切）时出杆，**第 1 步就 `asleep = true`、v/w 归零**，
+   * 撞后 0.5 s 位移 `0.000000 m`（真靶 0.017260）。
+   */
+  energy = SLEEP_ENERGY.minEnergy;
+  /**
+   * **本子步求解开始之前**的 motion（`getMotion()`）。
+   *
+   * 🔴 2026-11 修（F3）：原版 `ball.step(TOI)` 发生在**碰撞之前**，所以它的 EMA
+   * 看到的是「撞前的高速」；我们的 `step()` 排在求解**之后**，看到的是被冲量抹平的
+   * 速度 ⇒ EMA 永远充不上电 ⇒ 撞完就睡。
+   * `World.substep()` 每步在求解前把它记下来，`step()` 用两者的**较大值**参与 EMA。
+   */
+  motionBefore = 0;
   /**
    * 本步是否**允许**进入休眠。
    *
@@ -266,7 +285,15 @@ export abstract class Body {
     this.steppedLenSq = this.vSq * dt;
 
     const e = Math.pow(getParams().sleep.baseSleepBias, dt);
-    let i = e * this.energy + (1 - e) * this.getMotion();
+    /*
+     * 🔴 F3：EMA 用「**本子步求解之前**的 motion」与「当前 motion」的较大值。
+     *
+     * 原版 `ball.step(TOI)` 在碰撞之前跑，所以它的 EMA 看到撞前的高速；
+     * 我们的 `step()` 在求解之后，看到的是被冲量抹平的速度 ⇒ 永远充不上电
+     * ⇒ 「出杆后第一个子步就撞球」时母球当场判睡（实测位移 0.000000 m）。
+     */
+    const motion = Math.max(this.getMotion(), this.motionBefore);
+    let i = e * this.energy + (1 - e) * motion;
     if (i > SLEEP_ENERGY.maxEnergy) {
       i = SLEEP_ENERGY.maxEnergy;
     } else if (i < SLEEP_ENERGY.minEnergy && this.canSleep) {
