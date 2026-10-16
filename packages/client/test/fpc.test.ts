@@ -11,7 +11,7 @@
  *    避免以后有人"顺手调一下手感"。
  */
 import { describe, expect, it } from 'vitest';
-import { PLAY_AREA } from '@pcol/sim-core';
+import { PLAY_AREA, solveStickGeom, stickMaxTipOffset } from '@pcol/sim-core';
 import {
   AIM_HEAD,
   FirstPersonController,
@@ -19,7 +19,10 @@ import {
   FpcState,
   normalizeWheelDelta,
   PERSON_CONTROLLER,
+  spinOffsetFromLocal,
 } from '../src/view/fpc.js';
+import { spinDotOffset } from '../src/view/hud.js';
+import { solveStickConstraint } from '../src/view/stickStroke.js';
 
 const TABLE_CENTER = { x: 0, y: 0.88, z: 0 };
 const CUE = { x: -1.04, y: 0.90625, z: -0.145, radius: 0.02625 };
@@ -513,5 +516,174 @@ describe('aimBasis()：相机与球杆共用的朝向基（原版 Ei.render == U
     expect(d.y).toBeCloseTo(0.13364, 4);
     expect(d.z).toBeCloseTo(-0.0016, 4);
     expect(fpc.pose.eye.x - CUE.x).toBeCloseTo(-0.38723, 4);
+  });
+});
+
+/*
+ * ===========================================================================
+ * 加塞左右符号的护栏
+ * ===========================================================================
+ *
+ * 主人 2026-11 实测：「按住 Alt 拖动加塞时，往右拖、画面上的杆头却往左偏；
+ * 而且左上角的塞位图也不准确」。根因是 `fpc.spinTipLocal` 里**多取了一次反**：
+ *
+ * - 原版 `Ci._locTipPoint.z` 的局部 `+Z`，其世界像 `(−sin φ, 0, cos φ)`
+ *   （`1.pretty.js` @3490-3496 的 `t[8..10]`，`φ = aimYaw`）；
+ * - Babylon `LookAtLH` 的屏幕右方向 `cross(up, forward) = (sin φ, 0, −cos φ)`
+ *   正好是它的**反向** ⇒ `locTip.z > 0` 是玩家看到的**左**方；
+ * - 原版 `moveStickTip(-dx, -dy)`（@4200）⇒ 右拖让 `locTip.z` 变**负** ⇒ 杆头往右；
+ * - 复刻的 `moveSpin()` / `sideSpin` 都照此实现，**只有 `spinTipLocal` 又取反**
+ *   ⇒ 球杆摆姿左右颠倒，而 HUD 走的是没取反的 `sideSpin` ⇒ 两处互相打架。
+ *
+ * 下面两条护栏分别钉住「画面方向」与「HUD 与画面同向」。
+ * 两者都走**真实几何链**（`sim-core` 的 `solveStickGeom` + Babylon 的
+ * `LookAtLH` 屏幕右方向），不是拿符号自证符号。
+ */
+
+/** 球杆几何（与 `view/fpc.ts` 的 `maxTipOffset()` 用同一组常量） */
+const TIP_RADIUS = 0.005;
+const BUTT_RADIUS = 0.015;
+/** 打点上限 = 0.6·球半径（原版 `Ci.bind` 的 `maxTipOffset`） */
+const MAX_TIP = stickMaxTipOffset(CUE.radius, TIP_RADIUS, BUTT_RADIUS);
+
+interface V3 {
+  readonly x: number;
+  readonly y: number;
+  readonly z: number;
+}
+
+/**
+ * Babylon `Matrix.LookAtLH` 的**屏幕右方向**（世界向量）。
+ * `xAxis = normalize(cross(up, zAxis))`，`zAxis` = 视线方向 = 瞄准方向
+ * ⇒ `cross((0,1,0), (cos φ, 0, sin φ)) = (sin φ, 0, −cos φ)`。
+ */
+function screenRight(aimYaw: number): V3 {
+  return { x: Math.sin(aimYaw), y: 0, z: -Math.cos(aimYaw) };
+}
+
+function dot3(a: V3, b: V3): number {
+  return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+
+/** 杆头（击球点）相对球心的**世界**偏移 —— 走 `sim-core` 的真实变换链 */
+function tipOffsetWorld(fpc: FirstPersonController, aimYaw: number): V3 {
+  const g = solveStickGeom({
+    cue: { x: CUE.x, y: CUE.y, z: CUE.z },
+    aimYaw,
+    elevation: 0,
+    spin: fpc.spinTipLocal,
+    ballRadius: CUE.radius,
+    tipRadius: TIP_RADIUS,
+    buttRadius: BUTT_RADIUS,
+  });
+  return { x: g.tip.x - CUE.x, y: g.tip.y - CUE.y, z: g.tip.z - CUE.z };
+}
+
+describe('加塞符号①：Alt 右拖 ⇒ 击球点往右（原版 @4200 + @3490-3496）', () => {
+  it('右拖往右、左拖往左；换好几个瞄准角都成立', () => {
+    for (const yaw of [0, Math.PI / 2, 0.7, -1.3, 2.4]) {
+      const right = makeFpc();
+      right.setAimYaw(yaw);
+      // 无塞时杆头正对球心（偏移在屏幕右方向上的投影为 0）
+      expect(dot3(tipOffsetWorld(right, yaw), screenRight(yaw))).toBeCloseTo(0, 9);
+      right.moveSpin(80, 0);
+      expect(right.sideSpin).toBeGreaterThan(0); // 口径：正 = 右塞
+      expect(dot3(tipOffsetWorld(right, yaw), screenRight(yaw))).toBeGreaterThan(0);
+
+      const lft = makeFpc();
+      lft.setAimYaw(yaw);
+      lft.moveSpin(-80, 0);
+      expect(lft.sideSpin).toBeLessThan(0);
+      expect(dot3(tipOffsetWorld(lft, yaw), screenRight(yaw))).toBeLessThan(0);
+    }
+  });
+
+  it('上拖 ⇒ 高杆：击球点在球心**上方**；下拖 ⇒ 低杆（画面上下同理）', () => {
+    const up: V3 = { x: 0, y: 1, z: 0 };
+    const high = makeFpc();
+    high.moveSpin(0, -80); // 鼠标往上
+    expect(high.verticalSpin).toBeGreaterThan(0);
+    expect(dot3(tipOffsetWorld(high, 0), up)).toBeGreaterThan(0);
+
+    const low = makeFpc();
+    low.moveSpin(0, 80); // 鼠标往下
+    expect(low.verticalSpin).toBeLessThan(0);
+    expect(dot3(tipOffsetWorld(low, 0), up)).toBeLessThan(0);
+  });
+
+  it('`spinTipLocal` 与 `sideSpin` 是同一次换算的两种写法（唯一换算点）', () => {
+    const fpc = makeFpc();
+    fpc.moveSpin(80, -60);
+    const off = spinOffsetFromLocal(fpc.spinTipLocal.z, fpc.spinTipLocal.y, MAX_TIP);
+    expect(off.x).toBeCloseTo(fpc.sideSpin, 12);
+    expect(off.y).toBeCloseTo(fpc.verticalSpin, 12);
+    // 横向两者**反号**：局部 +Z 是画面左，而 sideSpin 正 = 右塞
+    expect(fpc.spinTipLocal.z).toBeCloseTo(-fpc.sideSpin * MAX_TIP, 12);
+    expect(fpc.spinTipLocal.y).toBeCloseTo(fpc.verticalSpin * MAX_TIP, 12);
+  });
+
+  it('client 薄壳 `solveStickConstraint` 原样透传 tip（gview→stick 这一段没有第二次翻转）', () => {
+    const yaw = 0.8;
+    const fpc = makeFpc();
+    fpc.setAimYaw(yaw);
+    fpc.moveSpin(80, 0);
+    const viaClient = solveStickConstraint({
+      cue: { x: CUE.x, y: CUE.y, z: CUE.z },
+      aimYaw: yaw,
+      elevation: 0,
+      spin: fpc.spinTipLocal,
+      ballRadius: CUE.radius,
+      tipRadius: TIP_RADIUS,
+      buttRadius: BUTT_RADIUS,
+      cushions: [],
+    });
+    const delta: V3 = {
+      x: viaClient.tip.x - CUE.x,
+      y: viaClient.tip.y - CUE.y,
+      z: viaClient.tip.z - CUE.z,
+    };
+    const viaSim = tipOffsetWorld(fpc, yaw);
+    expect(delta.x).toBeCloseTo(viaSim.x, 12);
+    expect(delta.y).toBeCloseTo(viaSim.y, 12);
+    expect(delta.z).toBeCloseTo(viaSim.z, 12);
+    expect(dot3(delta, screenRight(yaw))).toBeGreaterThan(0); // 右拖 ⇒ 往右
+  });
+});
+
+describe('塞位图②：HUD 圆点与画面杆头同源同向（`view/hud.ts` 的 spinDotOffset）', () => {
+  it('不加塞时圆点落在圆心（`.spin-pad` 含边框 24×24 ⇒ 内容区 22×22 ⇒ 圆心 11,11）', () => {
+    expect(spinDotOffset({ x: 0, y: 0 })).toEqual({ left: 11, top: 11 });
+  });
+
+  it('满塞落在半径的 0.6 处（= 画面杆头 0.6·球半径 的上限）', () => {
+    const f = FPC_TUNING.spinMaxOffsetFactor;
+    expect(spinDotOffset({ x: 1, y: 0 }).left).toBeCloseTo(11 * (1 + f), 12);
+    expect(spinDotOffset({ x: 0, y: 1 }).top).toBeCloseTo(11 * (1 - f), 12);
+  });
+
+  it('加塞之后，圆点的移动方向与画面杆头的偏移方向**完全一致**', () => {
+    for (const yaw of [0, 0.9, -2.2]) {
+      const fpc = makeFpc();
+      fpc.setAimYaw(yaw);
+      fpc.moveSpin(70, -70); // 右上斜拖（ratio = 1，不触发十字死区）
+
+      const base = spinDotOffset({ x: 0, y: 0 });
+      const now = spinDotOffset({ x: fpc.sideSpin, y: fpc.verticalSpin });
+      const tip = tipOffsetWorld(fpc, yaw);
+
+      // 画面：杆头偏移在屏幕右方向上的分量 > 0
+      const tipRight = dot3(tip, screenRight(yaw));
+      expect(tipRight).toBeGreaterThan(0);
+      // HUD：圆点往右
+      expect(now.left - base.left).toBeGreaterThan(0);
+      // **同向**：HUD 的横向位移符号 == 画面杆头的横向位移符号
+      expect(Math.sign(now.left - base.left)).toBe(Math.sign(tipRight));
+
+      // 纵向同理：圆点是 CSS 的 top（向下为正），画面杆头的高杆分量在世界 +Y
+      const tipUp = dot3(tip, { x: 0, y: 1, z: 0 });
+      expect(tipUp).toBeGreaterThan(0);
+      expect(now.top - base.top).toBeLessThan(0);
+      expect(Math.sign(base.top - now.top)).toBe(Math.sign(tipUp));
+    }
   });
 });

@@ -873,11 +873,68 @@ export function computeAimSegments(
   const a0 = Math.hypot(n0, r0);
   // ---- 第 [0] 段：母球 → 撞击点 ----
   if (a0 <= 2 * m0.spacing) {
-    // 行程不足 2R（球几乎贴在一起）：位置差方向不可靠，改用撞击速度方向
-    seg0.visible = false;
-    seg0.alpha = 0;
-    seg0.dirX = prediction.impactV1.x;
-    seg0.dirZ = prediction.impactV1.z;
+    /*
+     * 🔴 2026-11 修（主人报「某些角度母球的行进路线会消失」）：
+     * **`p1` 是退化样本时，改用「母球实际净行程」画这一段**，只要它真的会走。
+     *
+     * ## 退化样本是什么
+     *
+     * `PredictionCtx.onImpact`（原版同款，`1.pretty.js` @9464）把 `p1` 记成
+     * **回调触发那一刻**的母球位置，而回调是在 `internalStep` **位置积分之前**的
+     * `solveList` 里触发的（原版 @7788-7790：`updateIslands → predVelocities → solveList`，
+     * 位置积分在之后的 TOI 循环里）。所以**母球一开始就贴着第一颗障碍物**时
+     * `p1 == p0` 精确成立 ⇒ `a0 = 0`。
+     * 实测（本工程 `World.predict`，母球贴黄球、只留母球+黄球）：
+     * `|p1−p0| = 0.000 mm`，而母球**真的会走**（`|cue−p0| = 1601 mm`，它推着黄球一路走）。
+     *
+     * ## 原版怎么做（2026-11 活靶实测，`http://www.heyzxz.me/pcol/`）
+     *
+     * 原版 @1202 的判据与本工程逐字相同：`a <= 2*l.spacing ⇒ setSegAlpha(0,0)`
+     * （`spacing = R`，见 @1185 `setSegmentSize(segments[0], t, t)`）。实测原版在
+     * 「母球贴住第一颗球」时 `|p1−p0|` 恰好是**几何间隙**（贴死 0.0 / 2.0 / 5.0 / 10.0 /
+     * 20.0 / 40.0 / 52.5 mm），也就是说**原版同样把这一段压掉了**：
+     *
+     * | 位形（瞄 +Z，棕球/黄球挡路） | 原版 `\|p1−p0\|` | 原版 seg[0] | 本工程修前 |
+     * |---|---|---|---|
+     * | 贴死（gap 0） | 0.0 mm | 隐藏 | 隐藏 |
+     * | gap 10 mm | 10.0 mm | 隐藏 | 隐藏 |
+     * | gap 52.5 mm | 52.5 mm | 隐藏 | 隐藏 |
+     * | gap 60 mm | 60.0 mm | **画** | 画 |
+     *
+     * 原版为什么能这么写：那里 `p1` 与 `p0` 重合，**这段长度本来就是 0**，
+     * 硬画只会得到一条 0 长度的带子；原版在同一分支里仍然
+     * `l.setOrientation2D(t.impactV1.x, t.impactV1.z)`（@1202）——那个方向**只**被
+     * 第 [4] 段的 `setSegmentOpen` 读去算张开系数，不是拿来画的。
+     *
+     * ## 为什么本工程要偏离（主人拍板的目标）
+     *
+     * 「母球行进段（seg[0]）只要**真的会走**就必须可见」。贴球/近球（第一颗球在
+     * 2R ≈ 5.25 cm 内）时 `p1` 退化成 `p0`，但**母球会继续走**（推着目标球走，
+     * 实测 `|cue−p0|` 可达 1.6 m 满预算）——此时 seg[0] 若照原版压掉，
+     * 玩家看到的是「路线整条消失」（主人报的现象）。
+     * 所以这里退化成**与「没撞到」分支同一套公式**：用母球的实际净位移
+     * `cue − p0` 定方向与长度，`distance = |cue−p0| − spacing`（`<= spacing` 仍然隐藏，
+     * 即母球几乎没动时依旧不画，避免画出 0 长度的带子）。
+     *
+     * ⚠️ 这是**严格超集**：只在「原版隐藏、但母球真的会走」的位形上多画一段，
+     * 不会让任何原本可见的线段消失；也不再需要动 `2R` 这个原版阈值。
+     */
+    const tn = prediction.cue.x - p0.x;
+    const tr = prediction.cue.z - p0.z;
+    const travel = Math.hypot(tn, tr);
+    if (travel > m0.spacing) {
+      seg0.visible = true;
+      seg0.alpha = 1;
+      seg0.dirX = tn / travel;
+      seg0.dirZ = tr / travel;
+      seg0.distance = travel - m0.spacing;
+    } else {
+      // 母球基本没动（例如贴着球打正碰、当场停死）：照原版隐藏，只留兜底方向
+      seg0.visible = false;
+      seg0.alpha = 0;
+      seg0.dirX = prediction.impactV1.x;
+      seg0.dirZ = prediction.impactV1.z;
+    }
   } else {
     seg0.visible = true;
     seg0.alpha = 1;
@@ -948,6 +1005,21 @@ export interface AimOverlay {
   setGlobalAlpha(alpha: number): void;
   /** 用一次预测结果刷新；`prediction` 为 null 时全部隐藏 */
   update(prediction: AimPrediction | null, targetIsLegal: boolean): void;
+  /**
+   * 最近一次 `update()` 写入的 5 段（**只读**）。
+   *
+   * 给 `view/debugHud.ts` 用：调试面板要显示「每一段准星的可见性与长度」，
+   * 必须是**画在屏幕上的那一份**，而不是另算一份。
+   * 不可见（`setVisible(false)` / `update(null, …)`）时是 `null`。
+   */
+  readonly segments: readonly AimSegmentFrame[] | null;
+  /**
+   * 整条准星**当前**的 alpha 乘子（`setGlobalAlpha` 写入的最后一个值，**只读**）。
+   *
+   * 给 `view/debugHud.ts` 用：它等于 0 时整条准星都不画
+   * （原版 `_onStickRendered` 的淡入门控），是「路线整条消失」的头号嫌疑。
+   */
+  readonly globalAlpha: number;
   dispose(): void;
 }
 
@@ -1320,6 +1392,23 @@ export function createAimOverlay(scene: BabylonNS.Scene, ballRadius: number): Ai
       }
       lastSegments = computeAimSegments(prediction, targetIsLegal, metrics, PREDICT_MAX_DISTANCE);
       apply(lastSegments);
+    },
+
+    /*
+     * ---- 两个**只读**观察口（调试面板用，不影响渲染）----
+     *
+     * 加它们的原因：主人报「某些角度母球的行进路线会消失」时，需要看到
+     * **屏幕上那一条线**的 5 段可见性/长度、以及整条准星的 alpha 门控值。
+     * 让面板自己再算一遍 `computeAimSegments()` 会**引入第二份真相**
+     * （metrics 的球半径、`maxTime`、`targetIsLegal` 任何一处不一致就查错方向），
+     * 所以直接读这两份内部状态。
+     */
+    get segments(): readonly AimSegmentFrame[] | null {
+      return lastSegments;
+    },
+
+    get globalAlpha(): number {
+      return globalAlpha;
     },
 
     dispose(): void {

@@ -476,6 +476,24 @@ export const FPC_TUNING = {
   lookDistMax: 1,
   /** 侧向转头对 lookAt 偏移的增益（`moveSideLookAt` 里乘 0.5） */
   sideLookGain: 0.5,
+  /**
+   * 瞄准态侧向转头弹簧的参数：`new Ze(.4, .25, .5, .001)`（headCtl 构造，`1.pretty.js` @3724，
+   * 逐字 `this._locLookAtOffset = [new Ze(.4, .25, .5, .001), new Ze(.4, .25, .5, .001)]`）。
+   *
+   * 与站立注视点弹簧（`lookZe*`，`Ze(.5,.26,.5,3e-4)`）是**两套不同参数**：
+   * bias .4（站立 .5）、gain .25（站立 .26）、eps 1e-3（站立 3e-4）。
+   */
+  sideZeBias: 0.4,
+  /** 侧向弹簧 gain 终值（`_lookAtSpd.reset({gain:.01},{gain:.25}, Power1.easeIn, .5).end()`） */
+  sideZeGain: 0.25,
+  /** 侧向弹簧 damping（同样作用在每帧**增量**上，见 `lookZeDamping`） */
+  sideZeDamping: 0.5,
+  /** 侧向弹簧 eps（`Ze` 的吸附停机阈值；1e-3 rad ≈ 0.057°） */
+  sideSnapEps: 0.001,
+  /** 侧向 gain 补间 `_lookAtSpd` 的起点（`.01`）与时长（`.5` s）；缓动 `Power1.easeIn`（u²） */
+  sideGainFrom: 0.01,
+  /** `_lookAtSpd` 时长（秒） */
+  sideGainSeconds: 0.5,
   /** 加塞灵敏度：`moveLocTip(8e-5 * t, 8e-5 * e)` */
   spinSensitivity: 8e-5,
   /** 加塞死区比例：`|t / e| > 1.5` */
@@ -708,6 +726,54 @@ function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
 }
 
+/**
+ * 塞杆换算的**唯一入口**：局部打点偏移（米）→ 归一化显示量（−1..1）。
+ *
+ * 输出口径（`sim-core` 的 `ShotParams`、HUD 圆点、测试共用同一套）：
+ * - `x > 0` = **右**塞（玩家看到的右侧）；
+ * - `y > 0` = 高杆（跟进）。
+ *
+ * ## 为什么横向是 `−z / max`（这就是「Alt 右拖却往左偏」的根）
+ *
+ * 原版 `Ci._locTipPoint` 是**球杆局部**坐标，横向是局部 `+Z`
+ * （`1.pretty.js` @3461 `setLocTip(t, e)` 写的就是 `s.z = t, s.y = e`）。
+ * 它的世界方向由 @3490-3496 的 `_worTransform` 第 3 列给出：
+ * ```js
+ * t[8] = r, t[9] = 0, t[10] = n      // n = cos(angleH), r = sin(angleH)
+ * angleH = Math.atan2(-a, r) + π     // @3488，a/r 是「控制点 − 目标点」的 z/x
+ * ```
+ * 令瞄准方向方位角为 `φ = aimYaw`，则 `angleH = −φ`，于是
+ * **局部 `+Z` 的世界像 = `(−sin φ, 0, cos φ)`**。
+ *
+ * 再看屏幕：Babylon 的 `Matrix.LookAtLH` 取 `xAxis = normalize(cross(up, zAxis))`
+ * （`zAxis` = 视线方向），即 `cross((0,1,0), (cos φ,0,sin φ)) = (sin φ, 0, −cos φ)`
+ * —— **正好是局部 `+Z` 的反向**。也就是说 **`locTip.z > 0` 指向玩家看到的左方**。
+ *
+ * 而 `sim-core/shot.ts` 的语义是 `sideSpin > 0` = 右塞（它按
+ * `locTip.z = −sideSpin·maxOffset` 造杆头，@163-165），所以这里是
+ * `x = −z / max`。**同一个负号**也解释了为什么 `spinTipLocal` 里
+ * 再取一次反就会让画面加塞左右颠倒。
+ *
+ * 纵向没有这个翻转：`locTip.y > 0` 时 `sim-core/stick.ts` 的局部 `U` 轴
+ * （`up` 对杆轴正交化）与物理的「向上」同向 ⇒ `y = +y / max`。
+ *
+ * @param z   局部横向偏移（米，`+` = 画面左 / 左塞）
+ * @param y   局部纵向偏移（米，`+` = 上 / 高杆）
+ * @param max 打点上限（米）= `maxTipOffset`；`<= 0` 时返回零
+ */
+export function spinOffsetFromLocal(
+  z: number,
+  y: number,
+  max: number,
+): { x: number; y: number } {
+  if (!(max > 0)) return { x: 0, y: 0 };
+  // ⚠️ `-0` 归一：`-z / max` 在 `z === 0` 时得到 `-0`，它会一路传到
+  //    `ShotParams` 与 HUD（显示成 "-0.0"）。这里统一成 `0`。
+  const x = clamp(-z / max, -1, 1);
+  const v = clamp(y / max, -1, 1);
+  return { x: x === 0 ? 0 : x, y: v === 0 ? 0 : v };
+}
+
 /** 缓入缓出（原版 `Power1.easeInOut`；`t` 已在 0..1 内） */
 function easeInOut(t: number): number {
   const x = clamp(t, 0, 1);
@@ -805,8 +871,24 @@ export class FirstPersonController {
   private constrainedPitch: number | null = null;
   /** 力度 0..1 */
   private power: number = FPC_TUNING.defaultPower;
-  /** 塞杆的局部偏移（对应原版 `_locTipPoint`）；`.z` 是横向，`.y` 是纵向 */
-  private readonly spinTip = { side: 0, vertical: 0 };
+  /**
+   * 塞杆的**局部打点偏移**（米；逐字对应原版 `Ci._locTipPoint`）。
+   *
+   * 🔴 这两个分量的符号是**球杆局部坐标**的符号，**不是**「塞的语义」：
+   * - `.z > 0` ⇒ 杆头沿局部 `+Z` ⇒ 玩家看到的**左**方（左塞）。
+   *   推导：原版 @3490-3496 的世界矩阵第三列（局部 `+Z` 的世界像）是
+   *   `(sin angleH, 0, cos angleH)`，`angleH = atan2(−Δz, Δx) + π = −aimYaw`
+   *   ⇒ 局部 `+Z` 的世界方向是 `(−sin φ, 0, cos φ)`；而 Babylon `LookAtLH`
+   *   的屏幕右方向 `xAxis = normalize(cross(up, zAxis)) = (sin φ, 0, −cos φ)`
+   *   正好是它的**反向**。见 `spinOffsetFromLocal()` 的完整推导。
+   * - `.y > 0` ⇒ 杆头在球心**上方**（高杆）。
+   *
+   * ⚠️ 这个字段**曾经叫 `side`**，于是「`side > 0` = 右塞」被当成理所当然，
+   *    `spinTipLocal` 里又按 `stick.ts` 的约定**多取反了一次** ⇒
+   *    画面上「Alt 右拖 ⇒ 杆头往左偏」。改名为 `.z` / `.y` 就是为了
+   *    与原版 `_locTipPoint` 逐字对齐，不再给「同名不同号」留机会。
+   */
+  private readonly locTip = { z: 0, y: 0 };
 
   /**
    * 站立态：**注视点的目标**（台面上的一个点；原版 `lookAtCtl._eyeTarget` 的 `tgt`）。
@@ -851,10 +933,37 @@ export class FirstPersonController {
   private lookGainRunning = false;
   /** 注视点复位原点（台面中心；原版 `lookAtCtl._origin`） */
   private readonly lookOrigin: { x: number; z: number } = { x: 0, z: 0 };
-  /** 瞄准态：侧向转头角（弧度，原版 `_locLookAtOffset[0]`） */
+  /** 瞄准态：侧向转头角（弧度，原版 `_locLookAtOffset[0].crt`）——弹簧**当前值** */
   private sideLook = 0;
-  /** 瞄准态：眼睛到注视点的距离（原版 `_locLookAtOffset[1]`） */
+  /** 瞄准态：眼睛到注视点的距离（原版 `_locLookAtOffset[1].crt`）——弹簧**当前值** */
   private lookDist: number = 0.38;
+  /**
+   * 瞄准态侧向转头的**目标值**（原版 `_locLookAtOffset[*].tgt`）。
+   *
+   * 🔴 2026-11 修（主人报「瞄准态拖动转视角一顿一顿、没有站立时的阻尼感」）：
+   * 原版这两个量是 `Ze` 弹簧（`Ze(.4,.25,.5,.001)`，见 `sideZe*`）：拖动
+   * （`moveSideLookAt`）只写 `.tgt`，每帧由 `Ui.update()` 走一步 `.update()`
+   * 让 `.crt` 追过去——**屏幕上的视角更新率 = 帧率**，而不是鼠标事件率；
+   * 事件断了，弹簧也把剩下的行程走完（连续收尾）。本工程原来在 `moveLook` 里
+   * **直接写当前值**，一事件一阶跃 ⇒ 一顿一顿 + 没有任何阻尼。
+   */
+  private sideLookTgt = 0;
+  /** 瞄准态注视距离的目标值（弹簧 `crt` 由 `updateSideLookSpring()` 追过去） */
+  private lookDistTgt: number = 0.38;
+  /** 侧向弹簧的速度状态 `_v`（`Ze` 与一阶指数的本质区别，见 `lookVel`） */
+  private readonly sideLookVel = { angle: 0, dist: 0 };
+  /** 侧向弹簧是否已吸附停机（`|tgt−crt| < eps` 后冻结，原版 `needsUpdate = false`） */
+  private sideLookIdle = true;
+  /**
+   * 侧向 gain 补间 `_lookAtSpd` 的当前时间（秒；`= sideGainSeconds` 表示已 `.end()`）。
+   *
+   * 原版构造即 `.end()`（gain 恒 .25）；`resetSideLookAt(!1)` 时
+   * `play((1 − |crt|/clampMax)² · duration)`——**离中心越远 gain 越低**（回中更柔），
+   * 且缓动是 `Power1.easeIn`（u²），与站立注视点那条的恒等缓动不同。
+   */
+  private sideGainT: number = FPC_TUNING.sideGainSeconds;
+  /** 侧向 gain 补间是否在跑 */
+  private sideGainRunning = false;
   /**
    * 出杆瞬间**冻结**的母球位置。
    *
@@ -973,16 +1082,27 @@ export class FirstPersonController {
   }
 
   /**
-   * 塞杆的**局部原始偏移**（米；对应原版 `Ci._locTipPoint`）。
+   * 塞杆的**局部原始偏移**（米；对应原版 `Ci._locTipPoint`）——原样交给球杆几何。
    *
-   * 与 `sideSpin` / `verticalSpin` 的区别：那两个**归一化到 −1..1** 给 `ShotParams` 用，
-   * 而**球杆的几何约束**（`view/stick.ts` → `solveStickConstraint`）要的是**米** ——
-   * 原版 `_tipMaxEscape = sqrt(max² − z²) − y` 直接吃这两个量。
+   * 与 `sideSpin` / `verticalSpin` 的区别：那两个**归一化到 −1..1** 给 `ShotParams`
+   * 与 HUD 用，而**球杆的几何约束**（`view/stick.ts` → `solveStickConstraint`）
+   * 要的是**米** —— 原版 `_tipMaxEscape = sqrt(max² − z²) − y` 直接吃这两个量。
    *
-   * 符号沿用 `stick.ts` 里那张表：`.z` 正 = 杆头偏**左** = 左塞；`.y` 正 = 杆头偏上 = 高杆。
+   * 符号是**原版局部坐标**的符号（与 `stick.ts` 那张表、与 `sim-core/stick.ts`
+   * 的 `S = cross(A, U)` 基一致）：
+   * `.z > 0` = 杆头偏**画面左** = 左塞；`.y > 0` = 杆头偏上 = 高杆。
+   *
+   * 🔴 **这里就是「Alt 右拖 ⇒ 杆头往左偏」的根因**：
+   *    之前写的是 `{ z: -this.locTip.z, ... }`。由于 `locTip.z` 的符号已经是
+   *    「左为正」，再取一次反就变成了「右为正」⇒ 传给 `stick.ts` 的方向与
+   *    玩家拖动方向**相反**，而 HUD 圆点走的是 `sideSpin`（右为正，正确的口径）
+   *    ⇒ 画面与塞位图**互相打架**。
+   *
+   *    正确做法是**一个符号都不动**地透传（原版 @3504 就是
+   *    `pi(this._locTipPoint, this._worTransform, r)` —— 局部点直接过矩阵）。
    */
   get spinTipLocal(): { z: number; y: number } {
-    return { z: -this.spinTip.side, y: this.spinTip.vertical };
+    return { z: this.locTip.z, y: this.locTip.y };
   }
 
   get currentAimYaw(): number {
@@ -1118,16 +1238,19 @@ export class FirstPersonController {
 
     if (this.state === FpcState.AIM) {
       // 原版 `Ui.moveSideLookAt(t, e)`：`_locLookAtOffset[i].to(tgt + .5 * x)`
-      this.sideLook = clamp(
-        this.sideLook + FPC_TUNING.sideLookGain * t,
+      // ——只写**目标**并解除停机态；当前值由 `updateSideLookSpring()` 每帧追过去
+      // （原版 `Ze` 弹簧走一步）。直接写当前值会让视角跟着鼠标事件率跳，一顿一顿。
+      this.sideLookTgt = clamp(
+        this.sideLookTgt + FPC_TUNING.sideLookGain * t,
         -FPC_TUNING.sideLookClamp,
         FPC_TUNING.sideLookClamp,
       );
-      this.lookDist = clamp(
-        this.lookDist + FPC_TUNING.sideLookGain * e,
+      this.lookDistTgt = clamp(
+        this.lookDistTgt + FPC_TUNING.sideLookGain * e,
         FPC_TUNING.lookDistMin,
         FPC_TUNING.lookDistMax,
       );
+      this.sideLookIdle = false;
       return;
     }
 
@@ -1189,32 +1312,36 @@ export class FirstPersonController {
    *   i > 1.5 ? e = 0 : i < 1 / 1.5 && (t = 0);
    *   this._state1.moveLocTip(8e-5 * t, 8e-5 * e) }
    * ```
-   * 调用方传的是 `(-dx, -dy)`，所以**鼠标往上拖 = 高杆**、**往右拖 = 右塞**。
+   * 调用方传的是**鼠标像素位移** `(dx, dy)`（右/下为正），所以
+   * **鼠标往上拖 = 高杆**、**往右拖 = 右塞**。
    *
    * @param dx 鼠标横向位移（像素，向右为正）
    * @param dy 鼠标纵向位移（像素，向下为正）
    */
   moveSpin(dx: number, dy: number): void {
-    // 原版 `moveStickTip(-t, -e)`：先取反
-    let side = -dx;
-    let vertical = -dy;
+    // 原版 `moveStickTip(-t, -e)`：先对**鼠标位移**取反，得到 `_locTipPoint` 的增量。
+    // 因为局部 `+Z` 在画面上指向**左**，所以「右拖 ⇒ z 变负 ⇒ 杆头往右」，
+    // 与原版 @3504 的 `pi(_locTipPoint, _worTransform, _worTipPoint)` 一致。
+    // ⚠️ 这里的 `dz` / `dy` 是**局部增量**，不是 `sideSpin`（两者横向反号）。
+    let dz = -dx;
+    let dyLocal = -dy;
 
     // 十字死区：一次只认一个方向（原版 moveLocTip 的第一段）
-    const ratio = Math.abs(vertical) < 1e-9 ? Number.POSITIVE_INFINITY : Math.abs(side / vertical);
-    if (ratio > FPC_TUNING.spinAxisRatio) vertical = 0;
-    else if (ratio < 1 / FPC_TUNING.spinAxisRatio) side = 0;
+    const ratio = Math.abs(dyLocal) < 1e-9 ? Number.POSITIVE_INFINITY : Math.abs(dz / dyLocal);
+    if (ratio > FPC_TUNING.spinAxisRatio) dyLocal = 0;
+    else if (ratio < 1 / FPC_TUNING.spinAxisRatio) dz = 0;
 
     const k = FPC_TUNING.spinSensitivity;
-    this.spinTip.side += k * side;
-    this.spinTip.vertical += k * vertical;
+    this.locTip.z += k * dz;
+    this.locTip.y += k * dyLocal;
     // 原版在 `_updateKissProps` 里对超出 `maxTipOffset` 的偏移做等比缩回圆内
     this.clampSpin();
   }
 
   /** 清塞（原版 `C`：`clearStickTip(state === STATE_AIM)`） */
   clearSpin(): void {
-    this.spinTip.side = 0;
-    this.spinTip.vertical = 0;
+    this.locTip.z = 0;
+    this.locTip.y = 0;
   }
 
   /**
@@ -1237,8 +1364,9 @@ export class FirstPersonController {
    */
   resetLook(): void {
     if (this.state === FpcState.AIM) {
-      this.sideLook = 0;
-      this.lookDist = PERSON_CONTROLLER.innerTrackRadius;
+      // 原版 `Fi.resetLookAt` → `headCtl.resetSideLookAt()`（**无参** = 缓动分支）：
+      // 只写目标、回放 gain 补间，由弹簧把当前值爬回零位（不是瞬移）。
+      this.resetSideLook(false);
       return;
     }
     const changed = this.lookTarget.x !== this.lookOrigin.x && this.lookTarget.z !== this.lookOrigin.z;
@@ -1290,8 +1418,8 @@ export class FirstPersonController {
    */
   setSpinNormalized(side: number, vertical: number): void {
     const max = this.maxTipOffset();
-    this.spinTip.side = -clamp(side, -1, 1) * max;
-    this.spinTip.vertical = clamp(vertical, -1, 1) * max;
+    this.locTip.z = -clamp(side, -1, 1) * max;
+    this.locTip.y = clamp(vertical, -1, 1) * max;
     this.clampSpin();
   }
 
@@ -1317,6 +1445,9 @@ export class FirstPersonController {
     // ⚠️ 顺序与原版 `ai.update()` 一致：补间先推进，再让 `Ze` 用**本帧的新 gain** 走一步
     this.updateLookGainTween(dt);
     this.updateLookSpring(dt);
+    // 瞄准侧向转头弹簧（原版 headCtl `Ui.update()`：先 `_lookAtSpd.update` 再两个 `Ze.update`）
+    this.updateSideGainTween(dt);
+    this.updateSideLookSpring(dt);
     this.updatePose(cueBall);
   }
 
@@ -1361,6 +1492,59 @@ export class FirstPersonController {
   private endFollowSpeedTween(): void {
     this.lookGainT = FPC_TUNING.followSpeedSeconds;
     this.lookGainRunning = false;
+  }
+
+  /**
+   * 瞄准侧向转头复位（原版 `Ui.resetSideLookAt(t)`，`1.pretty.js` @3750 逐字）：
+   * ```js
+   * resetSideLookAt(t) {
+   *   if (t) this._locLookAtOffset[0].reset(0), this._locLookAtOffset[1].reset(-this._locOrigX),
+   *          this._lookAtSpd.end();
+   *   else this._locLookAtOffset[0].to(0), this._locLookAtOffset[1].to(-this._locOrigX),
+   *        (t = 1 - Math.abs(this._locLookAtOffset[0].crt) / this._locLookAtOffset[0].clampMax,
+   *         this._lookAtSpd.play(t * t * this._lookAtSpd.duration)) }
+   * ```
+   *
+   * @param immediate `!0`：瞬移（crt=tgt、清速度、补间 end）；`!1`：只写目标，
+   *   弹簧爬回零位，同时按「离中心越远 gain 越低」回放 `_lookAtSpd`。
+   */
+  private resetSideLook(immediate: boolean): void {
+    const R = PERSON_CONTROLLER.innerTrackRadius;
+    if (immediate) {
+      this.sideLook = 0;
+      this.sideLookTgt = 0;
+      this.lookDist = R;
+      this.lookDistTgt = R;
+      this.sideLookVel.angle = 0;
+      this.sideLookVel.dist = 0;
+      this.sideLookIdle = true;
+      this.sideGainT = FPC_TUNING.sideGainSeconds;
+      this.sideGainRunning = false;
+      return;
+    }
+    this.sideLookTgt = 0;
+    this.lookDistTgt = R;
+    this.sideLookIdle = false;
+    const u = 1 - Math.abs(this.sideLook) / FPC_TUNING.sideLookClamp;
+    this.sideGainT = u * u * FPC_TUNING.sideGainSeconds;
+    this.sideGainRunning = true;
+  }
+
+  /** 推进侧向 gain 补间（原版 `_lookAtSpd.update(.016)`；缓动 `Power1.easeIn` = u²） */
+  private updateSideGainTween(dt: number): void {
+    if (!this.sideGainRunning) return;
+    this.sideGainT += dt;
+    const end = FPC_TUNING.sideGainSeconds - FPC_TUNING.tweenEpsilon;
+    if (this.sideGainT >= end) {
+      this.sideGainT = FPC_TUNING.sideGainSeconds;
+      this.sideGainRunning = false;
+    }
+  }
+
+  /** 本帧侧向弹簧的 `gain`（原版 `_locLookAtOffset[*].gain`，被 `_lookAtSpd` 改写） */
+  private get sideGain(): number {
+    const u = clamp(this.sideGainT / FPC_TUNING.sideGainSeconds, 0, 1);
+    return lerp(FPC_TUNING.sideGainFrom, FPC_TUNING.sideZeGain, u * u);
   }
 
   /**
@@ -1437,6 +1621,82 @@ export class FirstPersonController {
   }
 
   /**
+   * 瞄准态侧向转头弹簧的**每帧积分**（原版 headCtl `Ui.update()` 的 LOOKAT 分支：
+   * 先 `_lookAtSpd` 补间走一步，再两个 `Ze.update()` 各走一步）。
+   *
+   * 与站立注视点弹簧（`updateLookSpring`）同一套机制、**不同参数**（`sideZe*`，
+   * `Ze(.4,.25,.5,.001)`）：两个轴（转角 / 距离）各自独立带速度状态，
+   * `|e| < eps` 吸附停机。这就是「瞄准态拖动有阻尼感」的来源——
+   * 原版站立/瞄准两条注视通道**都有**这一层，本工程瞄准侧之前缺了。
+   */
+  private updateSideLookSpring(dt: number): void {
+    if (this.sideLookIdle) return;
+    if (!(dt > 0)) return;
+
+    if (this.lookDamper === 'exp') {
+      // A/B 回退：一阶指数（与站立 `?look=exp` 同一开关），同样以 eps 停机
+      const k = 1 - Math.exp(-dt / FPC_TUNING.lookSpringTau);
+      this.sideLook += (this.sideLookTgt - this.sideLook) * k;
+      this.lookDist += (this.lookDistTgt - this.lookDist) * k;
+      if (
+        Math.abs(this.sideLookTgt - this.sideLook) < FPC_TUNING.sideSnapEps &&
+        Math.abs(this.lookDistTgt - this.lookDist) < FPC_TUNING.sideSnapEps
+      ) {
+        this.sideLook = this.sideLookTgt;
+        this.lookDist = this.lookDistTgt;
+        this.sideLookIdle = true;
+      }
+      return;
+    }
+
+    const n = dt * 60; // 归一到「60 fps 的帧数」
+    const exact = Math.abs(n - 1) < 1e-12; // 60 fps 走原版逐字的一步（见 updateLookSpring）
+    const gain = this.sideGain; // `_lookAtSpd` 补间期间会小于稳态的 0.25
+    let settled = true;
+    for (const axis of ['angle', 'dist'] as const) {
+      const crt = axis === 'angle' ? this.sideLook : this.lookDist;
+      const tgt = axis === 'angle' ? this.sideLookTgt : this.lookDistTgt;
+      const e = tgt - crt;
+      if (Math.abs(e) < FPC_TUNING.sideSnapEps) {
+        this.sideLookVel[axis] = 0;
+        if (axis === 'angle') this.sideLook = tgt;
+        else this.lookDist = tgt;
+        continue;
+      }
+      if (exact) {
+        let v =
+          FPC_TUNING.sideZeBias * this.sideLookVel[axis] +
+          (1 - FPC_TUNING.sideZeBias) * (this.sideLookVel[axis] + e * gain);
+        v *= FPC_TUNING.sideZeDamping;
+        this.sideLookVel[axis] = v;
+        const next = crt + v;
+        if (axis === 'angle') this.sideLook = next;
+        else this.lookDist = next;
+      } else {
+        const stepped = this.zeAdvance(
+          e,
+          this.sideLookVel[axis],
+          n,
+          gain,
+          FPC_TUNING.sideZeBias,
+          FPC_TUNING.sideZeDamping,
+        );
+        if (Math.abs(stepped.e) < FPC_TUNING.sideSnapEps) {
+          this.sideLookVel[axis] = 0;
+          if (axis === 'angle') this.sideLook = tgt;
+          else this.lookDist = tgt;
+          continue;
+        }
+        this.sideLookVel[axis] = stepped.v;
+        if (axis === 'angle') this.sideLook = tgt - stepped.e;
+        else this.lookDist = tgt - stepped.e;
+      }
+      settled = false;
+    }
+    if (settled) this.sideLookIdle = true;
+  }
+
+  /**
    * 把 `Ze` 的**每帧一次**迭代推广到任意 `dt`：取状态矩阵的 `n = dt·60` 次幂。
    *
    * 用 Cayley–Hamilton，`Mⁿ = a·M + b·I`，其中（`λ1 ≠ λ2`，本参数下 `disc > 0` 恒成立）
@@ -1452,17 +1712,28 @@ export class FirstPersonController {
    * @param e 当前误差 `tgt − crt`
    * @param v 当前速度 `_v`
    * @param n 归一化帧数 `dt · 60`
-   * @param gain 本帧的 `Ze.gain`（`_followSpd` 补间期间不是稳态的 0.26）
+   * @param gain 本帧的 `Ze.gain`（补间期间不是稳态值）
+   * @param bias `Ze.bias`（站立注视点弹簧 .5；瞄准侧向弹簧 .4）
+   * @param damping `Ze.damping`（两者都是 .5）
    */
-  private zeAdvance(e: number, v: number, n: number, gain: number): { e: number; v: number } {
-    // 稳态 gain（拖动时的常驻值）用模块级预算好的特征值；只有 0.35 s 的补间期间才现算。
+  private zeAdvance(
+    e: number,
+    v: number,
+    n: number,
+    gain: number,
+    bias: number = FPC_TUNING.lookZeBias,
+    damping: number = FPC_TUNING.lookZeDamping,
+  ): { e: number; v: number } {
+    // 稳态参数（站立注视点弹簧拖动时的常驻值）用模块级预算好的特征值；
+    // 补间期间 gain 变化、或瞄准侧向弹簧（bias .4 / gain .25）才现算。
     let c = ZE_C;
     let l1 = ZE_L1;
     let l2 = ZE_L2;
-    if (gain !== ZE_GAIN) {
-      c = ZE_D * (1 - FPC_TUNING.lookZeBias) * gain;
-      const tr = 1 - c + ZE_D;
-      const sq = Math.sqrt(tr * tr - 4 * ZE_D);
+    const d = damping;
+    if (gain !== ZE_GAIN || bias !== FPC_TUNING.lookZeBias || d !== ZE_D) {
+      c = d * (1 - bias) * gain;
+      const tr = 1 - c + d;
+      const sq = Math.sqrt(tr * tr - 4 * d);
       l1 = (tr + sq) / 2;
       l2 = (tr - sq) / 2;
     }
@@ -1471,8 +1742,8 @@ export class FirstPersonController {
     const den = l1 - l2;
     const a = (l1n - l2n) / den;
     const b = (l1 * l2n - l2 * l1n) / den;
-    const me = (1 - c) * e - ZE_D * v; // M 第一行
-    const mv = c * e + ZE_D * v; // M 第二行
+    const me = (1 - c) * e - d * v; // M 第一行
+    const mv = c * e + d * v; // M 第二行
     return { e: a * me + b * e, v: a * mv + b * v };
   }
 
@@ -1956,10 +2227,20 @@ export class FirstPersonController {
       lookCurrentZ: this.lookCurrent.z,
       /** 注视点高度 */
       lookTargetY: this.lookAtHeight(),
-      /** 瞄准态侧向转头 */
+      /** 瞄准态侧向转头（弹簧当前值 `.crt`） */
       sideLook: this.sideLook,
-      /** 瞄准态眼睛到注视点距离 */
+      /** 瞄准态眼睛到注视点距离（弹簧当前值 `.crt`） */
       lookDist: this.lookDist,
+      /** 瞄准态侧向转头**目标**（`.tgt`；拖动只写目标，当前值每帧追） */
+      sideLookTgt: this.sideLookTgt,
+      /** 瞄准态注视距离目标 */
+      lookDistTgt: this.lookDistTgt,
+      /** 侧向弹簧是否已吸附停机（1 = `needsUpdate === false`） */
+      sideLookIdle: this.sideLookIdle ? 1 : 0,
+      /** 本帧侧向弹簧的 `gain`（受 `_lookAtSpd` 补间影响，稳态 0.25） */
+      sideGain: this.sideGain,
+      /** `_lookAtSpd` 补间的当前时间（秒，0..0.5） */
+      sideGainT: this.sideGainT,
       /** 当前球半径 */
       cueRadius: this.lastCueRadius,
       /** 注视点阻尼速度状态 x（原版 `Ze._v`） */
@@ -2110,9 +2391,9 @@ export class FirstPersonController {
       this.setLookTarget(cueBall.x, cueBall.z);
       if (changed) this.playFollowSpeedTween();
     }
-    // `gotoState1` 会 `resetSideLookAt()`：侧向转头归零、距离回到 innerTrackRadius
-    this.sideLook = 0;
-    this.lookDist = PERSON_CONTROLLER.innerTrackRadius;
+    // `gotoState1(t)`：`t ? (lookTo(!0), resetSideLookAt(!0)) : (lookTo(!1), resetSideLookAt(!1))`
+    // ——immediate 同样透传给侧向转头复位。
+    this.resetSideLook(immediate);
   }
 
   /**
@@ -2162,32 +2443,15 @@ export class FirstPersonController {
   // ------------------------------------------------------------ 内部
 
   /**
-   * 把塞杆偏移归一化成 −1..1。
+   * 把塞杆偏移归一化成 −1..1（`side` 正 = **右**塞、`vertical` 正 = **高杆**）。
    *
-   * ## 两个方向的符号（已用两条独立路径交叉验证）
-   *
-   * 1. **纵向**：`locTip.y > 0` = 杆头打在球心**上方** = 高杆/跟进。
-   *    `sim-core/shot.ts` 里 `verticalSpin > 0` 也把杆头速度往 `_up` 偏，
-   *    `_up = dir × right` 对 `dir = +X`、`right = −Z` 得 `+Y`（世界向上）。
-   *    两者同向 → `verticalSpin = +locTip.y / maxTipOffset`。
-   *
-   * 2. **横向**：原版球杆变换里局部 `+Z` 的世界像是 `(−sin, 0, cos)`
-   *    （`Ci._updateKissProps` 的 `t[8..10]`）；`angleH = 0`（瞄 +X）时它是 `+Z`。
-   *    Babylon 是左手系，`up = +Y`、`forward = +X` 时观察者的**右**方是 `−Z`
-   *    （`Vector3.Cross(up, forward)`），所以局部 `+Z` 是观察者的**左**方。
-   *    `locTip.z > 0` = 杆头偏向左侧 = **左塞**，而 `sim-core` 的
-   *    `sideSpin > 0` 是**右塞** → `sideSpin = −locTip.z / maxTipOffset`。
-   *
-   * 鼠标方向因此是直觉的：**往上拖 = 高杆，往右拖 = 右塞**。
+   * 换算只有一处：`spinOffsetFromLocal()`（模块级导出，HUD 与测试也用它）。
+   * 这里不再自己写一遍除法与符号 —— 「画面 / HUD / `ShotParams` 三处各写一份」
+   * 正是这次左右颠倒 bug 的温床。
    */
   private normalizedSpin(): { side: number; vertical: number } {
-    const max = this.maxTipOffset();
-    if (max <= 0) return { side: 0, vertical: 0 };
-    // ⚠️ `-0` 归一：`-this.spinTip.side / max` 在 side 为 0 时得到 `-0`，
-    //    它会一路传到 `ShotParams` 与 HUD（显示成 "-0.0"）。这里统一成 `0`。
-    const side = clamp(-this.spinTip.side / max, -1, 1);
-    const vertical = clamp(this.spinTip.vertical / max, -1, 1);
-    return { side: side === 0 ? 0 : side, vertical: vertical === 0 ? 0 : vertical };
+    const off = spinOffsetFromLocal(this.locTip.z, this.locTip.y, this.maxTipOffset());
+    return { side: off.x, vertical: off.y };
   }
 
   /**
@@ -2219,13 +2483,13 @@ export class FirstPersonController {
   private clampSpin(): void {
     const max = this.maxTipOffset();
     if (max <= 0) return;
-    const z = this.spinTip.side;
-    const y = this.spinTip.vertical;
+    const z = this.locTip.z;
+    const y = this.locTip.y;
     const d2 = z * z + y * y;
     if (d2 <= max * max) return;
     const a = Math.atan2(y, z);
-    this.spinTip.side = max * Math.cos(a);
-    this.spinTip.vertical = max * Math.sin(a);
+    this.locTip.z = max * Math.cos(a);
+    this.locTip.y = max * Math.sin(a);
   }
 
   /** 记下球半径（`clampSpin` 与归一化都要用） */

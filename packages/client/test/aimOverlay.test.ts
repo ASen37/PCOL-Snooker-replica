@@ -354,10 +354,11 @@ describe('5 段状态机（原版 syncPrediction 的四个分支）', () => {
     }
   });
 
-  it('④ 母球几乎贴着目标球（行程 ≤ 2R）：第 [0] 段关掉，方向改用 impactV1', () => {
+  it('④ 母球几乎贴着目标球（行程 ≤ 2R）且**当场停死**：第 [0] 段关掉，方向改用 impactV1', () => {
     const p = prediction({
       p0: { x: 0, y: R, z: 0 },
       p1: { x: 0.01, y: R, z: 0 }, // 0.01 < 2R
+      cue: { x: 0.0104, y: R, z: 0 }, // |cue − p0| = 10.4 mm ≤ R ⇒ 母球基本没动
       impactV1: { x: 0, y: 0, z: -1 },
       p2: { x: 0.0625, y: R, z: 0 },
     });
@@ -365,6 +366,26 @@ describe('5 段状态机（原版 syncPrediction 的四个分支）', () => {
     expect(segs[0].visible).toBe(false);
     expect(segs[0].alpha).toBe(0);
     expect([segs[0].dirX, segs[0].dirZ]).toEqual([0, -1]);
+  });
+
+  /**
+   * 🔴 2026-11 修（主人报「某些角度母球的行进路线会消失」）：
+   * `p1` 是退化样本（`|p1−p0| ≤ 2R`，母球起手就贴着第一颗球）**但母球真的会走**时，
+   * 第 [0] 段改用母球的实际净位移 `cue − p0` 来画（原版在这种位形下是直接压掉的，
+   * 实测原版 `|p1−p0| = 0.0 mm` / 母球净行程 1601 mm，见 `aimOverlay.ts` 的注释）。
+   */
+  it('④′ 母球几乎贴着目标球但**真的会走**：第 [0] 段按实际净位移画出', () => {
+    const p = prediction({
+      p0: { x: 0, y: R, z: 0 },
+      p1: { x: 0.011, y: R, z: 0 }, // 11 mm ≤ 2R（退化样本）
+      cue: { x: 0, y: R, z: 0.4 }, // 母球净行程 400 mm
+      impactV1: { x: 1, y: 0, z: 0 },
+    });
+    const segs = computeAimSegments(p, true, METRICS);
+    expect(segs[0].visible).toBe(true);
+    expect(segs[0].alpha).toBe(1);
+    expect([segs[0].dirX, segs[0].dirZ]).toEqual([0, 1]); // 沿实际位移，而不是 impactV1
+    expect(segs[0].distance).toBeCloseTo(0.4 - R, 12);
   });
 
   it('第 [4] 段长度不足 spacing 时关掉（原版 `a <= u.spacing`）', () => {

@@ -36,13 +36,19 @@ import {
   PLAY_AREA,
   STICK_SPECS,
   type CollisionMeshJson,
+  type PredictionCtx,
   type ShotParams,
 } from '@pcol/sim-core';
 import { COLLISION_MESH_URL, hdrUrl, MAIN_SCENE_URL } from '../assets/manifest.js';
 import { BABYLON, createEngine, vec3, type BabylonNS } from '../engine/babylon.js';
 import { PcolLightProbeManager } from '../engine/index.js';
 import { loadScene, splitSceneUrl } from '../engine/sceneLoader.js';
-import { aimLineRamp, createAimOverlay, type AimOverlay } from './aimOverlay.js';
+import {
+  aimLineRamp,
+  createAimOverlay,
+  type AimOverlay,
+  type AimSegmentFrame,
+} from './aimOverlay.js';
 import { createBalls, type BallMeshSet } from './balls.js';
 import { createBallShadows, type BallShadowSet } from './ballShadows.js';
 import {
@@ -122,10 +128,31 @@ export function describeBallOn(mask: number): string {
   return ballNameZh(numbers[0] ?? 0);
 }
 
+/**
+ * 「这一帧准星到底是用什么画的」的**只读快照**（`view/debugHud.ts` 用）。
+ *
+ * ⚠️ 存在的理由（**为什么不重算预测**）：`tickAim()` 只在「瞄准参数指纹变了」
+ * 时才重跑预测（原版 `nPhysicsChanged`），而指纹是**降精度**的
+ * （`aimYaw` 5 位、`aimPitch`/`power` 4 位、塞 3 位）。
+ * 所以「当前 `fpc.shotParams()`」与「画在屏幕上的那一次预测」**可能不是同一次**。
+ * 调试面板要能逐位复现屏幕上的那一帧，就必须拿到**画线用的那一份**，不能重算。
+ *
+ * 这里给出的 4 个量全是**读取**：不改任何状态、不改任何渲染行为。
+ */
+export interface AimDebugSnapshot {
+  /** 画当前这一帧准星用的那一次预测（离开瞄准态 / 未就绪时是 `null`） */
+  readonly prediction: PredictionCtx | null;
+  /** 那一次用的合法性（第 [3] 段配色） */
+  readonly targetIsLegal: boolean;
+  /** 准星当前**真的在用**的 5 段（`AimOverlay.segments`；不可见时是 `null`） */
+  readonly segments: readonly AimSegmentFrame[] | null;
+  /** 整条准星的 alpha 乘子（原版 `_onStickRendered` 的 `gunsight.alpha / 0.6`） */
+  readonly globalAlpha: number;
+}
+
 export interface GViewOptions {
   canvas: HTMLCanvasElement;
 }
-
 export interface LaunchOptions {
   /** 进度回调（0..1），用于页面上的加载提示 */
   onProgress?: (ratio: number) => void;
@@ -200,6 +227,16 @@ export class GView {
    * 才重跑 70 步预测**，否则每帧白烧一次 CPU。
    */
   private lastAimKey = '';
+
+  /**
+   * 上一次画准星用的预测与合法性（**只读留档**，供 `view/debugHud.ts` 逐位复现）。
+   *
+   * ⚠️ 必须存「画线用的那一份」而不是让调试面板重算：`lastAimKey` 是**降精度**指纹
+   * （见 `AimDebugSnapshot` 的说明），参数微变时屏幕上是旧预测、重算却得到新的
+   * ⇒ 面板会**报出一个屏幕上并不存在的帧**。存这一份的成本是每帧一次赋值。
+   */
+  private lastPrediction: PredictionCtx | null = null;
+  private lastAimLegal = true;
 
   /**
    * 光照探针管理器（球与球杆的 IBL 光源，**必须先于这些材质创建**）。
@@ -770,6 +807,8 @@ export class GView {
     if (!showAim) {
       this.aimOverlay?.setVisible(false);
       this.lastAimKey = '';
+      // 准星不在画 ⇒ 调试面板不该再报上一帧的预测（见 `aimDebug`）
+      this.lastPrediction = null;
       return;
     }
 
@@ -813,8 +852,12 @@ export class GView {
     if (key !== this.lastAimKey) {
       this.lastAimKey = key;
       const prediction = match.predict(params);
+      const legal = this.isAimTargetLegal(prediction?.targetNumber ?? -1);
+      // 留档「这一帧画的是什么」（只读；调试面板靠它逐位复现，见 `aimDebug`）
+      this.lastPrediction = prediction;
+      this.lastAimLegal = legal;
       this.aimOverlay?.setVisible(true);
-      this.aimOverlay?.update(prediction, this.isAimTargetLegal(prediction?.targetNumber ?? -1));
+      this.aimOverlay?.update(prediction, legal);
     }
   }
 
@@ -824,6 +867,20 @@ export class GView {
     const mask = this.match.ballOnMask;
     if (mask === COLOUR_ALL) return targetNumber >= 2 && targetNumber <= 7;
     return (mask & (1 << targetNumber)) !== 0;
+  }
+
+  /**
+   * 「这一帧准星是用什么画的」只读快照（**调试面板用**，见 `AimDebugSnapshot`）。
+   *
+   * 纯读取：不推进状态、不改渲染、不算预测。`view/debugHud.ts` 以 10 Hz 调它。
+   */
+  get aimDebug(): AimDebugSnapshot {
+    return {
+      prediction: this.lastPrediction,
+      targetIsLegal: this.lastAimLegal,
+      segments: this.aimOverlay?.segments ?? null,
+      globalAlpha: this.aimOverlay?.globalAlpha ?? 0,
+    };
   }
 
   // ------------------------------------------------------------ 出杆

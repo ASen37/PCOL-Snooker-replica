@@ -980,3 +980,122 @@ describe('绕桌轨道（A/D）松手后的停止行为对齐原版 `Ke(15, .001
     for (let i = 1; i < tail.length; i++) expect(tail[i]).toBe(tail[0]);
   });
 });
+
+// ---------------------------------------------------------------------------
+
+/**
+ * 2026-11 第五轮：**瞄准态侧向转头弹簧**（主人报「俯身瞄准时拖动转视角一顿一顿、
+ * 没有站立时的阻尼感」）。
+ *
+ * 原版（`1.pretty.js` @3724 / @3747 / @3750）：
+ * ```js
+ * this._locLookAtOffset = [new Ze(.4, .25, .5, .001), new Ze(.4, .25, .5, .001)];
+ * this._lookAtSpd = new j(t => { e[0].gain = t.gain, e[1].gain = t.gain })
+ *   .reset({ gain: .01 }, { gain: .25 }, q.Power1.easeIn, .5).end();
+ * moveSideLookAt(t, e) { e[0].to(e[0].tgt + .5 * t), e[1].to(e[1].tgt + .5 * e) }
+ * resetSideLookAt(t) { t ? (e[0].reset(0), e[1].reset(-this._locOrigX), this._lookAtSpd.end())
+ *                        : (e[0].to(0), e[1].to(-this._locOrigX),
+ *                           this._lookAtSpd.play((1 - |e[0].crt| / clampMax) ** 2 * .5)) }
+ * ```
+ * 即：拖动只写 `Ze.tgt`，每帧走一步 `Ze.update()` 让 `crt` 追——**屏幕视角更新率 =
+ * 帧率**，与站立注视点同一套「丝滑」机制。本工程改前在 `moveLook` 里直接写当前值
+ * （一事件一阶跃 ⇒ 顿挫 + 无阻尼）。
+ */
+describe('瞄准态侧向转头弹簧（Ze(.4,.25,.5,.001) + `_lookAtSpd` 补间）', () => {
+  const DX = 200;
+  /** 拖动 dx 像素后 `.tgt` 的增量：`.5 * (.0025 * dx)`（原版 `moveSideLookAt` 的 .5 增益） */
+  const TGT = FPC_TUNING.sideLookGain * (FPC_TUNING.lookSensitivity * DX); // 0.25
+
+  function freshAim(immediate = true): FirstPersonController {
+    const fpc = new FirstPersonController(TABLE_CENTER);
+    fpc.update(0, CUE);
+    fpc.setLocalState(FpcState.AIM, immediate, CUE);
+    return fpc;
+  }
+
+  it('拖动**只写目标**：事件到达那一帧 `crt` 一个 bit 都不动', () => {
+    const fpc = freshAim();
+    expect(fpc.cameraDebug().sideLook).toBe(0);
+    fpc.moveLook(DX, 0);
+    expect(fpc.cameraDebug().sideLookTgt).toBeCloseTo(TGT, 12);
+    expect(fpc.cameraDebug().sideLook).toBe(0); // ← 改前这里会直接跳到 0.25
+    expect(fpc.cameraDebug().sideLookIdle).toBe(0); // 解除停机态
+  });
+
+  it('下一帧（1/60）`crt` 走 `Ze` 第一步：v = damping·(1−bias)·e₀·gain = 0.01875', () => {
+    const fpc = freshAim();
+    fpc.moveLook(DX, 0);
+    fpc.update(1 / 60, CUE);
+    // 稳态 gain = 0.25（补间已 end）；第一步 v = .5·.6·(0.25·0.25) = 0.01875
+    const e0 = TGT;
+    const v1 = FPC_TUNING.sideZeDamping * (1 - FPC_TUNING.sideZeBias) * e0 * FPC_TUNING.sideZeGain;
+    expect(fpc.cameraDebug().sideLook).toBeCloseTo(v1, 12);
+    expect(v1).toBeCloseTo(0.01875, 12);
+    // 速度状态确实存下来了（第二帧不再是第一步公式）
+    fpc.update(1 / 60, CUE);
+    expect(fpc.cameraDebug().sideLook).not.toBeCloseTo(2 * v1, 12);
+  });
+
+  it('连续帧收敛、`|e| < 1e-3` 吸附停机（「能停下来」且尾部一个 bit 不动）', () => {
+    const fpc = freshAim();
+    fpc.moveLook(DX, 0);
+    for (let i = 0; i < 60; i++) fpc.update(1 / 60, CUE);
+    expect(fpc.cameraDebug().sideLookIdle).toBe(1);
+    expect(fpc.cameraDebug().sideLook).toBeCloseTo(fpc.cameraDebug().sideLookTgt, 12);
+    const frozen = fpc.cameraDebug().sideLook;
+    for (let i = 0; i < 30; i++) fpc.update(1 / 60, CUE);
+    expect(fpc.cameraDebug().sideLook).toBe(frozen);
+  });
+
+  it('`R` 复位走缓动分支：只写目标 + 按「离中心越远 gain 越低」回放 `_lookAtSpd`', () => {
+    const fpc = freshAim();
+    fpc.moveLook(DX, 0);
+    for (let i = 0; i < 60; i++) fpc.update(1 / 60, CUE); // 收敛到 0.25
+    fpc.resetLook();
+    const dbg = fpc.cameraDebug();
+    expect(dbg.sideLookTgt).toBe(0);
+    expect(dbg.sideLook).toBeCloseTo(TGT, 12); // crt 还在原地，由弹簧爬回去
+    // play((1 − |crt|/clampMax)² · 0.5)：crt=0.25 ⇒ u ≈ 0.8863 ⇒ t ≈ 0.3927
+    const u = 1 - TGT / FPC_TUNING.sideLookClamp;
+    expect(dbg.sideGainT).toBeCloseTo(u * u * FPC_TUNING.sideGainSeconds, 12);
+    // 回中过程单调且最终吸附到 0
+    let prev = dbg.sideLook;
+    for (let i = 0; i < 60; i++) {
+      fpc.update(1 / 60, CUE);
+      const now = fpc.cameraDebug().sideLook;
+      expect(now).toBeLessThanOrEqual(prev + 1e-12);
+      prev = now;
+    }
+    expect(fpc.cameraDebug().sideLookIdle).toBe(1);
+    expect(fpc.cameraDebug().sideLook).toBe(0);
+  });
+
+  it('`gotoState1(true)`（immediate 进瞄准）：瞬移 crt=tgt + `end()` 补间', () => {
+    const fpc = freshAim();
+    fpc.moveLook(DX, 0);
+    for (let i = 0; i < 10; i++) fpc.update(1 / 60, CUE); // 停在半路
+    expect(fpc.cameraDebug().sideLook).toBeGreaterThan(0);
+    fpc.setLocalState(FpcState.STAND, true, CUE);
+    fpc.setLocalState(FpcState.AIM, true, CUE);
+    const dbg = fpc.cameraDebug();
+    expect(dbg.sideLook).toBe(0);
+    expect(dbg.sideLookTgt).toBe(0);
+    expect(dbg.lookDist).toBeCloseTo(PERSON_CONTROLLER.innerTrackRadius, 12);
+    expect(dbg.sideGainT).toBe(FPC_TUNING.sideGainSeconds); // end()
+    expect(dbg.sideLookIdle).toBe(1);
+  });
+
+  it('帧率无关：同样 0.5 s 墙钟时间，30/60/144 Hz 的 `crt` 一致（gain 恒定时分数幂精确）', () => {
+    const run = (hz: number): number => {
+      const f = freshAim();
+      f.moveLook(DX, 0);
+      for (let i = 0; i < Math.round(0.5 * hz); i++) f.update(1 / hz, CUE);
+      return f.cameraDebug().sideLook;
+    };
+    const a = run(30);
+    const b = run(60);
+    const c = run(144);
+    expect(b).toBeCloseTo(a, 9);
+    expect(c).toBeCloseTo(b, 9);
+  });
+});

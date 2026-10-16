@@ -177,8 +177,12 @@ export interface StickPose {
    *
    * | 字段 | 含义 | 来源 |
    * |---|---|---|
-   * | `.z` | 横向：`+` = 杆头偏**左** = 左塞 | `fpc.spinTip.side`（`side` 正 = 右塞） |
-   * | `.y` | 纵向：`+` = 杆头偏上 = 高杆 | `fpc.spinTip.vertical` |
+   * | `.z` | 横向：`+` = 杆头偏**左** = 左塞 | `fpc.spinTipLocal.z`（**原样透传** `fpc` 的 `locTip.z`） |
+   * | `.y` | 纵向：`+` = 杆头偏上 = 高杆 | `fpc.spinTipLocal.y` |
+   *
+   * ⚠️ 这里的 `.z` **不是** `fpc.sideSpin`：`sideSpin > 0` 是**右**塞，
+   *    而 `.z > 0` 是**左**塞，两者**反号**（换算在 `fpc.spinOffsetFromLocal()`）。
+   *    曾经把这两个量当成同一个符号 ⇒ 画面加塞左右颠倒（见 `fpc.spinTipLocal`）。
    *
    * ⚠️ 省略 / `null` = 不加塞。
    */

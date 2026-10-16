@@ -23,7 +23,8 @@
  * ⚠️ 输入层必须在 `launch()` **之后**装：它要拿 `GView` 里的 FPC 实例与本地物理世界。
  */
 import { GView } from './view/gview.js';
-import { GameHud } from './view/hud.js';
+import { GameHud, type HudState } from './view/hud.js';
+import { createDebugHud, type DebugCamera, type DebugHudHandle } from './view/debugHud.js';
 import { installFpcInput, type FpcInputHandle } from './view/fpcInput.js';
 import { createPlaceBallView, type PlaceBallHandle } from './view/placeBallView.js';
 import { NetClient } from './net/connection.js';
@@ -112,6 +113,16 @@ async function main(): Promise<void> {
   let input: FpcInputHandle | null = null;
   /** 母球摆位交互层（`P` / `Shift+P`；见 view/placeBallView.ts） */
   let placeBall: PlaceBallHandle | null = null;
+  /**
+   * 🔧 量化调试面板（**独立模块 / 独立挂载点**，见 `view/debugHud.ts` 文件头）。
+   *
+   * ⚠️ 它**默认关闭**：关闭时连容器都不建，`frame()` 第一行就返回 ⇒
+   *    现有 UI 与渲染**一个像素、一次计算**都不受影响。
+   *    开关：URL `?debug=1` / `#debug`，或热键 `` ` `` / `F9`。
+   */
+  let debugHud: DebugHudHandle | null = null;
+  /** 最近一帧的 HUD 状态（调试面板采样时要读；只在采样点用，不是每帧重算） */
+  let latestHudState: HudState | null = null;
   try {
     await view.launch({
       onProgress: setProgress,
@@ -123,8 +134,14 @@ async function main(): Promise<void> {
        *    这一行是空操作（闭包读的是外层 `let`）。
        */
       onFrame: (state) => {
+        latestHudState = state;
         hud.update({ ...state, placing: placeBall?.active ?? false });
         placeBall?.update();
+        /*
+         * 调试面板：**每帧只做一次开关判断**（关闭时立刻返回，不取值、不格式化）。
+         * 真正的采样由它自己节流到 10 Hz，见 `view/debugHud.ts` 文件头 §四。
+         */
+        debugHud?.frame(performance.now());
       },
     });
     hideBoot();
@@ -174,6 +191,45 @@ async function main(): Promise<void> {
       console.warn('[pcol] FPC 未就绪，输入层未安装');
     }
 
+    /*
+     * ---- 第三步：量化调试面板（**独立装配点**，见 `view/debugHud.ts`）----
+     *
+     * 三条纪律（主人要求的「解耦 + 可控」）：
+     * 1. 它**只读** `view` / `fpc` / `match` 的公开只读接口，不写任何游戏状态；
+     * 2. 取数逻辑包在 `sources` 回调里 —— **关闭时这个回调一次都不会被调**；
+     * 3. 挂载点是自建的 `#debug-panel`（`document.body` 下），与 `#hud` 无关。
+     *
+     * 默认关闭：跑起来页面上什么都没有；`?debug=1` 或按 `` ` `` / `F9` 才出现。
+     */
+    const readDebugCamera = (): DebugCamera => {
+      const cameraFpc = view.firstPersonController;
+      if (view.cameraMode === 'fpc' && cameraFpc) {
+        // FPC 模式下 `pose` 才是 ground truth（相机的注视点由我们每帧写进去）
+        return { mode: 'fpc', eye: cameraFpc.pose.eye, lookAt: cameraFpc.pose.lookAt };
+      }
+      const cam = view.activeCamera;
+      const target =
+        (cam as unknown as { target?: { x: number; y: number; z: number } } | null)?.target ?? null;
+      return { mode: view.cameraMode, eye: cam?.position ?? null, lookAt: target };
+    };
+
+    debugHud = createDebugHud({
+      sources: () => {
+        const aim = view.aimDebug;
+        return {
+          hud: latestHudState,
+          fpc: view.firstPersonController,
+          match: view.localMatch,
+          camera: readDebugCamera(),
+          stickPosePitch: view.stickHandle?.posePitch ?? null,
+          prediction: aim.prediction,
+          aimTargetIsLegal: aim.targetIsLegal,
+          aimSegments: aim.segments,
+          crosshairAlpha: aim.globalAlpha,
+        };
+      },
+    });
+
     // ---- 一杆结束：把判罚结果写到 HUD ----
     view.setMessage('按 W 蹲下瞄准，滚轮调力度，空格出杆；P 摆母球（Shift+P 摆任意球）', 'info');
   } catch (err) {
@@ -217,6 +273,8 @@ async function main(): Promise<void> {
       view,
       hud,
       input,
+      /** 🔧 量化调试面板句柄（`?debug=1` 或 `` ` `` / `F9` 开关；见 `view/debugHud.ts`） */
+      debugHud,
       /** 探针用：等价于在页面上按键/滚轮，但不受事件时序影响 */
       api: {
         /** 直接设置力度（0..1） */
@@ -366,6 +424,20 @@ async function main(): Promise<void> {
         setInHandLevel: (level: 0 | 1 | 2) => view.localMatch?.setInHandLevel(level),
         /** HUD 状态 */
         hudState: () => view.hudState(),
+        /**
+         * 🔧 调试面板状态（探针用；等价于按 `` ` `` / `F9` 或加 `?debug=1`）。
+         *
+         * `on` 省略 = 只读；给了就设成该状态。返回当前开关与最近一次报告文本。
+         */
+        debugPanel: (on?: boolean) => {
+          if (!debugHud) return null;
+          if (on !== undefined) debugHud.setEnabled(on);
+          return {
+            enabled: debugHud.enabled,
+            panelId: '#debug-panel',
+            text: debugHud.reportText(),
+          };
+        },
         /**
          * FPC 相机子系统的内部状态（只读）。
          *

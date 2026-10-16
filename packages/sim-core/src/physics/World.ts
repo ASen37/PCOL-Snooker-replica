@@ -955,9 +955,32 @@ export class World {
   /**
    * 预测器的求解回调：捕获母球的**首次非台面接触**并中断求解。
    *
-   * 来源：docs/06 §5.5 `predictorCallback`，并补了一处原版没有的防护：
-   * 原版直接假设「`idi` 不是母球那就是 `bj`」，遇到与母球无关的接触会误解。
-   * 这里先判断接触是否真的涉及母球。
+   * 来源：docs/06 §5.5 `predictorCallback`，逐字对照 `1.pretty.js` @9444：
+   * ```js
+   * function(t) {
+   *   let e, i, s = this.predictionCtx;
+   *   if (s.impactOccured || t.bj.ground) return !1;      // 只跳过台面
+   *   t.idi === s._b1.uid ? (e = t.bi, i = t.bj) : (e = t.bj, i = t.bi),
+   *   this.meshBody = this.simplifiedMeshBody,            // 撞后只留 ground 切片
+   *   s.onImpact(t.isSS ? i : null);
+   *   …停用其余球…
+   *   return !0
+   * }
+   * ```
+   *
+   * 🔴 2026-11（主人报「瞄顶袋微转杆角 ⇒ 轨迹摇摆」）：**回退**上一轮「袋口区域接触
+   * 不记撞击」的改动——袋口颚/袋道/袋底接触**照原版记为撞击**（p1 = 首次接触点）。
+   * 上一版的 seg[0] 终点是球的**最终位置**，在「进袋 vs 擦颚弹回」边界上随杆角
+   * 跳变（摇摆的根因）；恢复 p1 后终点连续。
+   *
+   * 原版「撞后不画假反射线」的两块拼图本工程早已就位：`onImpact` 把掩码收窄成
+   * **只碰台面**（等价原版 `meshBody = ground 切片`），求解顺序也是
+   * 先 `solveContact` 再回调（颚衬垫的反弹照常被解算，球被导向袋内）。
+   * 剩下的一块——网格对称导致的「弹回台面」显式压掉——在
+   * `PredictionCtx.onPredictionEnd` 的 `pocketEntry` 分支做。
+   *
+   * 另补了一处原版没有的防护：原版直接假设「`idi` 不是母球那就是 `bj`」，
+   * 遇到与母球无关的接触会误解；这里先判断接触是否真的涉及母球。
    */
   private makePredictorCallback(cueBall: BallBody, ctx: PredictionCtx): SolveCallback {
     return (contact: Contact): boolean => {
@@ -970,13 +993,12 @@ export class World {
       const other = contact.idi === cueBall.uid ? contact.bj : contact.bi;
       if (!contact.isSS && (other as Partial<PolyBody>).ground) return false;
 
-      // 袋口区域接触不算「撞击」：pocket（袋口颚）、tunnel（袋道）、end（袋底）
-      // 同属进球通道——球正在进袋，不存在「撞后路线」。记 p1 会让瞄准 overlay
-      // 从袋口朝台面画出假的反射线（V 形轨迹）。原版不显形是靠 lowestBoundY 0.6033
-      // + 袋道网格横向漂移 + 遮罩裁剪三个偶然因素叠加，非显式过滤。
+      // 袋口区域（颚/袋道/袋底）接触照常记为撞击，但打上 `pocketEntry` 标记——
+      // `onPredictionEnd` 据此压掉「撞后路线」（本工程网格对称，不压会画出假反射线；
+      // 原版靠袋道网格不对称 + 遮罩裁剪隐掉，见 PredictionCtx.pocketEntry 的注释）。
       if (!contact.isSS &&
           ((other as Partial<PolyBody>).pocket || (other as Partial<PolyBody>).tunnel || (other as Partial<PolyBody>).end)) {
-        return false;
+        ctx.pocketEntry = true;
       }
 
       ctx.onImpact(contact.isSS ? (other as BallBody) : null);

@@ -63,7 +63,7 @@
  * `reverse/page/*` 里**一次都没有被引用**（已用全串搜索确认），是未被使用的遗留资源。
  */
 
-import { FpcState, type FpcStateValue } from './fpc.js';
+import { FPC_TUNING, FpcState, type FpcStateValue } from './fpc.js';
 import type { MatchPhaseValue } from './localMatch.js';
 
 /** HUD 每帧要显示的全部状态 */
@@ -124,6 +124,48 @@ export interface HudState {
   readonly message: string | null;
   /** 提示的语气 */
   readonly messageKind: 'info' | 'warn' | 'error';
+}
+
+/**
+ * `.spin-pad` **内容区**的内切圆半径（px）。
+ *
+ * `hud.css` 是 `.spin-pad { width: 24px; height: 24px; border: 1px solid … }`，
+ * 而 `index.html` 有全局 `* { box-sizing: border-box }`（@21）
+ * ⇒ 24px 是**含边框**的外框，内容区只有 24 − 2×1 = **22×22**；
+ * 绝对定位的 `.spin-dot` 的包含块正是这个 22×22 的 padding box
+ * ⇒ **圆心在 (11, 11)**、内切圆半径 11。
+ *
+ * ⚠️ 旧实现写死 `8 + spin*7`：圆心偏了 3px（**不加塞时点也不在圆心**），
+ *    半径系数也把 0.6 的比例拍成了 7。
+ */
+const SPIN_PAD_RADIUS = 11;
+
+/**
+ * 塞位图圆点的**唯一**映射：归一化塞位 → `.spin-dot` 的 `left` / `top`（px）。
+ *
+ * 输入口径与 `fpc.spinOffsetFromLocal()` / `ShotParams` **完全一致**：
+ * `x > 0` = 右塞 = 画面右侧，`y > 0` = 高杆 = 画面**上**方
+ * ⇒ 圆点与画面杆头**同源同向**，不可能再各偏一边。
+ *
+ * ## 为什么满塞落在半径的 0.6 处，而不是圆周上
+ *
+ * 这个圆盘画的是**整颗母球**（内切圆 = 球半径 `R`），而画面上杆头能偏离球心的
+ * 上限是 `maxTipOffset = 0.6·R`（原版 `_cachedProps.maxTipOffset`，见
+ * `fpc.ts` 的 `maxTipOffset()`）⇒ 满塞（`|spin| = 1`）对应圆盘半径的 `0.6`。
+ * 比例直接取 `FPC_TUNING.spinMaxOffsetFactor`，不留第二处硬编码
+ * —— 「两处各写一份」正是旧圆点跑偏的温床。
+ *
+ * `.spin-dot` 自带 `margin: -2.5px 0 0 -2.5px` ⇒ `left` / `top` 即点的**中心**。
+ */
+export function spinDotOffset(spin: {
+  readonly x: number;
+  readonly y: number;
+}): { readonly left: number; readonly top: number } {
+  const r = SPIN_PAD_RADIUS * FPC_TUNING.spinMaxOffsetFactor;
+  return {
+    left: SPIN_PAD_RADIUS + spin.x * r,
+    top: SPIN_PAD_RADIUS - spin.y * r,
+  };
 }
 
 /** 提示条的两种分组（对应原版 CSS 的 `.stand-group` / `.aim-group`） */
@@ -396,11 +438,16 @@ export class GameHud {
     this.powerFill.style.width = `${pct}%`;
     this.powerText.textContent = `${pct}%`;
 
-    // ---- 杆法：把点画在小圆盘里（右 = +x，上 = 高杆） ----
-    const px = 8 + state.sideSpin * 7;
-    const py = 8 - state.verticalSpin * 7;
-    this.spinDot.style.left = `${px}px`;
-    this.spinDot.style.top = `${py}px`;
+    /*
+     * ---- 杆法（塞位图）----
+     *
+     * 🔴 圆点位置由 `spinDotOffset()` 统一算：它的输入口径与 `fpc.sideSpin` /
+     *    `fpc.spinTipLocal` / `ShotParams` 同源（右 = +x、上 = +y），
+     *    几何常量也在那里说明（圆心 12、半径比例 0.6）。
+     */
+    const dot = spinDotOffset({ x: state.sideSpin, y: state.verticalSpin });
+    this.spinDot.style.left = `${dot.left}px`;
+    this.spinDot.style.top = `${dot.top}px`;
     this.spinPad.classList.toggle('active', state.sideSpin !== 0 || state.verticalSpin !== 0);
 
     // ---- 计分 ----
