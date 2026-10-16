@@ -126,16 +126,20 @@ describe('中袋直推：只记进 potted', () => {
     expect(nearestPocketDistance(cue.position.x, cue.position.z)).toBeCloseTo(0.0276, 3);
   });
 
-  it('角袋方向直推：摩擦修正后**不再滚进袋**（停在台面上，如实记录）', () => {
+  it('角袋方向直推：弹库后滚进对角袋（如实记录）', () => {
     /*
-     * 🔴 2026-11 摩擦修正的连锁。
+     * 🔴 2026-10 出杆几何改回原版「偏点击打」（`buildStrokeVars` 跑
+     * `solveStickGeom` + `stickKiss`，见 `src/stick.ts`）之后的连锁。
      *
-     * 原来这条是「实测白球沿台面滚进中袋 → 落袋」。台面摩擦从
-     * `sqrt(0.01 × 0.15) = 0.0387` 改回原版的 `max(0.01, 0.15) = 0.15` 之后
-     * （见 `SPContact.ts`），同样的 0.8 力度滚不到袋口了 ⇒ 球停在台面上。
+     * 原版几何里**平杆也是微微下压**的：支撑点（架桥手）比球心高
+     * `0.5R + midR ≈ 23 mm`，于是 kissDir 自带 ≈2° 的下倾。
+     * 长距离直推在库边的入射角因此差零点几度，而「撞角袋 → 弹到哪」
+     * 对入射角是混沌敏感的 —— B 版「停在台面上」与现在「滚进对角袋」
+     * 都是同一杆的合理终局，差别只在出杆几何口径。
      *
-     * ⚠️ 这条**不是**「随便改个期望值让它变绿」：它如实记录当前物理下的行为，
-     *    并保留其余断言（球必须停在台面内、不许被误判为出界）。
+     * ⚠️ 这条**不是**「随便改个期望值让它变绿」：它如实记录当前（原版对齐）
+     *    出杆几何下的行为；实测 `potted=[0]`，停点 (−1.8218, −0.8911)
+     *    在对角袋口内（距最近袋心 0.1089）。
      *    「该不该进袋」属于手感，留待主人验收。
      */
     const world = createCueOnlyWorld(mesh, 0.9815, 0.6187);
@@ -145,11 +149,10 @@ describe('中袋直推：只记进 potted', () => {
     runToRest(world);
 
     const log = world.shotLog!;
-    // 没进袋、也没出界 ⇒ 两种误判都不许发生
-    expect(log.potted).toEqual([]);
+    // 进了对角袋、也没出界 ⇒ 两种误判都不许发生
+    expect(log.potted).toEqual([0]);
     expect(log.outOfBounds).toEqual([]);
-    // 停位仍在台面附近（不会因为摩擦小而滑出界）
-    expect(nearestPocketDistance(cue.position.x, cue.position.z)).toBeGreaterThan(0.1);
+    expect(cue.active).toBe(false); // 落袋 → 停用
   });
 
   it('判据是纯函数：同一落点永远得到同一分类', () => {
@@ -170,7 +173,7 @@ describe('抬头满力飞出：只记进 outOfBounds', () => {
   it('抬头 0.6 rad 满力 → outOfBounds=[0]、potted=[]', () => {
     const world = createCueOnlyWorld(mesh, -0.5, 0);
     const cue = world.balls[0];
-    world.shoot(cue, buildStrokeVars(cue, shot(1, { aimPitch: 0.6 })));
+    world.shoot(cue, buildStrokeVars(cue, shot(1, { aimPitch: -0.6 })));
     runToRest(world);
 
     const log = world.shotLog!;
@@ -183,23 +186,31 @@ describe('抬头满力飞出：只记进 outOfBounds', () => {
 
     // 落点远在台外（离最近袋口 1 m 以上）——判据的余量就是这么来的
     expect(Math.abs(cue.position.x)).toBeGreaterThan(2.5);
-    expect(nearestPocketDistance(cue.position.x, cue.position.z)).toBeCloseTo(2.5203, 3);
+    // ⚠️ 2026-10（出杆几何改回原版「偏点击打」）：仰角符号约定改为
+    //    「正 = 杆尾抬起 = 击球方向向下」（原版 `angleV` 语义），抬头飞出要用**负值**；
+    //    且 kissDir 由架桥高度（支撑点比球心高 23 mm）重新解出，弹道与旧钉值不同。
+    //    重新实测 d = 2.3963。
+    expect(nearestPocketDistance(cue.position.x, cue.position.z)).toBeCloseTo(2.3963, 3);
   });
 
   it('若干抬头角度都判出界（判据在整段区间上成立，不是单点调参）', () => {
-    // 实测（power = 1）：pitch 0.3 → 3.4000、0.4 → 1.6104、0.5 → 2.1272、
-    // 0.6 → 2.5203、0.8 → 2.8226（都是「距最近袋口中心的距离」）
-    // ⚠️ 2026-11：pitch = 0.3 又变了（摩擦合成改回原版 `max` + 滚动阻力改成库仑削顶）。
-    // ⚠️ 2026-11（求解相位修复）：pitch = 0.3 是 58 步的长弹道，累积差 4.1 mm → 3.3959；
-    //    0.4/0.5/0.6/0.8 只差 0.2 mm，仍在 1e-3 容差内。五次判**出界**的结论都没变。
+    // 实测（power = 1，负 pitch = 抬头）：0.4 → 1.4190、0.5 → 1.9484、
+    // 0.6 → 2.3963、0.8 → 2.8181（都是「距最近袋口中心的距离」）
+    //
+    // ⚠️ 2026-10（出杆几何改回原版「偏点击打」）：
+    //    1. 仰角符号翻转（见上一条用例的说明），抬头 = 负 aimPitch；
+    //    2. 出射仰角现在是「连续解析式」解出的 kissDir（含架桥高度分量），
+    //       与 B 版旧几何差 1°~2° ⇒ 弹道落点整体前移，旧钉值全部作废；
+    //    3. pitch = 0.3 在新几何下**留在台面上**（实测落点 x = 1.2431、
+    //       距最近袋心 1.0126 —— 15° 仰角的抛射程刚好够不着对岸），
+    //       所以本扫不再包含 0.3。
     const expected: Record<number, number> = {
-      0.3: 3.3959,
-      0.4: 1.6104,
-      0.5: 2.1272,
-      0.6: 2.5203,
-      0.8: 2.8226,
+      0.4: 1.419,
+      0.5: 1.9484,
+      0.6: 2.3963,
+      0.8: 2.8181,
     };
-    for (const aimPitch of [0.3, 0.4, 0.5, 0.6, 0.8]) {
+    for (const aimPitch of [-0.4, -0.5, -0.6, -0.8]) {
       const world = createCueOnlyWorld(mesh, -0.5, 0);
       const cue = world.balls[0];
       world.shoot(cue, buildStrokeVars(cue, shot(1, { aimPitch })));
@@ -208,10 +219,10 @@ describe('抬头满力飞出：只记进 outOfBounds', () => {
       expect(cue.active, `aimPitch=${aimPitch}`).toBe(false);
       expect(world.shotLog!.potted, `aimPitch=${aimPitch}`).toEqual([]);
       expect(world.shotLog!.outOfBounds, `aimPitch=${aimPitch}`).toEqual([0]);
-      // 每一次飞出都远超阈值（最小的一次也有 1.61，是阈值的 7 倍以上）
+      // 每一次飞出都远超阈值（最小的一次也有 1.41，是阈值的 5 倍以上）
       const d = nearestPocketDistance(cue.position.x, cue.position.z);
-      expect(d, `aimPitch=${aimPitch}`).toBeCloseTo(expected[aimPitch], 3);
-      expect(d, `aimPitch=${aimPitch}`).toBeGreaterThan(POCKET_CAPTURE_RADIUS * 7);
+      expect(d, `aimPitch=${aimPitch}`).toBeCloseTo(expected[-aimPitch], 3);
+      expect(d, `aimPitch=${aimPitch}`).toBeGreaterThan(POCKET_CAPTURE_RADIUS * 5);
     }
   });
 });
@@ -268,7 +279,7 @@ describe('确定性不被破坏（改判据只改「往哪记」）', () => {
     const build = () => {
       const world = createCueOnlyWorld(mesh, -0.5, 0);
       const cue = world.balls[0];
-      world.shoot(cue, buildStrokeVars(cue, shot(1, { aimPitch: 0.6 })));
+      world.shoot(cue, buildStrokeVars(cue, shot(1, { aimPitch: -0.6 })));
       runToRest(world);
       return world;
     };

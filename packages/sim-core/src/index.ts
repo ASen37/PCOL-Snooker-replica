@@ -50,6 +50,7 @@ export * from './params.js';
 export * from './rng.js';
 export * from './trace.js';
 export * from './shot.js';
+export * from './stick.js';
 
 // ---- M3-1 新增（插件口径，docs/07 §8.2 决定判据以插件为准）----
 //

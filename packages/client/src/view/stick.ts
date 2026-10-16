@@ -470,14 +470,6 @@ export async function loadStick(
        * 这正是 `tools/_stickclip_probe.py` 在修复前量到的穿模形态。
        */
       /*
-       * ⚠️ 2026-11 曾经把这里改成「`球心 + 横向让位`」来消化 `solved.shift`
-       *    （当时的想法：网格朝向死锁为相机视线，只有横向那一份位移能落地）。
-       *    但 `gview.tickAim()` 的 `spin` / `balls` 接线**已经按兜底方案撤掉**了
-       *    （原因见 `gview.ts` 那一大段注释：让位方向在「朝向锁死相机」的前提下
-       *      几何上做不到），于是 `solved.shift` 恒为 0，那一改动是死代码 ——
-       *    这里**保持原式**，把行为差异降到零。
-       */
-      /*
        * ⚠️ 2026-11（主人报「抬杆是**瞬时**的」）：位置与方向都必须用**平滑后**的值。
        *
        * 只平滑朝向是不够的 —— 让位时 `solved.dir` 会突跳，而网格位置
@@ -536,11 +528,12 @@ export async function loadStick(
        *
        * 原版不是这样。`Ei.updateAnimation`（`1.pretty.js` @3527）用**受限后的** `kissDir`
        * 反解朝向，`Ei.update()` 又把受限俯仰灌给相机头（见 `StickHandle.constraint` 的说明）
-       * ⇒ 杆的朝向跟着受限杆轴走。
+       * ⇒ 杆的朝向跟着受限杆轴走（`stickStroke.ts` 的 `poseAngles` 就是那个直接反解）。
        *
-       * ⚠️ 未触发修正时 `poseYaw`/`poseElevation` **逐位等于**输入角
-       * （`stickStroke.ts` 的 `poseAngles` 走的是「相对基准的增量」）⇒
-       * 常态画面与改动前逐位相同，`tools/verify_fpc.py` 的 0.000° 依然成立。
+       * ⚠️ 未触发修正时 `poseElevation` = `asin(dir.y) ≈ 2.0°`（`support − tip` 自带的
+       * 「桥手高」抬升，原版常态杆就是尾端微翘的），`poseYaw` = `aimYaw`
+       * （`atan2` 只吃水平分量、分支 B 绕水平 `normal` 旋转不动水平方向）⇒
+       * `tools/verify_fpc.py` 的 0.000° 水平夹角依然成立。
        */
       // ⚠️ 用**平滑后**的角（`smoother.yaw` / `smoother.elevation`），不是当帧原始解
       const aimRotY = -smoother.yaw;

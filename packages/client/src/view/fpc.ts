@@ -796,9 +796,11 @@ export class FirstPersonController {
    * 本工程照此实现：`gview.tick()` 每帧把 `stick.constraint.poseElevation` 写进来，
    * `aimBasis()` 与 `aimElevationRatio()` 都改用它（即「眼睛在哪、往哪看」都跟着杆）。
    *
-   * ⚠️ `shotParams().aimPitch` **不用**它 —— 物理出杆方向仍走玩家的 `elevation`。
-   *    原版其实把受限方向也喂给了 `getStrokeVars()`，但那会直接改击球结果
-   *    （方向 / 判罚 / 进球率），属于另一件事，见 `docs/10` §30 的「有意保留的偏离」。
+   * ⚠️ `shotParams().aimPitch` 仍传玩家的 `elevation`（语义 = 原版 `_angleV`）。
+   *    但**物理出杆与预测吃的 kissPoint/kissDir 已是受限后的**：
+   *    `buildStrokeVars` 内部跑同一个 `solveStickGeom`（见 `sim-core/shot.ts`），
+   *    与原版「受限方向喂 `getStrokeVars()`」的口径一致 —— 预测线与出杆结果
+   *    因此**构造性一致**（原版就是这么保证的）。
    */
   private constrainedPitch: number | null = null;
   /** 力度 0..1 */

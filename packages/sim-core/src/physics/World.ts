@@ -970,6 +970,15 @@ export class World {
       const other = contact.idi === cueBall.uid ? contact.bj : contact.bi;
       if (!contact.isSS && (other as Partial<PolyBody>).ground) return false;
 
+      // 袋口区域接触不算「撞击」：pocket（袋口颚）、tunnel（袋道）、end（袋底）
+      // 同属进球通道——球正在进袋，不存在「撞后路线」。记 p1 会让瞄准 overlay
+      // 从袋口朝台面画出假的反射线（V 形轨迹）。原版不显形是靠 lowestBoundY 0.6033
+      // + 袋道网格横向漂移 + 遮罩裁剪三个偶然因素叠加，非显式过滤。
+      if (!contact.isSS &&
+          ((other as Partial<PolyBody>).pocket || (other as Partial<PolyBody>).tunnel || (other as Partial<PolyBody>).end)) {
+        return false;
+      }
+
       ctx.onImpact(contact.isSS ? (other as BallBody) : null);
 
       // 停用其他球：预测只关心母球与目标球

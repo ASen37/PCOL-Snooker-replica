@@ -320,7 +320,7 @@ describe('落袋 / 出界（M3-2a 起互斥，判据见 physics/pocketGeometry.t
     // 抬头 0.6 rad 满力：白球越过库边飞出去
     const world = createCueOnlyWorld(mesh, -0.5, 0);
     const cue = world.balls[0];
-    world.shoot(cue, buildStrokeVars(cue, shot(1, { aimPitch: 0.6 })));
+    world.shoot(cue, buildStrokeVars(cue, shot(1, { aimPitch: -0.6 })));
 
     let steps = 0;
     while (!world.allAsleep && steps < 400) {
@@ -414,7 +414,7 @@ describe('腾空轨迹与接触事件（M3-2b 新增）', () => {
   it('抬头满力把白球打飞 → 逐行快照含**全部球**，首行是起跳前的地面行', () => {
     const world = createWorld({ mesh });
     const cue = world.balls[0];
-    world.shoot(cue, buildStrokeVars(cue, shot(1, { aimPitch: 0.6 })));
+    world.shoot(cue, buildStrokeVars(cue, shot(1, { aimPitch: -0.6 })));
     run(world, 150);
 
     const log = world.shotLog!;
@@ -481,7 +481,7 @@ describe('腾空轨迹与接触事件（M3-2b 新增）', () => {
     const build = () => {
       const world = createWorld({ mesh });
       const cue = world.balls[0];
-      world.shoot(cue, buildStrokeVars(cue, shot(1, { aimPitch: 0.6 })));
+      world.shoot(cue, buildStrokeVars(cue, shot(1, { aimPitch: -0.6 })));
       run(world, 150);
       return world.shotLog!;
     };
@@ -496,7 +496,7 @@ describe('腾空轨迹与接触事件（M3-2b 新增）', () => {
     // 插件传的是 `shot.before.balls` —— 击球**前**的球位快照
     const before = adaptBalls(world.balls);
     const cue = world.balls[0];
-    world.shoot(cue, buildStrokeVars(cue, shot(1, { aimPitch: 0.6 })));
+    world.shoot(cue, buildStrokeVars(cue, shot(1, { aimPitch: -0.6 })));
     run(world, 150);
 
     const log = world.shotLog!;

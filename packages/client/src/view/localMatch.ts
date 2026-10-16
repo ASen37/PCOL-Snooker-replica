@@ -111,10 +111,13 @@ import {
   advanceFrame,
   BALL_SET,
   buildStrokeVars,
+  CUSHION_BOUNDS,
+  CUSHION_Y,
   createFrameState,
   createWorld,
   evaluateJump,
   getParams,
+  makeStickCushions,
   parseBallSet,
   PLAY_AREA,
   strokeSpeedWithPower,
@@ -127,6 +130,7 @@ import {
   type RespotOrder,
   type ShotLogData,
   type ShotParams,
+  type StrokeGeomContext,
   type World,
 } from '@pcol/sim-core';
 
@@ -238,6 +242,14 @@ export type InHandLevelValue = (typeof InHandLevel)[keyof typeof InHandLevel];
 export class LocalMatch {
   /** 物理世界（**唯一权威**） */
   readonly world: World;
+
+  /**
+   * 库边几何（建一次复用；`buildStrokeVars` 的打点限制输入）。
+   *
+   * 与 `view/stick.ts` 渲染用的是同一份 `CUSHION_BOUNDS` / `CUSHION_Y` ⇒
+   * 「画面上的杆」与「物理收到的 strokeVars」同源。
+   */
+  private readonly _stickCushions = makeStickCushions(CUSHION_BOUNDS, CUSHION_Y);
 
   private readonly _actors: readonly BallActor[];
   private readonly _mySeat: number;
@@ -357,6 +369,21 @@ export class LocalMatch {
   // ------------------------------------------------------------ 出杆
 
   /**
+   * `buildStrokeVars` 的几何上下文：**除母球外在台面上的球 + 库边**。
+   *
+   * 🔴 必须喂：原版 `getStrokeVars()` 读的 kissPoint/kissDir 是
+   * `_updateKissProps` **校正后**的结果，而预测线与真实出杆吃同一份 strokeVars。
+   * 漏传 ⇒ strokeVars 不含让位，预测轨迹与画面上那根受限杆分叉（正是
+   * 「母球预测行进轨迹和原版不一样」的根因之一）。
+   */
+  private _strokeCtx(): StrokeGeomContext {
+    const others = this.world.balls
+      .filter((b) => b.active && b.number !== 0)
+      .map((b) => ({ position: b.position, radius: b.radius }));
+    return { others, cushions: this._stickCushions };
+  }
+
+  /**
    * 出杆。
    *
    * @returns 是否被接受（正在模拟中、或母球不在台面上时拒绝）
@@ -371,8 +398,9 @@ export class LocalMatch {
 
     const cueBefore = { x: cue.position.x, y: cue.position.y, z: cue.position.z };
 
-    // 🔴 构造 strokeVars 一律走 sim-core 的 `buildStrokeVars`，绝不另造一套
-    const vars = buildStrokeVars(cue, params);
+    // 🔴 构造 strokeVars 一律走 sim-core 的 `buildStrokeVars`，绝不另造一套；
+    //    第 4 参把球/库边环境喂进去（与客户端渲染的打点限制同源）
+    const vars = buildStrokeVars(cue, params, undefined, this._strokeCtx());
     this.world.shoot(cue, vars);
 
     this._seq++;
@@ -671,7 +699,8 @@ export class LocalMatch {
     if (this._phase !== MatchPhase.READY) return null;
     const cue = this.world.cueBall;
     if (!cue || !cue.active) return null;
-    const vars = buildStrokeVars(cue, params);
+    // 与 `shoot()` 同一份几何上下文 ⇒ 预测与出杆的 strokeVars 逐位一致（原版口径）
+    const vars = buildStrokeVars(cue, params, undefined, this._strokeCtx());
     return this.world.predict(cue, vars);
   }
 

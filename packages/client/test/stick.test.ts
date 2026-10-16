@@ -105,7 +105,14 @@ describe('球杆摆姿：瞄准态（基线公式，别改坏）', () => {
     expect(mesh.position.x).toBeCloseTo(aimX(CUE_A.x, STROKE_ANIM.restLead), 4);
     expect(CUE_A.x - mesh.position.x).toBeCloseTo(REST_TIP_GAP, 4);
     expect(REST_TIP_GAP).toBeCloseTo(0.04625, 12);
-    expect(mesh.rotation.z).toBeCloseTo(0, 12); // 水平出杆：elevation = 0
+    /*
+     * 🔴 2026-11 定稿（摆姿 = 原版直接反解）：水平出杆的**未受限**姿态不再是
+     * rotation.z = 0 —— `support − tip` 自带的「桥手高」抬升（0.5R + midR = 23 mm
+     * over 0.66 m）让常态杆尾微翘 `asin(dir.y) ≈ 2.006°`（原版 `Ei.updateAnimation`
+     * 用受限 `kissDir` 反解，同样是这个基线）。钉住这个值：它同时是相机
+     * constrainedPitch 的常态输入（见 `fpc.ts` / `verify_fpc.py` 的口径说明）。
+     */
+    expect(mesh.rotation.z).toBeCloseTo(-0.03502355122154843, 12);
   });
 });
 
