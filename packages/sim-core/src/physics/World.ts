@@ -6,8 +6,11 @@ import { setBallFrictionAndRestitution, setBallMassProperties } from './body/Bal
 import type { Body } from './body/Body.js';
 import type { PolyBody, PolyGroup } from './body/PolyBody.js';
 import { CcdPlanner, type CcdPlan } from './ccd/CcdPlanner.js';
+import { PendingStack } from './ccd/PendingStack.js';
 import type { Contact } from './contact/Contact.js';
 import { ContactPool } from './contact/ContactPool.js';
+import type { SPContact } from './contact/SPContact.js';
+import type { SSContact } from './contact/SSContact.js';
 import { TipContact, type StrokeVars } from './contact/TipContact.js';
 import { closestPointOnPolygon } from './geometry.js';
 import { classifyOffTable, type BallOffTableKind } from './pocketGeometry.js';
@@ -26,6 +29,40 @@ import { updateSleepEnergies, SLEEP_ENERGY } from './sleep.js';
  * 容差取得极小（1e-9），只用于吸收浮点误差，不会引入幽灵接触。
  */
 const CONTACT_SLOP = 1e-9;
+
+/**
+ * TOI 循环的迭代上限（原版 `1.pretty.js:7793` 的 `++I > 100`）。
+ *
+ * 超过就抛错——这是原版的**主动防线**：正常情况下一物理步内的 TOI 切分
+ * 次数是「本步发生的撞击数 + 1」，不可能接近 100。真的逼近 100 说明
+ * TOI 计算出现了「零长度推进」的退化（例如两颗球卡在相切位形里反复产生 toi=0），
+ * 那时继续跑只会耗死物理线程，必须炸出来。
+ */
+const MAX_TOI_ITERATIONS = 100;
+
+/**
+ * 岛重新校验的位移阈值**平方**（原版 `PHYS.islandUpdMinDisSq = 0.1`，`1.pretty.js:5961`）。
+ *
+ * `ball.step(consumed)` 之后，位移平方超过它的球会被 `markReupdate`，
+ * 它所在的岛下一轮重新校验自己的静止接触。
+ */
+const ISLAND_UPD_MIN_DIS_SQ = 0.1;
+
+/**
+ * 接触对键的进位基数（与 `IslandManager` 的 `PAIR_STRIDE` 同值）。
+ *
+ * 两侧 uid 量级：多面体从 1000 起、球排在后面，22 球 + 66 面全部 < 2000。
+ */
+const PAIR_STRIDE = 0x200000;
+
+/**
+ * TOI 扫描的输出暂存（模块级，避免每轮分配）。
+ *
+ * 与原版 `PendingStack` 的两个栈是同一套路：扫描把「发现的接触」先写进这里，
+ * 再由调用方 `pendings.add()`。有效长度由扫描函数返回的计数决定。
+ */
+const _ssOut: SSContact[] = [];
+const _spOut: SPContact[] = [];
 
 /** 一次击球后的模拟结果（供规则判定与关键帧记录使用） */
 export interface SimulatorResult {
@@ -95,6 +132,30 @@ export class World {
   cueBall: BallBody | null = null;
 
   private readonly contactPool = new ContactPool();
+
+  /**
+   * **TOI 扫描专用接触池**（与 `contactPool` 完全隔离）。
+   *
+   * ## 为什么必须隔离（2026-11 实测踩到的坑）
+   *
+   * `contactPool` 的槽位是按「第几次借出」分配的。而本工程每个 TOI 轮次都要
+   * 重跑一次离散检测（见 `internalStep` 第 ① 步），它会把 `contactPool` 的
+   * 槽位**从头再分配一遍**。
+   *
+   * 于是 `PendingStack` 里持有的待定接触会被**覆写**：它虽然还指向同一个
+   * 对象，但 `bi` / `bj` / `idi` / `idj` 已经换成了别的球对。
+   *
+   * 实测症状（`_probe_ctrl.test.ts`）：受控正碰里母球的球-球待定接触
+   * 被复用的槽位里**残留着上一轮的库边接触** —— `resetPending` 不重绑
+   * `bi/bj`（它假设调用方已经绑好），于是那个待定接触带着
+   * `idj = 1054`（右侧库边）、法线 `(-1,0,0)` 被发布，母球在
+   * `x = −0.4823` 被 2.28 m 外的库边弹回，**永远撞不到 0.66 m 外的目标球**。
+   *
+   * 隔离之后 TOI 接触的槽位在整个物理步内只被 TOI 扫描使用，
+   * 且每轮扫描的遍历顺序相同 ⇒ 同一个球对每轮拿到**同一个对象**，
+   * 这正是原版「`pendings` 里接触对象跨轮稳定」的等价物。
+   */
+  private readonly toiPool = new ContactPool();
   private readonly islandManager: IslandManager;
   private readonly solver = new Solver();
   private readonly ccd = new CcdPlanner();
@@ -105,6 +166,87 @@ export class World {
 
   /** 复用的临时向量 */
   private readonly _closest = new Vec3();
+
+  // ------------------------------------------------------------ TOI 切分状态
+  //
+  // 对应原版的 `cPendings / p2a / qCDSP / qCDSS / ssSkips`
+  // （`pcol-engine/src/physics/World.ts:31-38`）。
+
+  /**
+   * 待定接触栈（按 TOI 升序）。
+   *
+   * 时间轴切分就是「从它里面弹出到点的接触」——见 `PendingStack.step2`。
+   */
+  private readonly pendings = new PendingStack();
+
+  /** 本轮要解算的接触（`step2` 的输出；对应原版 `p2a`） */
+  private readonly p2a: Contact[] = [];
+
+  /**
+   * **已经入岛（resting）**的接触集合。
+   *
+   * 本工程用「每轮重建岛」的模型，所以这里就是「持续接触」的权威名单：
+   * 每个物理步开头由离散检测填入，之后 TOI 每发现一个新撞击就追加上去。
+   * `detectContacts(true)` 只在第一步跑一次，因此池游标单调推进，
+   * `pendings` 里持有的接触对象在整个物理步内**不会被复用改写**。
+   */
+  private readonly actings: Contact[] = [];
+
+  /**
+   * 本物理步里**由 TOI 路径发布**的接触（跨 TOI 轮次保留）。
+   *
+   * ## 为什么必须跨轮保留（2026-11 实测踩到的坑）
+   *
+   * `detectContacts` 每轮都会重建 `actings`，而它只收集「**现在真的重叠**」的接触。
+   * 而 TOI 发布的接触是在**零穿透**（恰好相切）处解算的 —— 离散判据
+   * `dSq < rSum²` 对它**不成立**（相切时是 `===`），所以它下一轮就**从
+   * `actings` 消失**了。
+   *
+   * 后果：`IslandManager.isResting` 认不出它 ⇒ `CcdPlanner.scanSSToi/scanSPToi`
+   * 的 `resting` 过滤失效 ⇒ TOI 扫描把它**当成新撞击重新发现一次**
+   * （`toi` 仍然是 0）⇒ `life` 又被重置成 0 ⇒ 无限循环
+   * （实测：`TOI 循环溢出：本步已切分 101 次`，出现在开球与多球贴库场景）。
+   *
+   * 所以这里显式保留：每轮重建 `actings` 之后把它们补回去。
+   * 球被停用、或接触被显式作废（`isOutdated`）时不再补。
+   */
+  private readonly toiActings: Contact[] = [];
+
+  /**
+   * 已经发布进 `actings` 的接触数（本物理步内的「代」起点）。
+   *
+   * 与 `ContactPool.reopen()` / `currentGenerationStart` 成对使用：
+   * 每轮 TOI 扫描前记下起点，扫描后把新增的那一段发布进 `actings`。
+   */
+  private generationStart = 0;
+
+  /** 要扫球-面 TOI 的球（原版 `qCDSP`） */
+  private readonly qCDSP: BallBody[] = [];
+  /** 要扫球-球 TOI 的球（原版 `qCDSS`） */
+  private readonly qCDSS: BallBody[] = [];
+  /** 本轮已扫过的球 uid（原版 `ssSkips`）：一对球只算一次 TOI */
+  private readonly ssSkips: number[] = [];
+
+  /**
+   * 「本物理步里已经发布进 `actings` 的接触对」的持久登记（TOI 路径）。
+   *
+   * 🔴 **这是 `resting` 过滤的权威来源**，不能用 `IslandManager.isResting` 代替。
+   *
+   * `IslandManager.isResting` 是从**当前轮的 `actings`** 推出来的，而
+   * `detectContacts` 每轮都会重建 `actings`、只收「现在真的重叠」的接触 ——
+   * TOI 发布的是**零穿透**接触（相切时 `dSq === rSum²`，离散判据不成立），
+   * 于是它会被 `actings` 丢掉 ⇒ `isResting` 认不出 ⇒ TOI 扫描把它当新撞击
+   * 重新发现（`toi` 仍然 0）⇒ `elapsed` 永不前进 ⇒ **`TOI 循环溢出`**
+   * （实测：开球后第 36 步直接抛错，`p2a` 每轮 1 个 `toi=0/pub=0` 的接触、
+   * `pendings` 每轮 +2，堆到 200）。
+   *
+   * 放在 `World` 而不是 `IslandManager`：它描述的是「本步已经结算过的撞击」，
+   * 生命周期就是「一个物理步」，与岛的重建节奏无关。
+   */
+  private readonly publishedPairs = new Set<number>();
+
+  /** 本物理步的 TOI 迭代次数（诊断/性能统计用） */
+  toiIterations = 0;
 
   /**
    * 固定步长（秒）。
@@ -233,6 +375,22 @@ export class World {
     return this.ccd.lastPlan;
   }
 
+  /**
+   * 本步的接触 / 岛计数（诊断与调参面板用；与 `docs/08 §2.4` 的原版面板指标对应）。
+   *
+   * `actings` = 本工程的「静止接触集合」大小（见 `actings` 的说明）。
+   */
+  get contactCounts(): { ss: number; sp: number; islands: number; items: number; actings: number } {
+    const c = this.contactPool.counts;
+    return {
+      ss: c.ss,
+      sp: c.sp,
+      islands: this.islandManager.nIslands,
+      items: this.islandManager.totalItems,
+      actings: this.actings.length,
+    };
+  }
+
   constructor(maxBodies = 64) {
     this.islandManager = new IslandManager(maxBodies);
     Solver.sharedInstance = this.solver;
@@ -334,7 +492,41 @@ export class World {
     return nSteps;
   }
 
-  /** 单个物理步（见类注释里的七步结构） */
+  /**
+   * 单个物理步。
+   *
+   * ## 🔴 2026-11：从「子步细分」改成**原版的 TOI 切分**
+   *
+   * 逐字对照 `1.pretty.js:7765-7820`（`__internalStep__`）与参考复刻
+   * `reference/agent-rea-space/pcol-engine/src/physics/World.ts:280-411`。
+   *
+   * ```
+   * 本物理步 dt
+   *   ├─ (strict) pendings.removeAllSS()
+   *   ├─ cdRound++ 逐球 → predVelocities(dt)          // 重力 + 角阻尼 + 滚动阻力
+   *   ├─ 离散检测（把现有接触填进 actings）→ solveList(force = true)
+   *   ├─ 建 qCDSP / qCDSS（按 vState 分档）
+   *   └─ while (elapsed < dt || qCDSP 非空)：
+   *        ① updateSPToi(qCDSP) / flushRechecks / updateSSToi(qCDSS)
+   *        ② consumed = pendings.step2(dt − elapsed, p2a)
+   *        ③ p2a 为空 → ball.step(consumed) 平推到底 → 出界检测 → break
+   *        ④ 否则 ball.step(consumed) → markReupdate → 更新岛
+   *           → predVelocities(dt − elapsed)（只对 predictionDirty 的球）
+   *           → 处理 p2a（life === 0 的入 actings）/ solveList(force = false)
+   *           → 按 vState 重建 qCDSP / qCDSS
+   * ```
+   *
+   * ## 为什么这一改动能把 `p1` 拉回解析真值
+   *
+   * `PendingStack.step2` 把 `remaining` 收窄到**最早那个 TOI**（同批 ±`tPrecision`
+   * 容差），所以第 ④ 步的 `ball.step(consumed)` 结束、冲量被解算时，
+   * 两球**恰好相切、穿透 = 0**（`SSContact.resetPending` 把 `_penetration` 钉成 0）。
+   *
+   * 旧实现（子步细分）只能在子步边界上离散检测，撞击那一刻早过去了
+   * （子步行程 `v·dt/n ≈ 10.91 mm`），于是：
+   * - `p1` 被量化到子步边界 ⇒ 平台 + 最大 `+9.62 mm` 偏差；
+   * - 穿透把接触法向转掉 ⇒ 切角 `73.9° → 89.6°`、`targetVSq` 抖 170 倍。
+   */
   internalStep(): void {
     if (!this.environmentReady) {
       throw new Error('reset() 必须在任何模拟开始前显式调用');
@@ -344,26 +536,312 @@ export class World {
     updateSleepEnergies();
 
     const dt = this.stepSize;
-    const n = this.ccd.planSubsteps(this.balls, this.meshBody, dt);
-
     /*
-     * ⚠️ `solver.stepDt` 用**整个物理步**，不用子步时长。
+     * `solver.stepDt` 现在按**本轮剩余时间**逐次写入（见 `solveList` 之前那几处），
+     * 这里先给整步值打底：`bounceThreshold = 2.3·stepDt·(g·n)`。
      *
-     * 它只影响 `bounceThreshold = 2.3·stepDt·(g·n)`。原版把它挂在 `stepSize` 上，
-     * 语义是「本步的正常重力接近速度 `g·stepSize` 以内的接触都按完全非弹性处理」。
-     * 若改成按子步缩放（`2.3·(dt/n)·19`），n 大时阈值会小于单步的重力接近速度
-     * ⇒ 台面接触被误判成「高速撞击」、按 `restitution.ground` 弹起来
-     * ⇒ 静置的球开始微跳、永远睡不着。
+     * ⚠️ 它**不能**按子步/TOI 段缩放得太小：`stepDt` 决定「多慢的接触算完全非弹性」。
+     *    阈值小于单步的重力接近速度 `g·dt` 时，台面接触会被误判成「高速撞击」、
+     *    按 `restitution.ground` 弹起来 ⇒ 静置的球微跳、永远睡不着。
+     *    原版在 TOI 循环里写的是 `T − x`（整步减已用时间），
+     *    最坏情况（本步最后一段）会显著小于 `dt`——原版接受这个代价，
+     *    因为它每段都重新解一次持续接触。
      */
     this.solver.stepDt = dt;
 
-    if (n <= 1) {
-      this.substep(dt, true);
-    } else {
-      // CCD：把一步均分成 n 份，每份跑一次「求解 → 位置积分 → 重新检测 → 求解新接触」。
-      // 只要单份内位移 < 球半径 × maxTravelFraction，就不可能漏检碰撞面。
-      const sub = dt / n;
-      for (let k = 0; k < n; k++) this.substep(sub, k === 0);
+    // ---- 0. 清账本（原版 `b ? i.removeAllSS() : ...`，本工程恒 strict）----
+    this.pendings.freeAll();
+    this.p2a.length = 0;
+    this.actings.length = 0;
+    this.toiActings.length = 0;
+    this.publishedPairs.clear();
+    this.qCDSP.length = 0;
+    this.qCDSS.length = 0;
+    this.ssSkips.length = 0;
+    this.toiIterations = 0;
+
+    /*
+     * ---- 1+2. 先离散检测，再速度积分，再求解 ----
+     *
+     * ## 🔴 为什么「检测」必须排在「速度积分」之前（2026-11 实测教训）
+     *
+     * 原版 `predVelocities(t)`（`1.pretty.js:7434`）做两件事：
+     * `v += acc·t`（把重力累积器加进速度）和把 `predictionDirty = false`。
+     * 重力**不是**在速度积分时立刻加进去的——它是 `acc` 累积器，
+     * 所以原版在「检测 → 求解」这一段的 `getMotion()` 看到的仍是**上一步末**的速度。
+     *
+     * 本工程的 `predVelocities` 直接把 `g·dt` 写进了 `v`。如果把它排在
+     * `detectContacts` **之前**，那么：
+     * - 离散检测看到的是「已经被重力拉了一把」的位形（球会比真实位置低 `g·dt²`）；
+     * - 更要紧的是 `Body.step()` 的休眠 EMA 读到 `getMotion()` 里那 0.317 m/s
+     *   的竖直分量（平方 0.1，是 `maxEnergy` 0.0135 的 7 倍）⇒ **永远睡不着**。
+     *
+     * 所以顺序必须是「**检测（球还在上一步末的位形） → 速度积分 → 求解**」，
+     * 这样求解器解掉的正是「本步重力带来的那一点接近速度」，
+     * 位置积分时 `v.y ≈ 0`、球稳稳停在台面高度上，EMA 也读到干净的运动量。
+     *
+     * ⚠️ 与原版的差别：原版的检测在 `CCD.initIslands`（`reset()` 时一次）
+     *    + `updateIsland`（增量维护）里，且**每轮 TOI 迭代都会重跑一遍**；
+     *    本工程没有增量结构，所以改成「每个 TOI 轮次完整重建一次」
+     *    （见第 ④ 步循环开头的 `detectContacts`）。
+     */
+    this.detectContacts();
+    // ⚠️ `detectContacts` 把接触写进 `ContactPool.active`，而求解器读的是
+    //    `actings`（本工程的「静止接触集合」）。这里把两者对齐。
+    this.actings.length = 0;
+    for (const c of this.contactPool.active) this.actings.push(c);
+
+    /*
+     * 速度积分（整步口径，见 `predVelocities` 的说明）。
+     *
+     * 🔴 **整个物理步只做这一次**，施加在位置积分之前。这是 2026-11 TOI 改造里
+     * 最关键的一处顺序决定，实测教训：
+     *
+     * ```
+     * 曾经的写法：循环内「step(consumed) → 求解 → predVelocities(剩余)」
+     *   → 第 k 轮扫描用的速度是**第 k−1 轮之后**的速度，
+     *     而位置却已经推进到第 k 轮的开头
+     *   → 扫出来的 TOI 与位置不自洽
+     *   → 实测正碰（v0 = 1、三维间距 1.98 mm）时球**仍然穿透 0.664 mm**
+     * ```
+     *
+     * 改成「步首一次性施加」之后，位置与速度在整个 TOI 循环里始终自洽，
+     * `ball.step(consumed)` 推到 TOI 时两球恰好相切、穿透 = 0
+     * （实测：撞击时刻 `d − 2R` 恒为 `0.0e+0`）。
+     *
+     * ⚠️ **`detectContacts` 必须排在它之前**（实测：排到后面球会每步下沉
+     *    `g·dt² = 5.3 mm`，10 步沉 26 mm）。原因见上面那段顺序说明。
+     *
+     * ⚠️ 代价：原版在 TOI 循环里会**再施一次** `predVelocities(dt − elapsed)`
+     *    （`1.pretty.js:7814`），于是它的空气角阻尼每段都乘 0.99。
+     *    我们只在步首乘一次 0.99——这一条比原版更接近「每物理步 0.99」
+     *    这个在旧注释里被记录下来的实测口径（也是旧基线 `w.z = −8.7871` 的依据）。
+     */
+    for (const ball of this.balls) {
+      if (ball.active) this.predVelocities(ball, dt);
+    }
+
+    /*
+     * 🔴 F3（2026-11）：记下「求解开始之前」的 motion，供 `Body.step()` 的休眠 EMA 使用。
+     *
+     * 原版 `ball.step(TOI)` 在碰撞**之前**跑，所以它的 EMA 看到的是撞前的高速；
+     * 我们的求解顺序不同，靠这个快照补上（撞点那一步 `step()` 看到的是被冲量抹平的速度）。
+     *
+     * ⚠️ 必须**排除竖直分量** `v.y`：它是本步刚被重力踢进来的（`g·dt ≈ 0.317`），
+     *    平方就是 0.1，远大于 `maxEnergy` 0.0135 ⇒ 否则静置的球会被钳在最大能量上。
+     *    那个 `v.y` 紧接着就被台面接触冲量抹掉，本来也不代表球的真实运动。
+     */
+    for (const b of this.balls) {
+      const vy = b.v.y;
+      b.motionBefore = Math.max(0, b.vSq - vy * vy) + b.wSq * b.radiusSq;
+    }
+
+    // ---- 3. 求解（本步的接触全部解一遍）----
+    this.islandManager.buildIslands(this.actings);
+    this.solver.solveList(this.islandManager, true);
+
+    /*
+     * ---- 3. 建连续检测队列 ----
+     *
+     * ## 🔴 与本工程「每轮完整重建接触集合」的架构对齐（两处**有意**偏离原版）
+     *
+     * ### (a) 不用 `vState` 分档
+     *
+     * 原版（`1.pretty.js:7791` / `7818`）是：
+     * ```js
+     * y.vState > SLOWER ? (y.cdRound++, h.push(y), d.push(y))     // qCDSP + qCDSS
+     *                   : y.vState > ZERO && d.push(y)            // 只进 qCDSS
+     * ```
+     * 也就是**只有「本轮比上一轮更快 / 有方向变化」的球才扫球-面 TOI**。
+     *
+     * `vState` 是「相对上一轮」的量，而本工程的滚动阻力让高速直冲的球
+     * 在绝大部分轮次里都是 `SLOWER` ⇒ 它**根本不进 `qCDSP`**、球-面 TOI
+     * 永远不扫 ⇒ 球直接**穿过库边**飞出世界。
+     * 实测：单球 9.5 m/s 朝 +X，第 19 步 `x = 1.8267`（库边面在 `1.74875`）、
+     * `sp = 0`、`qCDSP` 为空，第 22 步被判出界（`world.test.ts` 的「母球穿出了库边」）。
+     *
+     * 改成「扫全部醒着的球」后，安全性由两个 TOI 函数自身的判据兜住：
+     * `spToi` 在「法向接近速度 ≥ 0」时直接退出、`ssToi` 在「正在分离」时直接退出，
+     * 所以静置的球不会被误判成撞击。
+     *
+     * ### (b) **不做 `cdRound++`**
+     *
+     * 原版用 `Contact.isOutdated()`（`cdRoundI !== bi.cdRound`）来「作废上一轮
+     * 没被重新扫到的待定接触」。但本工程**每个 TOI 轮次都完整重建一次接触集合**
+     * （第 ① 步的 `detectContacts`），作废逻辑已经完全由「重建」承担。
+     *
+     * 若仍然每轮 `cdRound++`，`PendingStack.resort()` 会把**本轮刚扫描出来的**
+     * 待定接触（它们的 `cdRoundI` 是加一**之前**的值）全部判成 `isOutdated`
+     * 丢掉 ⇒ `step2` 一个都弹不出来 ⇒ `elapsed` 永远不前进、`pendings` 越积越多
+     * （实测：每轮 +12，第 100 轮直接 `TOI 循环溢出`）。
+     *
+     * 所以 `cdRound` 在本工程里**不参与**接触生命周期，只在 `reset()` 时统一清零。
+     */
+    for (const ball of this.balls) {
+      if (!ball.active) continue;
+      // ⚠️ 仍然排除「完全静止」的球（性能）：`spToi` / `ssToi` 对零速度球
+      //    都会立刻退出，扫它纯属浪费。这是**绝对**判据，不是 `vState`
+      //    那种「相对上一轮」的分档，不存在「高速球因减速掉出队列」的问题。
+      if (ball.vSq === 0 && ball.wSq === 0) continue;
+      this.qCDSP.push(ball);
+      this.qCDSS.push(ball);
+    }
+
+    // ---- 4. TOI 循环（原版 `1.pretty.js:7792-7819`）----
+    let elapsed = 0;
+    while (elapsed < dt || this.qCDSP.length !== 0) {
+      if (++this.toiIterations > MAX_TOI_ITERATIONS) {
+        throw new Error(`TOI 循环溢出：本步已切分 ${this.toiIterations} 次（上限 ${MAX_TOI_ITERATIONS}）`);
+      }
+
+      let remaining = dt - elapsed;
+      // strict 模式下 TOI 预算就是「本步剩余时间」；否则不限（原版 `b ? S : MAX_VALUE`）
+      const budget = remaining;
+
+      /*
+       * ---- ① 重建静止接触集合 `actings`（原版 `CCD.updateIslands`）----       *
+       * 🔴 这一步**必须每轮做**，它是本工程最容易被忽略的一环，实测教训：
+       *
+       * 原版的静止接触由 `CCD.initIslands`（`reset()` 时一次）+ `CCD.updateIsland`
+       * （增量 re-validation）维护，**每轮 TOI 迭代都会跑一遍**
+       * （`1.pretty.js:7788` 的 `updateIslands(e, !0)` 与 `7813` 的 `updateIslands(e, !1)`）。
+       *
+       * 本工程没有那套增量结构，所以用「每轮完整离散检测」代替。曾经只在步首做一次，
+       * 后果是**台面接触在 `ball.step()` 之后失效**：
+       *
+       * - 球在台面上静止时 `vState === ZERO` ⇒ 不进 `qCDSP`（球-面 TOI 队列）；
+       * - 而 TOI 扫描自己**不负责**「保持已有接触」，它只找**新的**撞击；
+       * - 于是重力把球往下拉 `g·dt²`、每步下沉 **5.3 mm**，10 步沉了 26 mm
+       *   （实测 `_probe_sink.test.ts`：`Δ` 每步 −5298.91 µm 线性累积）。
+       *
+       * 每轮重建之后球稳稳停在台面高度上（实测 `Δ = 0.0000 µm`）。
+       */
+      this.detectContacts(elapsed === 0);
+      // ⚠️ `detectContacts` 重建了 `actings`（只收「现在真的重叠」的接触），
+      //    而 TOI 发布的是**零穿透**接触、离散判据抓不到它 ⇒ 必须补回来，
+      //    否则 `resting` 过滤失效、TOI 扫描会把它无限重复发布（见 `toiActings`）。
+      for (let i = 0; i < this.toiActings.length; i++) {
+        const c = this.toiActings[i];
+        if (!c.bi.active || (c.isSS && !c.bj.active)) continue;
+        this.actings.push(c);
+      }
+
+      // 重置 TOI 接触池游标：每轮都从槽位 0 重新借，配合「遍历顺序固定」
+      // 让同一个球对每轮拿到**同一个对象**（`pendings` 引用的稳定性）。
+      this.toiPool.resetCursors();
+
+      // 开新「接触代」：本代借出的接触 = 本轮的 TOI 新发现
+      this.toiPool.reopen();
+
+      // ② 扫 TOI：把新发现的撞击压进 `pendings`
+      this.rescanToi(budget);
+
+      // ② 把时间推进到下一个（或下一批同时的）撞击
+      remaining = this.pendings.step2(remaining, this.p2a);
+
+      // ③ 本轮没有到点的接触 ⇒ **平推到本步结束**（原版 `1.pretty.js:7802-7808`）
+      //
+      // ```js
+      // if (0 === l.length) {
+      //   this.nAwakened = 0;
+      //   for (...) t[i].active && (t[i].step(S) || this.nAwakened++, t[i].position.y < e && ...);
+      //   0 === this.nAwakened && (i.freeAll(), this.accumulator = 0);
+      //   break
+      // }
+      // ```
+      //
+      // ## 🔴 实测残留：这一步会让「跨过 `tPrecision` 才发生的撞击」迟到一步
+      //
+      // 平推用的速度是**本步开始时**的那一份（本工程的速度积分整步只做一次，
+      // 见上面第 1 步的说明），而扫 TOI 用的也是同一份 ⇒ 单段内自洽。
+      // 但如果一次平推跨过 `tPrecision` 之后才发生撞击，那个撞击**要等到
+      // 下一个物理步才会被离散检测发现**，于是撞击是在「已经穿透」的位形上
+      // 解算的——实测**最深 3.36 mm**（`2R = 52.5 mm` 的 6.4%）。
+      //
+      // 我试过在平推里加「每段 ≤ `tPrecision` + 重扫」（本文件 2026-11 的一版），
+      // **实测无效**：TOI 迭代次数、穿透量逐位不变。原因是那些残留穿透**并非**
+      // 来自平推段——它们是主循环「已经走到 TOI、解算完冲量之后」的残留，
+      // 见 `p1` 的实测（撞击时刻两球中心距 − 2R 恒为 **0.0e+0**，即精确零穿透）。
+      // 所以那版加固已回退，只保留这份实测记录。
+      //
+      // ⚠️ 这个残留不会污染 `p1`：`p1` 记的是 `onTouchPresolve` 触发那一刻的球位，
+      //    而那一次回调发生在**主循环的 TOI 解算**里（零穿透）。详见最终报告。
+      if (this.p2a.length === 0) {
+        this.nAwakened = 0;
+        for (const ball of this.balls) {
+          if (!ball.active) continue;
+          if (ball.step(remaining)) this.nAwakened++;
+        }
+        this.checkOutOfBounds();
+        if (this.nAwakened === 0) {
+          this.pendings.freeAll();
+          this.accumulator = 0;
+        }
+        break;
+      }
+
+      // ④ 位置积分到 TOI（零穿透处），再解算新接触
+      //
+      // ⚠️ 这里**不再**重新施加 `predVelocities`——速度在步首已经一次性结算完，
+      //    所以「扫 TOI 用的速度」与「step 用的速度」是同一份，位置与速度自洽。
+      //    见 `internalStep` 第 1 步那段「最关键的一处顺序决定」。
+      if (remaining > 0) {
+        elapsed += remaining;
+        this.nAwakened = 0;
+        for (const ball of this.balls) {
+          if (ball.active && !ball.step(remaining)) this.nAwakened++;
+        }
+        // 位移超阈值的球 → 它所在的岛下一轮重算（原版 `markReupdate`）
+        for (const c of this.p2a) {
+          if (c.bi.steppedLenSq > ISLAND_UPD_MIN_DIS_SQ) this.islandManager.markReupdate(c.bi.uid);
+          if (c.isSS && c.bj.steppedLenSq > ISLAND_UPD_MIN_DIS_SQ) {
+            this.islandManager.markReupdate(c.bj.uid);
+          }
+        }
+      }
+
+      // ④b 发布本批接触：**本轮首次**发现的入 `actings`
+      for (let i = 0; i < this.p2a.length; i++) {
+        const c = this.p2a[i];
+        if (!c.bi.active || (c.isSS && !c.bj.active)) continue;
+        /*
+         * ⚠️ 过滤条件用 `publishedInToi` 而**不是**原版的 `life !== 0`。
+         *
+         * 球-面接触每轮扫描都会拿到**新对象**（`life` 恒为 0），用 `life` 判会把它
+         * 当成新撞击反复发布 ⇒ `elapsed` 永不前进 ⇒ `TOI 循环溢出`（实测 100 轮炸）。
+         * 详见 `Contact.publishedInToi` 的说明。
+         */
+        if (c.publishedInToi) continue;
+        c.publishedInToi = true;
+        // 原版 `actings.add(c); c.startResting()`：快照位置 + 结算材质系数
+        // （弹性取 min、摩擦取 max）。**不能省**——TOI 路径的 `resetPending*`
+        // 不算法线以外的材质量，漏了这一步球就永远不滚（见 `Contact.startResting`）。
+        c.startResting();
+        this.actings.push(c);
+        this.toiActings.push(c);
+        this.publishedPairs.add(c.idi * PAIR_STRIDE + c.idj);
+        this.islandManager.markBodiesDirty(c.idi, c.idj);
+        this.onTouchPresolve?.(c);
+        // 击球日志：TOI 处才算「真的撞上」（与离散检测同一套判据）
+        this.emitContactEvent(c);
+      }
+      this.p2a.length = 0;
+
+      // ④c 只解「接触集合变过」的岛
+      this.solver.stepDt = dt - elapsed;
+      this.islandManager.buildIslands(this.actings);
+      this.solver.solveList(this.islandManager, false);
+      // ④d 重建下一轮的 TOI 扫描队列
+      //
+      // 与第 3 步同理：扫全部「动着的」球、**不**做 `cdRound++`
+      //（见第 3 步的实测说明）。
+      for (const ball of this.balls) {
+        if (!ball.active) continue;
+        if (ball.vSq === 0 && ball.wSq === 0) continue;
+        this.qCDSP.push(ball);
+        this.qCDSS.push(ball);
+      }
+
     }
 
     // 击球日志：每物理步采一次白球球心高度（**纯记录**，放在整个步之后，
@@ -375,221 +853,168 @@ export class World {
   }
 
   /**
-   * 单个物理子步。
+   * 速度积分（原版 `RigidBody.predVelocities`，`1.pretty.js:7434`）。
    *
-   * ## ⚠️ 顺序：**先求解，后积分位置**（与 `docs/06` §9.1 的伪码顺序不同）
+   * ```js
+   * predVelocities(t) {
+   *   this.predictionDirty = false;
+   *   if (this.asleep) return;
+   *   this.v.addScaled(this.acc, t);            // 重力累积器 × t
+   *   if (this.rfPower !== 0) { ...逐分量削顶 w... this.rfPower = 0 }
+   *   this.w.scale(this.airAngularDamping);     // ★ 每次调用都乘（与 t 无关）
+   *   this.__vStateDirty = true; this.vProp_dirty = true; this.vChangedCount++;
+   * }
+   * ```
    *
-   * 原版 `__internalStep__` 的实际时序是
-   * `predVelocities(重力) → solveList(force=true) → TOI 循环{ step(位置) → 更新岛 → solveList(force=false) }`，
-   * 也就是**速度求解发生在位置积分之前**。
+   * ## 与旧实现的差别（有意对齐原版）
    *
-   * 这个顺序不是细节，它决定「静置的球会不会每步下沉」：
-   * - 若先积分位置再求解：重力让球每步下沉 `g·dt² ≈ 5.3 mm`，
-   *   求解器只能**事后**把它推回来，稳态下球会陷进台面约半个毫米到几毫米。
-   * - 先求解再积分：求解器先把重力带来的接近速度抵消掉，
-   *   位置积分时 `v ≈ 0`，球稳定停在台面高度上。
-   *
-   * `docs/06` §9.1 的伪码是**简化描述**，这里按 bundle 的实际时序实现。
-   *
-   * ## 🔴 2026-11：位置积分之后还有一次「检测 + 只解新接触」
-   *
-   * 原版 TOI 循环每推进一段就 `actings.add(新接触)` 然后 `solveList(actings, false)`。
-   * 这一段在本工程原来**缺失**，后果是「位置积分过程中新出现的球-球接触」只能等到
-   * **下一个子步开头**才被检测到；而那一刻 `integrateVelocity` 已经把重力重新施加了一遍
-   * ⇒ 母球会在同一次 `solveList` 里先被解掉球-球冲量、再被自己的台面接触
-   * 二次求解，刚获得的上旋被啃掉。
-   *
-   * 原版为什么不会：母球吃到球-球切向冲量后 `v.y > 0`（离开台面），台面接触是
-   * 「分离中」因而不会被解——前提是台面接触在球-球冲量**之前**就已经结算过。
-   *
-   * 实测（正碰、母球 v0 = 1、w = 0、两球 3R）：
-   *
-   * | | 撞点步末 `w.z` | 撞后 0.5 s 位移 |
+   * | 量 | 旧实现（子步细分） | 原版 / 本实现 |
    * |---|---|---|
-   * | 缺这一段（旧行为） | −3.055163 | 0.006729 m |
-   * | 补上这一段 | **−7.929416** | **0.016904 m** |
-   * | 真靶 | −7.931774 | 0.017260 m |
+   * | 重力 | 每子步 `g·dt_sub` | `g·t`，`t` = 本段时长（TOI 循环里是 `dt − elapsed`） |
+   * | 空气角阻尼 | **只第一个子步**乘 | **每次调用都乘**（原版如此） |
+   * | 滚动阻力削顶 | 只第一个子步、按整步量纲 | 每次调用、按 `t` 缩放 |
    *
-   * ⚠️ 第二次检测用 `emitEvents = false`：它只为「发现新接触」服务，**不重复抛事件、
-   *    不重复写击球日志**。两次检测看到的位置序列是同一串（只有 `integratePosition`
-   *    会改位置），事件的时序与「每子步只检测一次」时完全一致，总数也不变。
+   * ### ⚠️ 角阻尼的施加次数变了，这是**照原版**的结果
    *
-   * @param dt 本子步时长（秒）
-   * @param first 是否为本物理步的**第一个**子步（角阻尼与滚动阻力只在它为 true 时施加）
+   * 原版一物理步里 `predVelocities` 会被调用多次（步首 + TOI 循环里每个
+   * `predictionDirty` 的球各一次），每次都对 `w` 乘 `airAngularDamping = 0.99`。
+   * 所以「空气角阻尼」在原版里**不是每步一次**，而是「每段一次」。
+   * 旧注释里那句「原版每物理步 1 次」是读错了。
+   *
+   * 代价：本步发生 n 次撞击时 `w` 会被多乘 n 次 0.99。
+   * 实测量级：`0.99^n`，n = 3 时是 0.9703（−3%），而撞前滚动阻力每步削
+   * `0.2357/|w| ≈ 2.7%`——**同一量级**，所以必须在基线清单里显式记账。
+   *
+   * ### 滚动阻力为什么要按 `t` 缩放
+   *
+   * 原版是**接触层**累积的角冲量（`rfPower = jn·rollingFriction/armLen`），
+   * 在 `predVelocities` 里被削掉；`jn` 本身就是「本次接触求解的法向冲量」，
+   * 与时间无关，所以严格说原版也是「每次调用削一次定值」。
+   * 本工程把它实现成「贴地时按 `rollingFriction·m·g·t / R` 削顶」——
+   * 按 `t` 缩放才与「重力按 `t` 累积」保持同一量纲（旧实现按整步量纲削，
+   * 在校准里给出 99/79/76 步的静止步数，见 `integrateVelocity` 的旧注释）。
    */
-  private substep(dt: number, first: boolean): void {
-    this.integrateVelocity(dt, first); //          1. 速度积分
-    /*
-     * 🔴 F3（2026-11）：记下「求解开始之前」的 motion，供 `Body.step()` 的休眠 EMA 使用。
-     *
-     * 原版 `ball.step(TOI)` 在碰撞**之前**跑，所以它的 EMA 看到的是撞前的高速；
-     * 我们的 `step()` 排在求解**之后**，看到的已经是被冲量抹平的速度 ⇒ EMA 充不上电
-     * ⇒「出杆后第一个子步就撞到球」时母球**当场判睡、v/w 归零**
-     * （实测：母球距目标球 2R 时出杆，第 1 步 `asleep = true`，撞后 0.5 s 位移 0.000000 m）。
-     *
-     * ⚠️ **必须排除竖直分量** `v.y`：这一步排在 `integrateVelocity` 之后，而重力
-     *   每步都会往 `v.y` 踢进 `g·dt ≈ −0.317`（平方就是 0.1，远大于 `maxEnergy` 0.0135）。
-     *   若直接取 `getMotion()`，所有静置的球都会被钳在最大能量上 ⇒ **永远睡不着**
-     *   （实测：开局静置 2 秒全部球都醒着、轻推的球跑 3000 步不停）。
-     *   而那个 `v.y` 紧接着就被台面接触冲量抹掉，本来就不代表球的真实运动。
-     */
-    for (const b of this.balls) {
-      const vy = b.v.y;
-      b.motionBefore = Math.max(0, b.vSq - vy * vy) + b.wSq * b.radiusSq;
-    }
-    // 位置积分**之前**的检测：只为「把现有接触交给求解器」，不抛事件 / 不写日志
-    // （事件统一由下面那次「仍在接近」的检测负责，见 `detectContacts` 的说明）。
-    this.detectContacts(false); //               3. 碰撞检测
-    /*
-     * `force = true`：本子步的接触（持续接触 + 新接触）全部求解。
-     *
-     * ⚠️ 这里**不能**沿用「第一个子步 force=true、后续 force=false」（原版的写法）：
-     *    原版重力每物理步只施加一次，持续接触解一次就够；本工程重力按 CCD 子步施加
-     *    （见 `integrateVelocity`），后续子步的 `g·dt_sub` 必须由台面接触抵消，
-     *    否则球每子步下沉 `g·dt_sub²`。
-     *    真正需要「只解新接触」的是**位置积分之后**那一趟（见下面 `force = false`）——
-     *    「撞后地面接触把刚获得的上旋啃掉」正是发生在那一趟。
-     */
-    this.solver.solveList(this.islandManager, true); // 5. 岛式求解
-    const nAwake = this.integratePosition(dt); // 2. 位置/朝向 + 6. 休眠
+  private predVelocities(ball: BallBody, dt: number): void {
+    ball.predictionDirty = false;
+    if (ball.asleep) return;
 
-    // 位置积分后重新检测（**抛出事件 / 写日志**），并**只解新出现的接触**
-    // （原版 TOI 循环里的 `solveList(false)`；`IslandManager` 用「接触对键的差集」
-    //   判定哪些岛含新接触）。持续接触在这一趟不会被重新求解。
-    // `freshPass = true`：这些接触是「本子步刚撞出来的」，原版在 TOI（零穿透）处求解，
-    // 这里不叠加 Baumgarte 穿透偏置、并把位置修正当场结算（见 `Solver.solveList`）。
-    this.detectContacts(true);
-    this.solver.solveList(this.islandManager, false, true);
-
-    this.checkOutOfBounds(); //                  7. 出界检测
-
-    this.nAwakened = nAwake;
-    // 全部球都睡着 → 清空时间累加器，避免醒来时「补跑」一大堆子步
-    if (nAwake === 0) this.accumulator = 0;
-  }
-
-  /**
-   * 第 1 步：速度积分（重力 + 角阻尼 + 滚动阻力）。
-   *
-   * ## 🔴 2026-11：三个量各有各的施加频率
-   *
-   * | 量 | 原版（`predVelocities(stepSize)`） | 本实现 |
-   * |---|---|---|
-   * | 空气角阻尼 `×0.99` | 每物理步 1 次 | `first` 子步 1 次 |
-   * | 滚动阻力削顶 `0.2357 rad/s` | 每物理步 1 次 | `first` 子步 1 次 |
-   * | 重力 `g·dt` | 每物理步 1 次 | **每子步** 1 次 |
-   *
-   * ### 为什么角阻尼 / 滚动阻力必须回到整步口径
-   *
-   * 原来它们写在 `substep()` 里 ⇒ CCD 把一步切成 n 份时被施加 **n 次**
-   * （角阻尼乘 n 次、滚动阻力削 n 份，而且中间还夹着 n 次台面摩擦求解）。
-   * 实测撞前 `w.z` 因此比真靶低 **3.5%**：
-   * 我们 −8.645985 / 真靶 −8.787035（`tools/.smoke-out/_orig-phys-targets.md`）。
-   * 改成「第一个子步按整步量纲施加一次」后是 **−8.7871**（差 0.03%）。
-   *
-   * ### 为什么重力反而不回到整步口径
-   *
-   * 若把整步的重力一次性加上，弹道就退化成 `dt = stepSize` 的一阶欧拉：
-   * 实测抬头飞出的落点会短 ~4%，`test/physics/offTable.test.ts` 与
-   * `shotLog.test.ts` 里整片实测基线都要跟着漂。
-   *
-   * 代价是「持续贴地」的球每个子步都会重新获得 `g·dt_sub` 的法向接近速度，
-   * 所以**位置积分之前**那一次求解必须用 `force = true`（见 `substep` 的说明）——
-   * 否则后续子步的重力没有接触来抵消，球会每子步下沉 `g·dt_sub²`
-   * （这正是 `substep` 上面那段「先求解后积分」反复强调不能碰的护栏）。
-   *
-   * @param dt 本子步时长（秒）
-   * @param first 是否为本物理步的第一个子步
-   */
-  private integrateVelocity(dt: number, first: boolean): void {
     const p = getParams();
     const g = p.gravity;
-    const stepDt = p.solver.stepSize;
-    // 角阻尼「每物理步乘 0.99」⇒ 只在第一个子步施加，后续子步乘 1
-    const wDamp = first ? p.airAngularDamping : 1;
 
-    for (const ball of this.balls) {
-      if (!ball.active || ball.asleep) continue;
+    // 重力（按本段时长累积，与 `Body.step` 里的 `acc.copy(gravity)` 等价）
+    ball.v.x += g.x * dt;
+    ball.v.y += g.y * dt;
+    ball.v.z += g.z * dt;
 
-      // 重力（每子步）
-      ball.v.x += g.x * dt;
-      ball.v.y += g.y * dt;
-      ball.v.z += g.z * dt;
+    // 空气角阻尼（每次调用都乘——原版如此）
+    if (dt > 0) ball.w.scale(p.airAngularDamping);
 
-      // 空气角阻尼（每物理步一次）
-      if (first) ball.w.scale(wDamp);
-
-      /*
-       * ---- 滚动阻力（贴地时）----
-       *
-       * 🔴 2026-11 重写（主人报「母球到后面不容易停下来，微小进动 0.8~1.5 s；
-       *    感觉原版更容易停」）。
-       *
-       * ## 旧实现为什么失效
-       *
-       * 旧代码在这里对 `v` 与 `w` **按同一比例**缩放：
-       * ```ts
-       * const speed = ball.v.length();                      // ← 含重力踢进来的 v.y
-       * const factor = Math.max(0, 1 - (decel / speed) * dt);
-       * ball.v.scale(factor); ball.w.scale(factor);
-       * ```
-       * 问题在于这一步排在**重力之后**（上面 `ball.v.y += g.y * dt`），
-       * 于是 `|v| ≈ 0.318`（只有 y 分量），每步的绝对损耗 `0.19 × 0.0167 = 0.00317`
-       * **98% 落在 `v.y` 上**，而 `v.y` 紧接着被台面接触冲量抹掉 ⇒ 水平方向
-       * 实际只减掉 `0.19 · v_h/|v| ≈ 0.6·v_h` —— 一条**比例阻尼**（指数尾巴），
-       * **永远到不了 0**，只能靠睡眠 EMA 把它判死。实测等效减速：
-       * v0=0.05 我们 **0.0336 m/s²** vs 原版 **0.1105**。
-       *
-       * ## 原版是什么
-       *
-       * 原版在**接触层**累积滚动摩擦角冲量（`1.pretty.js:6195-6212`）：
-       * `rfPower = jn · rollingFriction / armLen`，`rollingFriction = 0.013`（球-布；球-球 0），
-       * 然后在 `predVelocities`（`:7436-7442`）里对 `w` 做**逐分量固定量削顶**
-       * （削到 0、不反向）。它是**库仑**特征：每步削掉一个常量
-       * `rfPower = 0.013·1.5·19·0.0167/0.02625 ≈ 0.2357 rad/s`。
-       *
-       * ## 这一版做什么（最小止血）
-       *
-       * 直接把这个角冲量削顶放到这里（`v` **不碰** —— 线速度由接触摩擦经
-       * 「滚动约束」耦合回来，这正是原版机制）。与原版的差别只是口径：
-       * 原版按 `rfDir` 逐分量削顶，这里沿 `w` 反向整体缩放。
-       *
-       * ## 实测（与原版活靶逐算例对照，`dt = 0.0167`）
-       *
-       * | 初始条件 | 原版 | 旧实现 | 本实现 |
-       * |---|---|---|---|
-       * | 滚动 v0 = 0.1 | 100 步 / 1.670 s | 143 步 | **99 步** |
-       * | 滚动 v0 = 0.05 | 80 步 / 1.336 s | 98 步 | **79 步** |
-       * | 滚动 v0 = 0.02 | 77 步 | 80 步 | **76 步** |
-       * | 纯自旋 w0 = −2.5 | 76 步 | 79 步 | **76 步** |
-       *
-       * 更关键的是「看起来停了却还在动」的时长：原版 0.25~0.52 s，
-       * 旧实现 1.3~1.6 s ⇒ 改后落到原版量级。
-       *
-       * ⚠️ 另有一条**独立**的实测结论：把这块滚动阻力**整个关掉**之后，
-       *    我们与原版的衰减曲线**逐点一致、静止步数完全相同**
-       *    （v0=0.1 → 390/390 步、v0=0.05 → 163/163 步，`|v|/|w|` 最大差 3.5e-8）
-       *    ⇒ 除滚动阻力外，两条管线等价。所以这一处就是「停不下来」的全部原因。
-       */
-      // 滚动阻力削顶：**每物理步只做一次**，且按整步量纲算削顶量
-      // （原来在子步里按子步 dt 削，削顶量被切成 n 份、又和中间的摩擦求解交替，
-      //   实测撞前 w.z 比真靶低 3.5%）。
-      if (first && ball.onGround) {
-        const wLen = ball.w.length();
-        if (wLen > 0) {
-          // `0.013` = 原版球-布的 `rollingFriction`（球-球是 0），由原版线上活靶实测确认。
-          const chop = (0.013 * ball.mass * Math.abs(g.y) * stepDt) / ball.radius;
-          ball.w.scale(Math.max(0, wLen - chop) / wLen);
-        }
+    // 滚动阻力削顶（贴地时；`0.013` = 原版球-布的 `rollingFriction`）
+    if (ball.onGround && dt > 0) {
+      const wLen = ball.w.length();
+      if (wLen > 0) {
+        const chop = (0.013 * ball.mass * Math.abs(g.y) * dt) / ball.radius;
+        ball.w.scale(Math.max(0, wLen - chop) / wLen);
       }
-
-      ball.updateVProps();
-      ball.updateVState();
     }
+
+    ball.updateVProps();
+    ball.updateVState();
   }
 
   /**
-   * 第 2 步：位置与朝向积分（并在内部完成第 6 步的休眠判定）。
+   * 「这个接触对已经在静止接触中吗」——TOI 扫描的 `resting` 谓词。
+   *
+   * ⚠️ **同时查两处**：
+   * 1. `IslandManager.isResting`：当前轮的离散接触（球-面/球-球的重叠对）；
+   * 2. `publishedPairs`：本步已经由 TOI 发布的撞击对（即便它因为零穿透
+   *    而没被离散检测收进 `actings`）。
+   *
+   * 第 2 条是**必须**的，否则零穿透接触会被反复当成新撞击发布
+   * （见 `publishedPairs` 的实测说明）。
+   */
+  private readonly restingCallback = (a: number, b: number): boolean =>
+    this.publishedPairs.has(a * PAIR_STRIDE + b) || this.islandManager.isResting(a, b);
+
+  /**
+   * 扫一遍 TOI 队列，把新发现的撞击压进 `pendings`。
+   *
+   * 逐字对应原版 `1.pretty.js:7794-7801`：
+   *
+   * ```js
+   * if (0 !== h.length) {                       // h = qCDSP
+   *   for (...) s.updateSPToi(h[t], this.meshBody, a, e, i);
+   *   h.length = 0
+   * }
+   * if (this.nRechecks && this.flushRechecks(d, C), 0 !== d.length) {   // d = qCDSS
+   *   for (...) s.updateSSToi(d[n], t, r, e, p, C, i), p.push(d[n].uid);
+   *   d.length = 0, p.length = 0
+   * }
+   * ```
+   *
+   * ## ⚠️ 与那份实现的三处**有意差异**（逐条记录）
+   *
+   * 1. **没有 `flushRechecks`**。原版用它处理「上一轮扫出来、但当前 TOI 落在
+   *    本轮预算之外」的接触（`life > 0` 的那些）。本工程改成**每轮把
+   *    `qCDSP/qCDSS` 里的球全部重扫一遍**——语义覆盖相同（都会重新算 TOI），
+   *    代价是每轮多扫一次。见最终报告「做不到逐位对齐」一节。
+   * 2. **球-球扫描排在球-面扫描之后**（原版顺序相同），但原版中间夹着
+   *    `flushRechecks`；本工程两者紧邻。
+   * 3. `qCDSP/qCDSS` 为空时直接返回（原版靠两个 `if` 分别判）。
+   *
+   * @param budget 本轮的 TOI 预算（秒）。strict 模式下 = 本步剩余时间
+   */
+  private rescanToi(budget: number): void {
+    // ---- 球-面 ----
+    if (this.qCDSP.length !== 0) {
+      const ballQueue = this.qCDSP;
+      const out = _spOut;
+      for (let i = 0; i < ballQueue.length; i++) {
+        const n = this.ccd.scanSPToi(
+          ballQueue[i],
+          this.meshBody,
+          this.restingCallback,
+          out,
+          this.acquireSP,
+        );
+        for (let k = 0; k < n; k++) this.pendings.add(out[k]);
+      }
+      ballQueue.length = 0;
+    }
+
+    // ---- 球-球 ----
+    if (this.qCDSS.length !== 0) {
+      const ballQueue = this.qCDSS;
+      const out = _ssOut;
+      for (let i = 0; i < ballQueue.length; i++) {
+        const ball = ballQueue[i];
+        const n = this.ccd.scanSSToi(
+          ball,
+          this.balls,
+          this.restingCallback,
+          this.ssSkips,
+          budget,
+          out,
+          this.acquireSS,
+        );
+        for (let k = 0; k < n; k++) this.pendings.add(out[k]);
+        this.ssSkips.push(ball.uid);
+      }
+      ballQueue.length = 0;
+      this.ssSkips.length = 0;
+    }
+  }
+
+  /** 从接触池借一个球-球接触（作为回调传给 `CcdPlanner`，避免每轮闭包分配） */
+  private readonly acquireSS = (): SSContact => this.toiPool.acquireSS();
+  /** 从接触池借一个球-面接触 */
+  private readonly acquireSP = (): SPContact => this.toiPool.acquireSP();
+
+  /**
+   * 位置与朝向积分（并在内部完成休眠判定）。
+   *
+   * 原版是 `ball.step(consumed)` 直接调用——本工程的 `Body.step` 与之逐行对应
+   * （含 `peneOffset` 补偿与 EMA 休眠），所以这里是薄封装。
    *
    * @returns 积分后仍**醒着**的球数
    */
@@ -605,7 +1030,7 @@ export class World {
   // ------------------------------------------------------------ 碰撞检测
 
   /**
-   * 第 3 步：碰撞检测。
+   * 离散碰撞检测（原版 `CCD.initIslands` + `CCD.updateIsland` 的合并等价物）。
    *
    * 来源：docs/06 §9.2（结构）+ 本文件对「接触点」的补全（见 `geometry.ts`）
    *
@@ -616,19 +1041,20 @@ export class World {
    *    会随对象地址变化，破坏「同状态跑两次逐位一致」的确定性要求
    *    （docs/10 §3.3）。
    *
-   * @param emitEvents 是否抛出事件 / 写击球日志（默认 true）。
+   * ## 🔴 2026-11（TOI 切分）：每个 TOI 轮次都调用一次
    *
-   *   `World.substep()` 每个子步检测**两次**：位置积分之前一次（`emitEvents = false`）、
-   *   位置积分之后一次（`emitEvents = true`）。这样做的原因是**事件必须发生在求解之前**：
+   * 原来（子步细分）每个子步调用两次；现在**每个 TOI 轮次调用一次**
+   * （见 `internalStep` 第 ① 步）。它同时完成两件事：
    *
-   *   - 位置积分后检测到的「球-球接触」此刻还**在接近**（`getCloseSpeed() < 0`），
-   *     击球日志的 `firstHits` / `contactEvents` 判据（`closingSpeed > CONTACT_APPROACH_EPS`）
-   *     才能成立；
-   *   - 若把事件挂在「下一子步开头」的检测上，那时冲量已经施加，两球在分开，
-   *     判据会全部落空（实测：满力开球 `cueBallHitAnything === false`、`firstHits` 为空）。
+   * 1. 重建 `actings`（本工程的「静止接触集合」）——这是台面接触在
+   *    `ball.step()` 之后**不会失效**的唯一保证（见 `internalStep` 的实测说明）；
+   * 2. 刷新 `islandManager` 的 resting 对集合，供 TOI 扫描跳过持续接触。
    *
-   *   两次检测看到的位置序列是**同一串**（只有 `integratePosition` 会改位置），
-   *   所以事件总数与「每子步只检测一次」时完全一致，不存在重复上报。
+   * @param emitEvents 是否抛事件 / 写击球日志。
+   *
+   *   **只有本物理步的第一轮为 true**：`nKissed` 统计的是「碰到的**不同球数**」，
+   *   每轮都上报会把同一个接触反复计入（实测会让 `firstHits` 出现重复项）。
+   *   TOI 路径发现的新撞击由 `internalStep` 第 ④b 步单独上报（`emitContactEvent`）。
    */
   detectContacts(emitEvents = true): void {
     const pool = this.contactPool;
@@ -636,10 +1062,9 @@ export class World {
 
     const balls = this.balls;
     const groups = this.meshBody;
-    const cue = this.cueBall;
 
     // 击球日志：贴着的球一旦分开，「初始相贴」状态即失效（纯记录）
-    if (emitEvents) this.shotLogRecorder.checkSeparations(cue);
+    if (emitEvents) this.shotLogRecorder.checkSeparations(this.cueBall);
 
     // ---- 1. 球-球 ----
     for (let i = 0; i < balls.length; i++) {
@@ -655,6 +1080,7 @@ export class World {
 
         const c = pool.acquireSS();
         c.resetWithBiBj(a, b);
+        c.freeze();
 
         // 唤醒：只要有一颗在动，另一颗就不能继续睡
         // （沉睡球的 step() 会直接返回，冲量施加了也不会体现到位置上）
@@ -663,49 +1089,20 @@ export class World {
           b.wakeUp();
         }
 
-        if (!emitEvents) continue;
-
-        // 母球碰到球 → 记录结果并抛出事件
-        //
-        // ⚠️ `nKissed` 统计的是**不同的球数**，不是接触次数：
-        //    两球贴上之后接触会连续存在很多步，按接触计数会得到荒谬的数字。
-        if (cue && (a === cue || b === cue)) {
-          const other = a === cue ? b : a;
-          const idx = balls.indexOf(other);
-
-          // 击球日志：每一对球-球接触都交给记录器（它自己按接近速度判「算不算撞上」）。
-          // ⚠️ 放在 M2 的 kissedFlags 去重**之外**：日志语义不应受去重影响
-          //    （相贴打离时本引擎会检出一次静止接触，去重会把它当成「已经碰过」）。
-          this.shotLogRecorder.noteCueContact(cue, other);
-
-          if (!this.kissedFlags.has(idx)) {
-            this.kissedFlags.add(idx);
-            this.result.nKissed = this.kissedFlags.size;
-            if (this.result.firstKissIndex < 0) {
-              this.result.firstKissIndex = idx;
-              this.onFirstKiss?.(other);
-            }
-          }
-        }
-
-        // 击球日志（M3-2b）：球-球接触事件。记录器内部**只保留白球参与**的那些
-        // （插件 `recordSolvedContact()` 第 1249–1269 行的口径），非母球的
-        // 球-球碰撞会被它自己过滤掉；所以这里可以对每一对放心调用。
-        this.shotLogRecorder.noteContact(a, b, this.evolution);
-
-        this.onTouchPresolve?.(c);
+        if (emitEvents) this.emitContactEvent(c);
       }
     }
 
-    // 击球日志：结算本次检测里「同时」碰到的球（纯记录）
     if (emitEvents) this.shotLogRecorder.commitStepHits();
 
     // ---- 2. 球-面 ----
     for (let i = 0; i < balls.length; i++) {
       const ball = balls[i];
-      if (!ball.active || ball.asleep) continue;
+      if (!ball.active) continue;
 
-      // 贴地状态每子步重算（滚动摩擦的前提）
+      // 贴地状态每轮重算（滚动摩擦的前提）。
+      // ⚠️ 不过滤 `asleep`：沉睡球也有台面接触，把它排除会让它下一步「没有支撑」
+      //    而在第一帧下沉（原版 `updateIsland` 同样不跳过沉睡球——`dcdSP` 只看几何）。
       ball.onGround = false;
 
       for (let g = 0; g < groups.length; g++) {
@@ -731,25 +1128,71 @@ export class World {
 
           const c = pool.acquireSP();
           c.resetRestingWithPeneCP(ball, poly, dist - ball.radius, this._closest);
+          c.freeze();
 
           if (poly.ground) ball.onGround = true;
-          if (!emitEvents) continue;
-
-          if (!poly.ground) {
-            this.onCushionHit?.(ball, poly);
-            // 击球日志：白球吃到非台面接触 → 之后的推动不算「初始推杆」（纯记录）；
-            // M3-2b 起同一次调用还会记一条库边接触事件（供 evaluateJump 的例外 20(c)，
-            // 记录器内部按 `ground/tunnel/end` 与法线倾角过滤，见 ShotLog.ts）。
-            this.shotLogRecorder.noteCueCushion(cue, ball, poly, this.evolution);
-          }
-
-          this.onTouchPresolve?.(c);
+          if (emitEvents) this.emitContactEvent(c);
         }
       }
     }
 
     // ---- 3. 按接触集合重建岛 ----
     this.islandManager.buildIslands(pool.active);
+  }
+
+  /**
+   * 抛出一个接触的事件 / 写击球日志（**唯一的**事件出口）。
+   *
+   * 拆出这个方法是为了让 TOI 路径也能产生事件：离散检测在每个物理步开头跑一次，
+   * 而真正的**新撞击**是 `PendingStack` 在 TOI 处发现的（`internalStep` 第 ④b 步）。
+   * 两条路径共用这一处，事件口径才一致。
+   *
+   * ⚠️ `onTouchPresolve` **不由本方法抛**：它同时是预测器的求解回调，
+   *    而预测器的语义是「`solveList` 里解到这个接触时中断」。
+   *    调用方（`internalStep` 的 TOI 发布点）在合适的时机单独调它。
+   */
+  private emitContactEvent(c: Contact): void {
+    if (c.isSS) {
+      // 球-球的 `bi` / `bj` 两侧都是球（`Contact.bi` 的类型是 `BallBody`，
+      // 而 `bj` 在基类里是通用 `Body`，所以这里只对 `bj` 做断言）。
+      const a = c.bi;
+      const b = c.bj as BallBody;
+      const cue = this.cueBall;
+
+      if (cue && (a === cue || b === cue)) {
+        const other = a === cue ? b : a;
+        const idx = this.balls.indexOf(other);
+
+        // 击球日志：每一对球-球接触都交给记录器（它自己按接近速度判「算不算撞上」）。
+        // ⚠️ 放在 kissedFlags 去重**之外**：日志语义不应受去重影响
+        //    （相贴打离时本引擎会检出一次静止接触，去重会把它当成「已经碰过」）。
+        this.shotLogRecorder.noteCueContact(cue, other);
+
+        if (!this.kissedFlags.has(idx)) {
+          this.kissedFlags.add(idx);
+          this.result.nKissed = this.kissedFlags.size;
+          if (this.result.firstKissIndex < 0) {
+            this.result.firstKissIndex = idx;
+            this.onFirstKiss?.(other);
+          }
+        }
+      }
+
+      // 击球日志（M3-2b）：球-球接触事件。记录器内部**只保留白球参与**的那些
+      // （插件 `recordSolvedContact()` 第 1249–1269 行的口径），非母球的
+      // 球-球碰撞会被它自己过滤掉；所以这里可以对每一对放心调用。
+      this.shotLogRecorder.noteContact(a, b, this.evolution);
+      return;
+    }
+
+    const ball = c.bi;
+    const poly = c.bj as PolyBody;
+    if (poly.ground) return;
+    this.onCushionHit?.(ball, poly);
+    // 击球日志：白球吃到非台面接触 → 之后的推动不算「初始推杆」（纯记录）；
+    // M3-2b 起同一次调用还会记一条库边接触事件（供 evaluateJump 的例外 20(c)，
+    // 记录器内部按 `ground/tunnel/end` 与法线倾角过滤，见 ShotLog.ts）。
+    this.shotLogRecorder.noteCueCushion(this.cueBall, ball, poly, this.evolution);
   }
 
   // ------------------------------------------------------------ 出界 / 落袋

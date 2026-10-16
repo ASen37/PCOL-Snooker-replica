@@ -61,6 +61,15 @@ export class PolyBody extends Body {
   /** 纹理坐标（8 个值 = 4 个顶点） */
   uv: number[] = [];
 
+  /**
+   * 是否有自定义接触法线处理器（原版 `Polygon.hasCustomNormalHandler`）。
+   *
+   * 原版用它给**台布**做卷边法线（`customNormalHandler`）；本工程的台布是纯平面，
+   * 所以恒为 `false`。保留这个字段是为了让 `SPContact.resetPending` 的分支
+   * 与原版 `resetPendingWithToiPeneCP / ...Normal` 的结构一一对应。
+   */
+  hasCustomNormalHandler = false;
+
   /** AABB 尺寸（懒计算） */
   size: Vec3 | null = null;
 

@@ -8,6 +8,7 @@ import type { IslandManager } from './IslandManager.js';
 /** 求解过程中的回调；返回 true 表示中断求解（预测器用它捕获首次撞击） */
 export type SolveCallback = (contact: Contact) => boolean;
 
+
 /** 求解统计（对应 docs/08 §2.4 的原版调试面板指标） */
 export interface SolveStats {
   /** 本步求解的岛数 */

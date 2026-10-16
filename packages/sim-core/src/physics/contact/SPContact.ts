@@ -96,4 +96,42 @@ export class SPContact extends Contact {
   override getOverlap(): number {
     return -this._penetration;
   }
+
+  /**
+   * 用**精确 TOI 时刻的位形**初始化一个待定球-面接触。
+   *
+   * 逐字对应原版 `SpherePolyContact.resetPendingWithToiPeneCP / ...Normal`
+   * （`1.pretty.js:9181` / `9184`）：
+   * ```js
+   * resetPendingWithToiPeneCP(bi, poly, toi, pene, closestPoint) {
+   *   this.resetWithBiBj(t, e), this.toi = i,
+   *   this._penetration = s > -r ? 0 : s, this.cdRoundI = t.cdRound,
+   *   this.life = 0, this.contactPoint.copy(n),
+   *   this.normalUpdateHandler = this.normalUpdateCP, this.markNormalDirty()
+   * }
+   * ```
+   *
+   * ⚠️ **零穿透**（`pene` 恒为 0）：TOI 处球心到平面/最近点的距离恰好等于半径。
+   *
+   * ⚠️ 球-面**只有球一侧**有 `cdRound`（原版 `SpherePolyContact` 不覆写
+   *    `isOutdated`，用的是基类只查 `bi` 的那一版）——所以这里不碰 `cdRoundJ`。
+   *
+   * `customNormalHandler`（台布的「卷边」法线）在本工程尚未实现，因此
+   * `hasCustomNormalHandler` 恒为假，走的是 `...Normal` 那一支。
+   *
+   * @param toi 撞击时刻（秒，相对本轮起点）
+   * @param normal 撞击时刻的面法线（`resetPendingWithToiPeneNormal` 的口径）
+   */
+  resetPending(toi: number, normal: Readonly<Vec3>): void {
+    this.toi = toi;
+    this._penetration = 0;
+    this.cdRoundI = this.bi.cdRound;
+    this.life = 0;
+    this.markedAsKilled = false;
+    // 法线直接用撞击时刻的面法线（原版 resetPendingWithToiPeneNormal 的第 5 参）
+    this._normal.copy(normal);
+    this.faceNormal.copy(normal);
+    this.contactPoint.copy(this.bi.position).addScaled(normal, -this.bi.radius);
+    this.updateForceArm();
+  }
 }

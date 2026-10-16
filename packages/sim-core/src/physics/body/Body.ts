@@ -46,8 +46,35 @@ export abstract class Body {
   collisionGroup = 1;
   collisionMask = 0;
 
-  /** CCD 轮次计数 */
+  /**
+   * **连续碰撞检测轮次**（原版 `RigidBody.cdRound`）。
+   *
+   * `World.internalStep` 每把一颗球放进 `qCDSP`（扫球-面 TOI）/ `qCDSS`
+   * （扫球-球 TOI）队列就 `cdRound++`；接触对象在 `resetPending*` 里记下
+   * 当时的 `cdRound`，于是 `Contact.isOutdated()` 就能判出
+   * 「这个待定/静止接触是不是本轮的产物」——本轮没被重新扫到的自动作废。
+   *
+   * ⚠️ 这是**唯一**的用法（`1.pretty.js:7791 / 7818` 两处 `cdRound++`），
+   *    与球的速度缓存无关，不要拿它当版本号用。
+   */
   cdRound = 0;
+
+  /**
+   * 速度是否需要在本步「再预测一次」（原版 `RigidBody.predictionDirty`）。
+   *
+   * 原版 `predVelocities()` 开头无条件置 `false`，并且只在**碰撞冲量**路径上
+   * 被人为置 `true`（`CCD.updateIsland` 里「静止接触失效」那次，
+   * `1.pretty.js:7207`）；TOI 循环里时间推进到某个撞击之后，
+   * `1.pretty.js:7814` 只对仍为 `true` 的球跑 `predVelocities(dt − elapsed)`。
+   *
+   * ⚠️ 本工程**保留这个字段但不用它做过滤**：我们的求解器不写
+   *    「静止接触失效」这个事件（见 `World.internalStep` 的说明），
+   *    所以那一趟会对**全部**醒着的球跑一遍剩余时间的速度积分——
+   *    与原版「步首 predVelocities(dt) + 每段 predVelocities(剩余)」的
+   *    重力累积口径保持一致（总时长恰为本步 `dt`）。
+   */
+  predictionDirty = false;
+
   /** 速度变更计数（用于缓存失效） */
   vChangedCount = 0;
 

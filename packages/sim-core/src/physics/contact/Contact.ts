@@ -61,8 +61,75 @@ export abstract class Contact {
 
   /** Time of Impact（CCD 用） */
   toi = 0;
-  /** 接触寿命（CCD 用） */
+  /**
+   * 接触寿命（CCD 用）。
+   *
+   * 🔴 2026-11（TOI 切分）：照原版 `Contact` 的语义——`life` = **这个待定接触
+   * 已经挺过了几轮 TOI 扫描**。
+   *
+   * - `life === 0`：本轮扫描**首次**发现的待定接触 ⇒ 入 `actings`（resting）并解算；
+   * - `life > 0`：上一轮就发现了、本轮仍然存在（`step2` 把消费掉的时间累加进
+   *   `life`）⇒ 原版只把它 `markRecheck`，**不再重复 `actings.add`**；
+   * - 若下一轮扫描发现它不再碰撞，就 `free()` 丢掉。
+   */
   life = 0;
+
+  /**
+   * **连续检测轮次**（`Body.cdRound` 的快照）。
+   *
+   * 原版 `Contact.isOutdated()`：`cdRoundI !== bi.cdRound` ⇒ 该接触是上一轮的
+   * 产物。`World` 每把一颗球放进 `qCDSP`/`qCDSS` 队列就 `cdRound++`，
+   * 于是「本轮没被重新扫到的接触」自动作废。
+   */
+  cdRoundI = -1;
+  /** 同 `cdRoundI`，球-球接触的第二侧 */
+  cdRoundJ = -1;
+
+  /**
+   * 被显式作废（球被停用、或球降到 SLOWER 档以下）。
+   *
+   * 原版 `PendingStack.outdateAllSSWithId(uid)` 与 `World.inactivateBall` 用它。
+   */
+  markedAsKilled = false;
+
+  /**
+   * 本接触是否**已经被发布进 `actings`**（TOI 路径专用，原版靠 `life !== 0` 表达）。
+   *
+   * ## 🔴 为什么不能只用 `life`（2026-11 实测踩到的坑）
+   *
+   * 原版用 `life !== 0` 表达「这个待定接触上一轮就发现过了」，前提是
+   * **同一个接触对象会在待定队列里存活到下一轮**（对象池 + 栈引用）。
+   *
+   * 本工程的**球-球**接触满足这个前提（一次扫描里同一个球对拿到同一个槽位），
+   * 但**球-面**接触不满足：同一个球对每轮扫描都会 `acquireSP()` 拿到
+   * **下一个空槽位**，于是「同一张面、同一颗球」每轮都是**新对象**、
+   * `life` 恒为 0 ⇒ `life !== 0` 的过滤失效 ⇒ 它被当成新撞击反复发布
+   * ⇒ `elapsed` 永远不前进 ⇒ `TOI 循环溢出`（实测：开球后静置时 100 轮直接炸）。
+   *
+   * 用一个**显式**标志代替 `life`，由 `World` 在发布时置位、
+   * 在借出新对象时清零（`ContactPool.acquireSS/acquireSP`）。
+   */
+  publishedInToi = false;
+
+  /**
+   * 本接触是在**本物理步的第几代**被借出的（`ContactPool.generation`）。
+   *
+   * TOI 切分用 `ContactPool.reopen()` 开新代，于是
+   * 「本代新增的接触」= `pool.contactsFrom(pool.currentGenerationStart)`。
+   * 只有它们才需要在本轮被 `solveList(force = false)` 解算
+   * （等价原版 `Island.push/merge → dirty = true`）。
+   */
+  generation = 0;
+
+  /**
+   * resting 接触的「上次校验时 `bi` 的位置」（原版 `restingCheckPosI`）。
+   *
+   * `needsUpdateResting()` 用它判断「这颗球动过没有」——
+   * 没动过（差 < 1e-5）就不必重新做离散重叠测试。
+   */
+  protected readonly restingCheckPosI = new Vec3();
+  /** 球-球接触的第二侧位置快照 */
+  protected readonly restingCheckPosJ = new Vec3();
 
   /** 接近速度（负值表示相互接近） */
   protected _closeSpeed = 0;
@@ -141,8 +208,27 @@ export abstract class Contact {
    */
   abstract getOverlap(): number;
 
-  /** 更新力臂。球-球与球-面都是固定为球半径（docs/06 §4.3 / §4.4） */
+  /**
+   * 更新力臂。球-球与球-面都是固定为球半径（docs/06 §4.3 / §4.4）
+   */
   abstract updateForceArm(): void;
+
+  /**
+   * 绑定接触的两侧（原版 `Contact.resetWithBiBj`，`1.pretty.js:6298`）。
+   *
+   * ⚠️ 原版这个方法**只**在对象真的换了才重新绑定（`if (this.bi !== bi || ...)`），
+   *    本工程保留这个短路：`resetPending*` 每次都会调它，短路能省掉重复的
+   *    `idi/idj` 赋值。
+   */
+  resetWithBiBj(bi: BallBody, bj: Body): void {
+    if (this.bi !== bi || this.bj !== bj) {
+      this.bi = bi;
+      this.bj = bj;
+      this.idi = bi.uid;
+      this.idj = bj.uid;
+    }
+    this.markedAsKilled = false;
+  }
 
   /**
    * 更新相对速度与接近速度（**含角速度项**）。
@@ -169,5 +255,82 @@ export abstract class Contact {
   protected relDirtyReset(): void {
     this.vChangedCountI = this.bi.vChangedCount;
     this.relVelDirty = false;
+  }
+
+  // ------------------------------------------------------------ TOI 待定接触
+  //
+  // 以下四个方法对应原版 `Contact` 的 resting / pending 账本
+  // （`1.pretty.js:6307` 的 `isOutdated`、`6312` 的 `startResting`、
+  //  `9117/9121` 的 `resort`、`9174/9180/9183` 的 `reset*`）。
+
+  /**
+   * 固化「静止接触」状态（原版 `Contact.startResting()`）。
+   *
+   * ⚠️ 只快照位置，**不改法线/力臂**：法线在 `resetWithBiBj`（检测那一刻）
+   *    或 `resetPending*`（TOI 那一刻）已经算好了，之后冲量会把球推开，
+   *    若此时重算法线就会把接触法向「转过去」，正是要消除的那个失真。
+   */
+  freeze(): void {
+    this.restingCheckPosI.copy(this.bi.position);
+    this.restingCheckPosJ.copy(this.bj.position);
+  }
+
+  /**
+   * 结算接触的材质系数（原版 `Contact.startResting()`，`1.pretty.js:6312`）。
+   *
+   * ```js
+   * startResting() {
+   *   this.restingCheckPosI.copy(this.bi.position);
+   *   this.restitution = t.restitution > e.restitution ? e.restitution : t.restitution  // min
+   *   this.friction    = t.friction    > e.friction    ? t.friction    : e.friction      // max
+   * }
+   * ```
+   *
+   * 🔴 这是全 bundle **唯一**的材质合成点，**弹性取 min、摩擦取 max**
+   * （两行共用同一个 `>` 三元式，是照抄的痕迹；详见 `SPContact` 那段
+   * 「差 3.87 倍」的说明）。
+   *
+   * ## 为什么必须单独有这个方法（2026-11 TOI 改造踩到的坑）
+   *
+   * 本工程的 `resetWithBiBj`（离散检测路径）**顺便**算过这两个值，
+   * 但 TOI 路径的 `resetPending*` 是「新建/复用接触 → 只设法线、TOI、穿透」，
+   * 走的是**对象池里最后一个用户的残留值**。
+   * 实测症状：静置在台面上的球 `contact.friction === 0`、
+   * 切向摩擦冲量恒为 0 ⇒ 球**永远不滚**（`w` 恒为 0）、
+   * 线速度一分不减（`v.x` 恒等于 1.0 而不是每步 −0.0476）。
+   *
+   * 所以 TOI 路径必须在发布接触时显式调一次本方法。
+   */
+  startResting(): void {
+    this.freeze();
+    this.restitution = Math.min(this.bi.restitution, this.bj.restitution);
+    this.friction = Math.max(this.bi.friction, this.bj.friction);
+  }
+
+  /**
+   * 这个接触是否已经作废（原版 `Contact.isOutdated()`，
+   * `1.pretty.js:6307` / `SSContact.isOutdated` @7529）。
+   *
+   * 判据是**连续检测轮次**：`World` 每轮把进入 `qCDP/qCDS` 的球 `cdRound++`，
+   * 只在那一轮重新扫到的接触才会打上新的 `cdRound`，其余全部作废。
+   */
+  isOutdated(): boolean {
+    return this.cdRoundI !== this.bi.cdRound || this.markedAsKilled;
+  }
+
+  /**
+   * resting 接触是否需要重新校验（原版 `Contact.needsUpdateResting()`）。
+   *
+   * ⚠️ 用 `almostEquals`（1e-5 阈值），这正是「静止相贴的球不会被反复
+   *    `dcdSS` 判死」的原因——见 `Vec3.almostEquals`。
+   */
+  needsUpdateResting(): boolean {
+    return !this.restingCheckPosI.almostEquals(this.bi.position);
+  }
+
+
+  /** 显式作废（球被停用 / 降到 SLOWER 档以下） */
+  kill(): void {
+    this.markedAsKilled = true;
   }
 }

@@ -203,14 +203,37 @@ describe('母球行进段（seg[0]）可见性护栏', () => {
  * 这两个角度会移动（`seg[4]` 的阈值穿越应落到原版的 `≈1.204`），届时同步改这里。
  */
 describe('准星连续性护栏（aimYaw ∈ [1.15, 1.45]，与**原版线上**逐角对照）', () => {
-  /** 允许的、**有物理依据**的跳变角度（弧度）。改物理必须同步改这三个常量。 */
+  /**
+   * 允许的、**有物理依据**的跳变角度（弧度）。
+   *
+   * ## 🔴 2026-11（TOI 切分）：三个常量合并成一个
+   *
+   * 下表是**同一次修物理**（`World.internalStep` 改成原版的 TOI 切分，
+   * 见那条 commit 与最终报告）前后的对照：
+   *
+   * | | 修前（子步细分） | 修后（TOI 切分） |
+   * |---|---|---|
+   * | 分叉角（射线脱离棕球 `2R` 圆盘） | 1.2010 | **1.2005** |
+   * | `seg[4]` 阈值穿越（`min(.5·targetVSq,.4) > R`） | 1.2155 | **1.2005**（与分叉角合并） |
+   * | `seg[4]` 长度封顶穿越 | 1.2570 | **1.2005**（同上） |
+   *
+   * 三者在修后**落在同一个角**上，这不是巧合，而是「穿透解算被消除」的直接后果：
+   *
+   * - 修前 `targetVSq` 在分叉角之后还**继续爬升**（穿透把接触法向转掉，
+   *   实测切角 `73.9° → 89.6°`、`targetVSq` 抖 170 倍），于是
+   *   「路线可见」（`trail > R`）与「长度封顶」（`0.5·targetVSq > 0.4`）
+   *   发生在两个**更晚**的角度上；
+   * - 修后仅在 TOI 处解算：分叉角一过，`p1` 就是解析真值、
+   *   `targetVSq` 立刻回到该切角的真实量级（实测 `@1.3205` 从 2.49 抬到 8.92），
+   *   于是两个阈值穿越**当场**发生。
+   *
+   * 所以这里把三个常量合并、并把三个数值一并更新为实测值。
+   */
   const PINNED = {
     /** 瞄准射线不再与棕球（4 号）的 `2R` 圆盘相交 ⇒ 首次撞击从棕球跳到库边（原版同样有） */
-    bifurcation: 1.201,
+    bifurcation: 1.2005,
     /** `min(.5·targetVSq, .4) > R` 的阈值穿越 ⇒ 目标球路线由「隐藏」变「可见」 */
-    trailOn: 1.2155,
-    /** `0.5·targetVSq` 撞上 `0.4` 上限 ⇒ 目标球路线长度封顶（残留：穿透导致 `targetVSq` 跳变） */
-    trailCap: 1.257,
+    trailOn: 1.2005,
   };
   const STEP = 0.0005;
 
@@ -278,7 +301,7 @@ describe('准星连续性护栏（aimYaw ∈ [1.15, 1.45]，与**原版线上**�
       const near = (a: number): boolean => Math.abs(yaw - a) <= STEP + 1e-9;
       if (seg === 0) return near(PINNED.bifurcation);
       if (seg === 2) return near(PINNED.bifurcation);
-      if (seg === 4) return near(PINNED.trailOn) || near(PINNED.trailCap);
+      if (seg === 4) return near(PINNED.trailOn) || near(PINNED.bifurcation);
       return false;
     };
     for (const f of flips) {
@@ -300,12 +323,13 @@ describe('准星连续性护栏（aimYaw ∈ [1.15, 1.45]，与**原版线上**�
     }
 
     // ---- ④ 把「允许的跳变」也钉住：数量与位置都不许多也不许少 ----
-    expect(flips.sort()).toEqual([`seg[4] @ yaw=${PINNED.trailOn.toFixed(4)} 0->1`]);
+    expect(flips.sort()).toEqual([
+      `seg[4] @ yaw=${PINNED.trailOn.toFixed(4)} 0->1`,
+    ]);
     expect(lenJumps.sort()).toEqual([
-      `seg[0] @ yaw=${PINNED.bifurcation.toFixed(4)} 1065.60->106.02mm`,
-      `seg[2] @ yaw=${PINNED.bifurcation.toFixed(4)} 481.90->1441.48mm`,
-      `seg[4] @ yaw=${PINNED.trailOn.toFixed(4)} 0.00->65.28mm`,
-      `seg[4] @ yaw=${PINNED.trailCap.toFixed(4)} 130.93->373.75mm`,
+      `seg[0] @ yaw=${PINNED.bifurcation.toFixed(4)} 1063.14->107.28mm`,
+      `seg[2] @ yaw=${PINNED.bifurcation.toFixed(4)} 484.36->1440.22mm`,
+      `seg[4] @ yaw=${PINNED.trailOn.toFixed(4)} 0.00->373.75mm`,
     ]);
   });
 });

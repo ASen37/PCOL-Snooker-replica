@@ -30,6 +30,20 @@ export class ContactPool {
   private tipUsed = 0;
 
   /**
+   * **接触代**（TOI 切分用）。
+   *
+   * 一个物理步里接触池会被「重新打开」若干次（`reopen()`）：
+   * 每轮 TOI 扫描新发现的接触追加在池尾。`generation` 就是这些轮次的编号，
+   * `generationStart` 是本代第一个接触的下标。
+   *
+   * 用途：**把「本轮新发现的接触」与「已在 `actings` 里的持续接触」分开**——
+   * 只有前者才需要在本轮被 `solveList(force = false)` 解算
+   * （原版 `Island.push/merge → dirty = true` 的等价物）。
+   */
+  generation = 0;
+  private generationStart = 0;
+
+  /**
    * 本步枚举到的接触，**按加入顺序**。
    *
    * ⚠️ 顺序必须确定：碰撞检测按「球 uid 升序 × 多面体 uid 升序」枚举，
@@ -41,12 +55,51 @@ export class ContactPool {
   peakSS = 0;
   peakSP = 0;
 
-  /** 每步开始时调用：只重置计数，不释放对象 */
+  /** 每步开始时调用：重置计数与代，**不释放对象** */
   beginStep(): void {
     this.ssUsed = 0;
     this.spUsed = 0;
     this.tipUsed = 0;
+    this.generation = 0;
+    this.generationStart = 0;
     this._active.length = 0;
+  }
+
+  /**
+   * 重新打开池（TOI 切分用）：新的接触从当前游标继续分配，
+   * 且被标为**下一个代**。
+   *
+   * 于是 `contactsFrom(generationStart)` 就是「上一代之后新增的接触」。
+   * 原有的接触对象既不被回收也不被改写（它们立刻成为 `actings` 的成员）。
+   */
+  reopen(): void {
+    this.generation++;
+    this.generationStart = this._active.length;
+  }
+
+  /** 从第 `from` 个开始枚举本步已借出的接触（TOI 切分用来取「新接触」） */
+  contactsFrom(from: number): readonly Contact[] {
+    return this._active.slice(from);
+  }
+
+  /**
+   * **隔离接触池的游标复位**（TOI 路径专用）。
+   *
+   * `ContactPool` 的 `ssPool[i]` / `spPool[i]` 是按「第几次借出」分配的稳定槽位。
+   * TOI 扫描每轮都从槽位 0 重新开始借（见 `World.rescanToi` 前的 `resetCursors()`），
+   * 所以只要**两次借出的遍历顺序一致**，同一个接触对每轮拿到的就是**同一个对象**——
+   * 这正是原版「`pendings` 里的接触对象跨轮稳定」的等价物。
+   *
+   * 与 `beginStep()` 的区别：**不**清空 `_active`，也不动 `generation`。
+   */
+  resetCursors(): void {
+    this.ssUsed = 0;
+    this.spUsed = 0;
+  }
+
+  /** 代起点（`reopen()` 之后 = 本代第一个接触的下标） */
+  get currentGenerationStart(): number {
+    return this.generationStart;
   }
 
   /** 借一个球-球接触 */
@@ -61,6 +114,8 @@ export class ContactPool {
     c.id = this.ssUsed;
     c.toi = 0;
     c.life = 0;
+    c.generation = this.generation;
+    c.publishedInToi = false;
     this._active.push(c);
     return c;
   }
@@ -77,6 +132,8 @@ export class ContactPool {
     c.id = this.ssUsed + this.spUsed; // 全局唯一 id
     c.toi = 0;
     c.life = 0;
+    c.generation = this.generation;
+    c.publishedInToi = false;
     this._active.push(c);
     return c;
   }

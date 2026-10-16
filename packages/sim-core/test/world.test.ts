@@ -214,21 +214,28 @@ describe('CCD：满力击球不穿透', () => {
     expect(escaped, '母球穿出了库边').toBe(false);
   });
 
-  it('高速球触发的子步细分确实发生（CCD 真的在工作）', () => {
+  it('TOI 切分确实发生（CCD：一步之内被真正切开）', () => {
     const world = createCueOnlyWorld(mesh, -1.2, 0);
     const cue = world.balls[0];
     world.shoot(cue, buildStrokeVars(cue, shot(1)));
-    world.internalStep();
-    expect(world.ccdPlan.maxSpeed).toBeGreaterThan(5);
-    expect(world.ccdPlan.substeps).toBeGreaterThan(1);
+    // 跑到撞上库边那一步：TOI 切分 ≥ 2 轮（第 1 轮扫出撞击、第 2 轮平推进剩下的时间）
+    let maxIter = 0;
+    for (let i = 0; i < 40; i++) {
+      world.internalStep();
+      if (world.toiIterations > maxIter) maxIter = world.toiIterations;
+    }
+    expect(maxIter).toBeGreaterThan(1);
   });
 
-  it('慢速球不做细分（保证常规手感走的是单步管线）', () => {
+  it('慢速球同样走 TOI 切分（不再有「子步细分」这个分档）', () => {
     const world = createCueOnlyWorld(mesh, -1.2, 0);
     const cue = world.balls[0];
     world.shoot(cue, buildStrokeVars(cue, shot(0.02)));
     world.internalStep();
+    // 旧的 `ccdPlan.substeps`（保守推进的子步数）已经退出物理主循环，
+    // 现在恒为 1；真正的切分由 `toiIterations` 记账。
     expect(world.ccdPlan.substeps).toBe(1);
+    expect(world.toiIterations).toBeGreaterThanOrEqual(1);
   });
 });
 
