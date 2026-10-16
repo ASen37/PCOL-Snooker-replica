@@ -198,7 +198,7 @@
  * |---|---|---|
  * | `Q.frames` / `getUVs` / `headH` / `setRadius` / `setSegmentDistance` / `setSegmentOpen` / `syncPrediction` | `GUNSIGHT_FRAMES` / `frameUv` / `stripVertexUvs` / `aimSegmentMetrics` / `stripVertexZ` / `stripHalfWidths` / `computeAimSegments` | **逐字复刻**（含 `2.8` 魔数、`spacing` 空档、`min(.5·vSq, .4)`、`GRADIENT` 渐隐） |
  * | 5 段 `planebatch` 批处理 | 5 个独立网格 + 一份 `StandardMaterial` | **等价替代**（见 2.1） |
- * | `border` + `maskSampler` 台面裁剪 | 顶点级 `clampToFeltRect` 几何夹取 | **等价复刻**（见 2.2；边界实测自遮罩贴图） |
+ * | `border` + `maskSampler` 台面裁剪 | `maskUv()` 写进 UV2 + 材质的 `opacityTexture`（`mask-table`） | **同机制**（逐像素裁；UV 公式逐字，见 2.2） |
  * | `H.WHITE / H.YELLOW / H.RED` | `AIM_COLORS` | **逐字复刻** |
  * | `gunsight.alpha × segAlpha` | `mesh.visibility`（`GUNSIGHT_ALPHA = 0.6`） | 等价（`vDiffuseColor.a = material.alpha × mesh.visibility`） |
  *
@@ -221,22 +221,27 @@
  * ⇒ **`gl_FragColor = (sourceColor.rgb × vColor, sourceColor.a × vAlpha[× vDiffuseColor.a])`**，
  * 与 `planebatch` 的差别只剩 `mask` 一项（下一节解决）。
  *
- * ### 2.2 `mask` 用几何夹取等价复刻（**不是**省略）
+ * ### 2.2 `mask` **照原版用纹理逐像素裁**（不是顶点夹取）
  *
  * `mask` 的作用是把这一层 UI 裁进台面：顶点着色器按**世界坐标**算出 `vMaskUV`
- * 去采样 `mask-table`，台面外的地方 alpha=0。实测遮罩贴图的白区边界是
- * `|x| ≤ 1.816`、`|z| ≤ 0.922`（见 `FELT_CLIP`）。
+ * 去采样 `mask-table`，台面外的地方 alpha=0（原版 `1.pretty.js:806` 给
+ * `planebatch` 传的 `border = (台面中心x, 台面中心z, 台面宽, 台面高)`）。
  *
- * 🔴 **这一项对瞄准线是必须的**：第 [4] 段的扇形最宽能张开到半宽 ~0.74 m，
- * 不裁的话会明显画到库边/台面之外（实测截图里能看到黄色压过库边）；
- * 而原版靠 `mask` 在台面边界切开。
+ * 本工程照**同一套机制**做：每个顶点多写一条 **UV2 = 遮罩 UV**（`maskUv()`），
+ * 材质挂 `opacityTexture = mask-table`（`coordinatesIndex = 1` 取 UV2、
+ * `getAlphaFromRGB = true` 用亮度当 alpha）⇒ 片元里
+ * `alpha *= luminance(mask) * level`，与 `planebatch` 的 `mask` 逐项等价。
  *
- * 本工程没有自研着色器，所以等价地把这件事做在**顶点**上：
- * `clipToFelt()` 把每个顶点「局部 → 世界 → 夹进台面矩形 → 回局部」。
- * 顶点只有 4~8 个，夹取在扇形远端略有误差（顶点的两条边被拉到边界上，
- * 而真正的多边形裁剪会沿扇形边切），但那里正处于 `GRADIENT` 渐隐的末端（alpha≈0），
- * **看不出来**。袋口那 6 个圆角缺口没有复刻（只在扇形正好扫到袋口时差一小块）。
- * ⚠️ 这是**已知简化**，不是遗漏。
+ * 🔴 这一项对瞄准线是必须的：第 [4] 段的扇形最宽能张开到半宽 ~0.74 m，
+ * 不裁的话会明显画到库边/台面之外。
+ *
+ * 🔴 **历史教训（2026-11 修）**：早期版本用**顶点级夹取**（`clampToFeltRect`）
+ * 「等价复刻」这一项 —— 那是模型选错了：夹取会把台面外的顶点**搬回**台面内，
+ * 于是「整条落在台面外的条带」被拖进画面并蹋成三角形（母球瞄袋口时第 [2] 段
+ * `cue − p1` 退化成噪声，正好整条落在 `|z| > 0.922`）。
+ * 原版逐像素裁切 ⇒ 那条带子根本不显示。**顶点坐标现在一个都不改。**
+ *
+ * 用真遮罩纹理顺带把原版的 **6 个袋口缺口**也复刻上了（旧实现的已知简化）。
  *
  * ### 2.3 颜色走顶点色而不是材质色
  *
@@ -280,17 +285,32 @@ export const GUNSIGHT_ATLAS_SIZE = 512;
 /**
  * 原版 `planebatch` 的 `mask` 裁剪切线（台面矩形，米）。
  *
- * 原版把整层 UI 都用台面遮罩 `maskSampler` 裁一刀：
- * ```glsl
- * vMaskUV.x = (worldPos.x - border.x) / border.z + 0.5;      // border = (playArea.x, playArea.z, w, h)
- * vMaskUV.y = (worldPos.z - border.y) / border.w + 0.5;
- * gl_FragColor = vec4(sourceColor.rgb * vColor, sourceColor.a * mask * vAlpha);
+ * 原版把整层 UI 都用台面遮罩 `maskSampler` 裁一刀（`1.pretty.js:801-806` 逐字）：
+ * ```js
+ * new K("MeshBatchMat", e, "planebatch", {
+ *   attributes: ["position", "uv", "alpha", "color"],
+ *   uniforms: ["world", "viewProjection", "border", "textureSampler", "maskSampler"], … })
+ * n.wrapU = s.Texture.CLAMP_ADDRESSMODE, n.wrapV = s.Texture.CLAMP_ADDRESSMODE,
+ * a.setTexture("maskSampler", n),
+ * a.setVector4("border", new s.Vector4(r.position.x, r.position.z, r.size.w, r.size.h))
  * ```
- * 也就是「世界坐标 → 台面矩形内的归一化 UV → 采样遮罩」。
+ * 也就是说 `border = (台面中心 x, 台面中心 z, 台面 x 长, 台面 z 宽)`，
+ * 片元里按**世界坐标**算遮罩 UV 去采样 `mask-table` ——
+ * **台面外的像素 alpha=0（逐像素裁掉），顶点坐标一个都不动**。
  *
- * 本工程用**几何夹取**等价复刻这一项（`clampToFeltRect`）：把每个顶点的世界 x/z 夹进
- * 遮罩的白区。白区边界是**实测**出来的（`assets/texture/0b8abbd0….png`，
- * 逐行/逐列扫白像素，见报告）：
+ * ⚠️ 本工程早期用「顶点级 `clampToFeltRect`」等价复刻这一项，那是**错的**：
+ * 顶点夹取会**把台面外的顶点搬回台面内**（几何被剪切/塌缩），而原版是**切像素**。
+ * 实测后果（2026-11 主人报的「指向袋口时瞄准线形变」）：
+ * 母球瞄进袋口时预测终止在袋内，`cue − p1` 退化成噪声 ⇒ 第 [2] 段「母球撞后路线」
+ * 整条落在台面外（`|z| > 0.922`）；原版被遮罩整条切掉（看不见），
+ * 我们却把它**拖回台面**并让远端两个顶点蹋成一点 ⇒ 画出一个三角形/分叉。
+ *
+ * 现在改为**照原版机制**：顶点坐标照原样写，另写一条 UV2 = 遮罩 UV，
+ * 材质用 `opacityTexture`（`coordinatesIndex = 1` → 取 UV2、`getAlphaFromRGB = true`）
+ * 在片元里乘上去 ⇒ 逐像素裁切、附带原版的 6 个袋口缺口。
+ *
+ * 下面这个白区常量保留为**实测参照**（遮罩贴图 `0b8abbd0….png` 的白区，
+ * 实测自 `assets/texture/0b8abbd09ae011d71d4558e0d30e0c85.png`）：
  *
  * | 量 | 实测 |
  * |---|---|
@@ -299,19 +319,31 @@ export const GUNSIGHT_ATLAS_SIZE = 512;
  * | 对比：台面 `PLAY_AREA` | `x ±1.83`、`z ±0.9295` |
  * | 对比：库边内沿 `CUSHION_BOUNDS` | `x ±1.713`、`z ±0.897` |
  *
- * ⚠️ 也就是说原版**允许**瞄准线压过库边内沿 2.5 cm，到 `±0.922` 才切；
- * 本工程照这个数字夹取。**不做的部分**：6 个袋口缺口（约 5 cm 深的圆角缺口），
- * 只在「扇形正好扫到袋口」时差一小块，属已知简化。
+ * 与 `maskUv()` 对得上：`x = 1.816 → u = 0.99617 → 512 px 贴图的第 510 列`
+ * （即距右边 2 px 的黑边），`z = 0.922 → v = 0.99596 → 第 510 行`。✓
  */
 export const FELT_CLIP = { x: 1.816, z: 0.922 } as const;
 
-/** 把世界坐标夹进台面遮罩白区（原版 `planebatch` 的 `mask`，见 `FELT_CLIP`） */
-export function clampToFeltRect(x: number, z: number): { x: number; z: number } {
+/**
+ * 世界 `(x, z)` → 遮罩 UV（原版 `planebatch` 片元里的 `vMaskUV`，逐字）。
+ *
+ * ```glsl
+ * vMaskUV.x = (worldPos.x - border.x) / border.z + 0.5;
+ * vMaskUV.y = (worldPos.z - border.y) / border.w + 0.5;
+ * ```
+ * `border = (PLAY_AREA.position.x, PLAY_AREA.position.z, PLAY_AREA.width, PLAY_AREA.height)`
+ * = `(0, 0, 3.66, 1.859)`。
+ *
+ * 🔴 **这个函数只算 UV，绝不改动顶点坐标** —— 这正是原版 `maskSampler` 的语义，
+ * 也是本工程曾经的 bug 所在（旧实现 `clampToFeltRect` 把顶点搬回台面）。
+ */
+export function maskUv(x: number, z: number): { u: number; v: number } {
   return {
-    x: Math.max(-FELT_CLIP.x, Math.min(FELT_CLIP.x, x)),
-    z: Math.max(-FELT_CLIP.z, Math.min(FELT_CLIP.z, z)),
+    u: (x - PLAY_AREA.position.x) / PLAY_AREA.width + 0.5,
+    v: (z - PLAY_AREA.position.z) / PLAY_AREA.height + 0.5,
   };
 }
+
 
 /**
  * 第 [4] 段扇形张开的魔数（原版 `setSegmentOpen` 里的 `* 2.8`）。
@@ -943,6 +975,8 @@ interface SegmentHandle {
   readonly colors: Float32Array;
   /** 局部坐标（xyz，可更新） */
   readonly positions: Float32Array;
+  /** 遮罩 UV（UV2，`maskUv(worldX, worldZ)`；每帧随锚点/朝向重写） */
+  readonly maskUvs: Float32Array;
   /** 上一次写进缓冲的颜色，用来跳过无变化的更新 */
   lastRgb: readonly [number, number, number] | null;
   lastDistance: number;
@@ -973,6 +1007,29 @@ export function createAimOverlay(scene: BabylonNS.Scene, ballRadius: number): Ai
   texture.wrapV = BABYLON.Texture.CLAMP_ADDRESSMODE;
 
   /*
+   * ---- 台面遮罩（原版 `planebatch` 的 `maskSampler`，见文件头 §2.2）----
+   *
+   * 原版 `a.setTexture("maskSampler", n)`，`n` = `mask-table`，`wrapU/V = CLAMP`。
+   * 本工程把它挂成材质的 `opacityTexture`：片元里 `alpha *= opacityMap…`，
+   * 与 `planebatch` 的 `mask` 逐项等价。
+   *
+   * ⚠️ 三个开关缺一不可：
+   * - `coordinatesIndex = 1` ⇒ 取 **UV2**（每个顶点写的是 `maskUv(worldX, worldZ)`）；
+   *   走 `MAINUV2`，而 UV1 留给 `table-ui` 图集。
+   * - `getAlphaFromRGB = true` ⇒ 遮罩贴图是**无 alpha 通道的黑白图**
+   *   （`assets/texture/0b8abbd0….png`，mode=RGB），必须用亮度当 alpha；
+   *   走 Babylon 的 `OPACITYRGB` 分支 `alpha *= (0.3r+0.59g+0.11b) * level`，
+   *   白=1（台面内）、黑=0（台面外 + 6 个袋口缺口）。
+   * - `wrapU/V = CLAMP_ADDRESSMODE` ⇒ 原版同款（`n.wrapU = s.Texture.CLAMP_ADDRESSMODE`）。
+   */
+  const maskTexture = new BABYLON.Texture(textureUrl('mask-table'), scene);
+  maskTexture.name = 'aim-overlay-mask';
+  maskTexture.wrapU = BABYLON.Texture.CLAMP_ADDRESSMODE;
+  maskTexture.wrapV = BABYLON.Texture.CLAMP_ADDRESSMODE;
+  maskTexture.getAlphaFromRGB = true;
+  maskTexture.coordinatesIndex = 1;
+
+  /*
    * ---- 材质：5 段共用一份（原版也共用同一个批处理 draw call）----
    *
    * 见文件头 §2.1：`emissiveColor = 白` + `disableLighting` 让
@@ -981,6 +1038,8 @@ export function createAimOverlay(scene: BabylonNS.Scene, ballRadius: number): Ai
   const material = new BABYLON.StandardMaterial('aim-overlay-mat', scene);
   material.diffuseTexture = texture;
   material.useAlphaFromDiffuseTexture = true;
+  material.opacityTexture = maskTexture;
+
   material.diffuseColor = color3(0, 0, 0);
   material.emissiveColor = color3(1, 1, 1);
   material.specularColor = color3(0, 0, 0);
@@ -1013,11 +1072,13 @@ export function createAimOverlay(scene: BabylonNS.Scene, ballRadius: number): Ai
       const normals = new Float32Array([0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0]);
       const uvs = new Float32Array(frameUvs(metric.frame));
       const colors = new Float32Array(16);
+      // 遮罩 UV（UV2）：每帧随锚点移动重写，见 `pushPlane`
+      const maskUvs = new Float32Array(8);
       const mesh = new BABYLON.Mesh(name, scene);
-      // 位置每帧可能被台面遮罩夹取改写（见 `clipToFelt`），所以要可更新
       mesh.setVerticesData(BABYLON.VertexBuffer.PositionKind, positions, true, 3);
       mesh.setVerticesData(BABYLON.VertexBuffer.NormalKind, normals, false, 3);
       mesh.setVerticesData(BABYLON.VertexBuffer.UVKind, uvs, false, 2);
+      mesh.setVerticesData(BABYLON.VertexBuffer.UV2Kind, maskUvs, true, 2);
       mesh.setVerticesData(BABYLON.VertexBuffer.ColorKind, colors, true, 4);
       mesh.setIndices(Array.from(PLANE_INDICES));
       mesh.material = material;
@@ -1035,6 +1096,7 @@ export function createAimOverlay(scene: BabylonNS.Scene, ballRadius: number): Ai
         mesh,
         colors,
         positions,
+        maskUvs,
         lastRgb: null,
         lastDistance: Number.NaN,
         lastOpen: Number.NaN,
@@ -1053,10 +1115,12 @@ export function createAimOverlay(scene: BabylonNS.Scene, ballRadius: number): Ai
     const normals = new Float32Array(3 * n);
     for (let i = 0; i < n; i++) normals[3 * i + 1] = 1;
     const colors = new Float32Array(4 * n);
+    const maskUvs = new Float32Array(2 * n);
     const mesh = new BABYLON.Mesh(name, scene);
     mesh.setVerticesData(BABYLON.VertexBuffer.PositionKind, positions, true, 3);
     mesh.setVerticesData(BABYLON.VertexBuffer.NormalKind, normals, false, 3);
     mesh.setVerticesData(BABYLON.VertexBuffer.UVKind, uvs, false, 2);
+    mesh.setVerticesData(BABYLON.VertexBuffer.UV2Kind, maskUvs, true, 2);
     mesh.setVerticesData(BABYLON.VertexBuffer.ColorKind, colors, true, 4);
     mesh.setIndices(stripIndices(metric.withEndCap));
     mesh.material = material;
@@ -1078,6 +1142,7 @@ export function createAimOverlay(scene: BabylonNS.Scene, ballRadius: number): Ai
       mesh,
       colors,
       positions,
+      maskUvs,
       lastRgb: null,
       lastDistance: Number.NaN,
       lastOpen: Number.NaN,
@@ -1099,50 +1164,35 @@ export function createAimOverlay(scene: BabylonNS.Scene, ballRadius: number): Ai
   let lastSegments: readonly AimSegmentFrame[] | null = null;
 
   /**
-   * 局部 (x, z) → 世界 (x, z) → **夹进台面遮罩白区** → 再回到局部。
+   * 把一段 strip 的局部顶点写进缓冲（只在长度/张开/位置真的变了时调用）。
    *
-   * 原版这一步在片元着色器里完成（`maskSampler` 按世界坐标采样）；本工程没有自研
-   * 着色器，所以等价地做在 CPU 上——夹取后顶点被拉到遮罩边界，超出台面的部分不画。
-   * 详见 `FELT_CLIP`。
-   *
-   * ⚠️ Babylon 的 Y 旋转把局部 +Z 映到 `(sinθ, cosθ)`、局部 +X 映到 `(cosθ, −sinθ)`
-   *    （`Matrix.RotationYToRef`），所以来回转换就是这两个式子。
-   *
-   * @returns `[localX, localZ]`（已夹取）
+   * 🔴 **顶点坐标照原版原样写，一个都不夹取** —— 台面外的那部分由
+   * `mask-table` 在片元里逐像素裁掉（原版 `planebatch` 的 `mask`，见文件头 §2.2）。
+   * 同时按同一个世界坐标算遮罩 UV 写进 UV2。
    */
-  const clipToFelt = (
-    anchorX: number,
-    anchorZ: number,
-    localX: number,
-    localZ: number,
-    cos: number,
-    sin: number,
-  ): [number, number] => {
-    const worldX = anchorX + localX * cos + localZ * sin;
-    const worldZ = anchorZ - localX * sin + localZ * cos;
-    const clipped = clampToFeltRect(worldX, worldZ);
-    if (clipped.x === worldX && clipped.z === worldZ) return [localX, localZ];
-    const dx = clipped.x - anchorX;
-    const dz = clipped.z - anchorZ;
-    return [dx * cos - dz * sin, dx * sin + dz * cos];
-  };
-
-  /** 把一段 strip 的局部顶点写进缓冲（只在长度/张开/位置真的变了时调用） */
   const pushStrip = (handle: SegmentHandle, s: AimSegmentFrame, rotY: number): void => {
     const positions = handle.positions;
     if (!positions) return;
+    const maskUvs = handle.maskUvs;
     const zs = stripVertexZ(handle.metric, s.distance);
     const halves = stripHalfWidths(handle.metric, s.distance, s.open);
     const cos = Math.cos(rotY);
     const sin = Math.sin(rotY);
+    /*
+     * ⚠️ Babylon 的 Y 旋转把局部 +Z 映到 `(sinθ, cosθ)`、局部 +X 映到 `(cosθ, −sinθ)`
+     *    （`Matrix.RotationYToRef`），所以局部→世界就是下面两式。
+     */
     for (let i = 0; i < zs.length; i++) {
       const h = i % 2 === 0 ? -halves[i] : halves[i];
-      const [lx, lz] = clipToFelt(s.x, s.z, h, zs[i], cos, sin);
-      positions[3 * i] = lx;
+      positions[3 * i] = h;
       positions[3 * i + 1] = 0;
-      positions[3 * i + 2] = lz;
+      positions[3 * i + 2] = zs[i];
+      const uv = maskUv(s.x + h * cos + zs[i] * sin, s.z - h * sin + zs[i] * cos);
+      maskUvs[2 * i] = uv.u;
+      maskUvs[2 * i + 1] = uv.v;
     }
     handle.mesh.updateVerticesData(BABYLON.VertexBuffer.PositionKind, positions);
+    handle.mesh.updateVerticesData(BABYLON.VertexBuffer.UV2Kind, maskUvs);
     handle.lastDistance = s.distance;
     handle.lastOpen = s.open;
     handle.lastX = s.x;
@@ -1150,10 +1200,11 @@ export function createAimOverlay(scene: BabylonNS.Scene, ballRadius: number): Ai
     handle.lastRotY = rotY;
   };
 
-  /** 幽灵球平面（`2R × 2R`，`gs1`）：位置跟随锚点，同样夹进台面遮罩白区 */
+  /** 幽灵球平面（`2R × 2R`，`gs1`）：位置跟随锚点；同样不夹取，只写遮罩 UV */
   const pushPlane = (handle: SegmentHandle, s: AimSegmentFrame): void => {
     const positions = handle.positions;
     if (!positions) return;
+    const maskUvs = handle.maskUvs;
     const half = handle.metric.width / 2;
     const corners: ReadonlyArray<readonly [number, number]> = [
       [-half, -half],
@@ -1162,12 +1213,16 @@ export function createAimOverlay(scene: BabylonNS.Scene, ballRadius: number): Ai
       [-half, half],
     ];
     for (let i = 0; i < corners.length; i++) {
-      const [lx, lz] = clipToFelt(s.x, s.z, corners[i][0], corners[i][1], 1, 0);
+      const [lx, lz] = corners[i];
       positions[3 * i] = lx;
       positions[3 * i + 1] = 0;
       positions[3 * i + 2] = lz;
+      const uv = maskUv(s.x + lx, s.z + lz);
+      maskUvs[2 * i] = uv.u;
+      maskUvs[2 * i + 1] = uv.v;
     }
     handle.mesh.updateVerticesData(BABYLON.VertexBuffer.PositionKind, positions);
+    handle.mesh.updateVerticesData(BABYLON.VertexBuffer.UV2Kind, maskUvs);
     handle.lastX = s.x;
     handle.lastZ = s.z;
     handle.lastRotY = 0;
@@ -1270,9 +1325,10 @@ export function createAimOverlay(scene: BabylonNS.Scene, ballRadius: number): Ai
     dispose(): void {
       for (const h of handles) h.mesh.dispose();
       handles.length = 0;
-      // ⚠️ 材质 dispose 默认不释放纹理，所以图集要单独释放一次
+      // ⚠️ 材质 dispose 默认不释放纹理，所以两张图集都要单独释放一次
       material.dispose();
       texture.dispose();
+      maskTexture.dispose();
     },
   };
 }

@@ -22,11 +22,11 @@ import {
   aimLineRamp,
   aimMeshName,
   aimSegmentMetrics,
-  clampToFeltRect,
   computeAimSegments,
   cueAfterDistance,
   frameUv,
   frameUvs,
+  maskUv,
   power1EaseInOut,
   segmentOpen,
   stripHalfWidths,
@@ -381,20 +381,38 @@ describe('5 段状态机（原版 syncPrediction 的四个分支）', () => {
   });
 });
 
-describe('台面遮罩夹取（原版 planebatch 的 maskSampler）', () => {
-  it('矩形边界取自实测的图集白区', () => {
+describe('台面遮罩（原版 planebatch 的 maskSampler，逐像素裁）', () => {
+  it('白区边界取自实测的遮罩贴图', () => {
     expect(FELT_CLIP).toEqual({ x: 1.816, z: 0.922 });
   });
 
-  it('矩形内原样返回、矩形外夹到边界', () => {
-    expect(clampToFeltRect(0, 0)).toEqual({ x: 0, z: 0 });
-    expect(clampToFeltRect(0.5, -0.5)).toEqual({ x: 0.5, z: -0.5 });
-    expect(clampToFeltRect(2, 0)).toEqual({ x: 1.816, z: 0 });
-    expect(clampToFeltRect(0, -3)).toEqual({ x: 0, z: -0.922 });
-    expect(clampToFeltRect(-9, 9)).toEqual({ x: -1.816, z: 0.922 });
+  it('遮罩 UV = (world − 台面中心) / 台面尺寸 + 0.5（原版 `border` 口径）', () => {
+    expect(maskUv(0, 0)).toEqual({ u: 0.5, v: 0.5 });
+    // 台面角：x = ±1.83、z = ±0.9295 ⇒ u/v = 0 或 1
+    expect(maskUv(1.83, 0).u).toBeCloseTo(1, 12);
+    expect(maskUv(-1.83, 0).u).toBeCloseTo(0, 12);
+    expect(maskUv(0, 0.9295).v).toBeCloseTo(1, 12);
+    expect(maskUv(0, -0.9295).v).toBeCloseTo(0, 12);
   });
 
-  it('合法球位上的线永远不会被夹到（球心最多到 台面−R）', () => {
+  it('实测白区边界落在贴图的黑边上（x=1.816 → u=0.99617 → 512 px 的第 510 列）', () => {
+    const u = maskUv(FELT_CLIP.x, 0).u;
+    expect(u).toBeCloseTo(1.816 / 3.66 + 0.5, 12);
+    expect(u * 512).toBeCloseTo(510, 0); // 距右边 2 px 的黑边
+    const v = maskUv(0, FELT_CLIP.z).v;
+    expect(v * 512).toBeCloseTo(510, 0);
+  });
+
+  it('🔴 只算 UV、不改坐标：台面外的点 UV 落在 [0,1] 之外（交给纹理裁，而不是把顶点搬回来）', () => {
+    // 母球瞄进袋口时「撞后路线」整条落在台面外（实测 z ≈ ±0.98）
+    expect(maskUv(0, 0.98).v).toBeGreaterThan(1);
+    expect(maskUv(0, -0.98).v).toBeLessThan(0);
+    // 单调：越靠台面外 UV 越大 ⇒ 纹理黑边（或 CLAMP）把它切成 alpha=0
+    expect(maskUv(1.9, 0).u).toBeGreaterThan(maskUv(1.7, 0).u);
+    expect(maskUv(1.9, 0).u).toBeGreaterThan(1);
+  });
+
+  it('合法球位上的线落在白区内（球心最多到 台面−R）', () => {
     // 库边内沿 |z| = 0.897 ⇒ 球心最大 |z| = 0.897 − R，线宽 R/2，仍 < 0.922
     const ballZ = 0.897 - R;
     const laneEdge = ballZ + R / 2;
