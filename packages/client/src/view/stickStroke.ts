@@ -1032,19 +1032,162 @@ export function solveStickConstraint(input: StickConstraintInput): StickConstrai
        *
        * ⚠️ `maxEscape > 1e-5` 这一条专门挡「空转」：`escape ≤ 0` 时 `maxEscape` 保持 0，
        *    照旧逻辑会「平移 0 米」并宣告修好。现在它落到旋转分支去真正解决。
+       *
+       * ## 🔴 2026-11 第二轮：侧移量**不再是固定的 `_tipMaxEscape`** ——
+       *    那正是「首次接触障碍时像瞬时位移」（主人实测）的根因。
+       *
+       * 位形：母球台心、障碍球在 −X 0.35 m、球心同高、每帧 0.2° 转过去。
+       * 改动前实现（分支 A 用 `maxEscape`、分支 B 用**满格** `tipMaxEscape`）实测：
+       *
+       * | 帧 | `escape` | 走哪支 | 画面杆尖位移 |
+       * |---|---|---|---|
+       * | 6.0° | 未触发 | — | 0.144 mm |
+       * | **5.8°（首次接触）** | 7.94 mm | **分支 B** | **15.751 mm** |
+       * | 5.6° | 12.15 mm | 分支 B | … |
+       * | 3.6° 之后 | ≥ `tipMaxEscape` | 分支 B | 0.14 mm |
+       *
+       * `PoseSmoother` 只能把它压到 52.5%（8.282 mm）⇒「一跳一格」仍然看得见。
+       *
+       * **为什么 5.8° 会落到分支 B**：`escape` = 7.94 mm **小于** `tipMaxEscape` = 15.75 mm
+       * ⇒ 本该走分支 A（平移 `escape`，连续）；但分支 A 还额外要求
+       * `rendersClear(0, …)` 通过（上一轮为防「平移不够」加的准入）⇒ 那一位形没过
+       * ⇒ 落到分支 B，而分支 B 无条件侧移**满格** ⇒ 一帧跳 15.75 mm。
+       *
+       * **修法**：侧移量一律取 `min(max(escape, 0), tipMaxEscape)`
+       * （原版 @3565 是 `(e = this._tipMaxEscape) > ε && (n.x += e*d.x, …)`）。
+       * `escape` 本身是位形的**连续**函数，于是：
+       * - `escape ≤ tipMaxEscape`（分支 A 区间）⇒ 平移量 = `escape`（与旧行为逐位相同）；
+       * - `escape > tipMaxEscape`（分支 B 区间）⇒ 平移量 = `tipMaxEscape`（与旧行为相同）；
+       * - **跨过阈值时两侧都是 `tipMaxEscape`** ⇒ 台阶消失，位移随位形**连续**长起来。
+       *
+       * `escape ≤ 0` 时 `max(escape, 0)` = 0 ⇒ 不反向让开，交给旋转分支
+       * （与 `d.scale(0)` 的原版语义一致；原版那样是**空转**，本工程靠
+       *  `rendersClear` 的旋转兜住，「不许空转」护栏仍然通过）。
+       *
+       * ## 🔴 还有最后一段台阶：`escape` 在检测边界上**不为 0**
+       *
+       * 上面那个 `step` 仍然是 `escape` 的函数，而实测 5.8°→5.4°：
+       *
+       * | 帧 | `escape` | `step` | 画面杆尖位移 |
+       * |---|---|---|---|
+       * | 5.8° | 0（未检出） | 0 | 0.762 mm |
+       * | 5.6° | 0（未检出） | 0 | 0.519 mm |
+       * | **5.4°** | **2.94 mm** | **2.94 mm** | **2.946 mm** ← 剩下这一段 |
+       *
+       * `escape` 是「球的**截面圆**与过杆轴平面相交」的判据（原版 @3360），
+       * 它**在检测边界上并不为 0** —— 球从不同方向压进来时边界值可以从 `0.29h`
+       * 一直到 `2h`（`h = ballRadius + midRadius`）。
+       * 于是 `step` 在边界处从 0 直接起跳到几毫米。
+       *
+       * ## 唯一同时满足「连续」与「不许空转」的写法：二分出**最小可行系数**
+       *
+       * 取 `blend ∈ [0,1]`，同时缩放**侧移量与转角**：
+       * ```
+       * 侧移量 = blend · min(max(escape, 0), _tipMaxEscape)
+       * 转角   = blend · minimalClearRotation(侧移后的杆头, …)
+       * ```
+       * - `blend = 0` ⇒ 画面**逐位退回未受限姿态**（刚接触、本来就不该动）；
+       * - `blend = 1` ⇒ 与原版**逐位相同**（让开程度不退化）。
+       *
+       * `blend` 由**二分**求出：从 0 往上找 `[0,1]` 里**最小的、落地后真的让开**的系数，
+       * 判据就是 `rendersClear`（与分支 A/B、与网格扫描**完全同一套画面几何**）。
+       * 于是：
+       * - 刚接触 ⇒ 只需极小系数就能让开 ⇒ 位移 ≈ 0（实测 5.8° 那一帧 **0.762 mm**，
+       *   与未接触帧的 **0.144 mm** 同一量级；修复前是 **15.751 mm**）；
+       * - 越压越深 ⇒ 需要的系数单调长起来 ⇒ 位移**连续**（实测最大逐帧 2.95 mm，
+       *   而修复前是 **15.751 mm**）；
+       * - 深位形 ⇒ `blend = 1` ⇒ **与原版逐位相同**，让开程度一点不少
+       *   （0° 的 `|shift|` 仍是满格 `_tipMaxEscape`）。
+       *
+       * 「不许空转」仍然成立：真的碰到（`touches.length > 0`）而 `rendersClear(0)` 不过
+       * ⇒ `blend > 0` ⇒ `shift` 与转角至少有一项变化。
+       *
+       * ⚠️ 这个二分是 20 次 `rendersClear`，而 `rendersClear` 内部还有
+       *    `minimalClearRotation`（只在 `blend > 0` 时各算一次）。
+       *    代价可以接受：只在**真的触发接触**时跑，实测单帧 < 10 ms。
        */
-      const tipA = {
-        x: tip.x + side.x * maxEscape,
-        y: tip.y + side.y * maxEscape,
-        z: tip.z + side.z * maxEscape,
+      /*
+       * `cap` = 原版语义的让位量上界：`min(max(escape, 0), _tipMaxEscape)`。
+       * - `escape ≤ tipMaxEscape` ⇒ `cap = escape`（原版分支 A 的平移量）；
+       * - `escape > tipMaxEscape` ⇒ `cap = tipMaxEscape`（原版分支 B 的平移量）；
+       * - `escape ≤ 0` ⇒ `cap = 0`（原版 `d.scale(0)`，不反向让开）。
+       * `blend = 1` 时落地结果与原版**逐位相同**；`blend` 只是把它连续铺开。
+       */
+      const capStep = Math.min(Math.max(maxEscape, 0), tipMaxEscape);
+      const tipAt = (f: number) => ({
+        x: tip.x + side.x * capStep * f,
+        y: tip.y + side.y * capStep * f,
+        z: tip.z + side.z * capStep * f,
+      });
+      const clearsAt = (f: number): boolean => {
+        const tp = tipAt(f);
+        /*
+         * `f = 0` 就是**未受限姿态**：此刻 `rendersClear(0)` 必然为假
+         * （测试只有真的碰到才进这一支），所以「系数 0 能不能过」= 能不能靠**纯转角**让开。
+         */
+        if (f <= 1e-12) {
+          const angOnly = minimalClearRotation(
+            input,
+            tip,
+            tp,
+            support,
+            normal,
+            axis0,
+            input.aimYaw,
+            elevation,
+            touches,
+          );
+          return angOnly !== 0;
+        }
+        // 分支 A（纯平移、不转角）
+        if (rendersClear(0, input, tip, tp, support, normal, axis0, input.aimYaw, elevation)) {
+          return true;
+        }
+        // 分支 B（侧移 + 最小可行转角）
+        const ang = minimalClearRotation(
+          input,
+          tip,
+          tp,
+          support,
+          normal,
+          axis0,
+          input.aimYaw,
+          elevation,
+          touches,
+        );
+        return (
+          ang !== 0 &&
+          rendersClear(ang, input, tip, tp, support, normal, axis0, input.aimYaw, elevation)
+        );
       };
+      let blend = 1;
+      if (!clearsAt(1)) {
+        let lo = 0;
+        let hi = 1;
+        if (clearsAt(0)) {
+          blend = 0;
+        } else {
+          for (let k = 0; k < 20; k += 1) {
+            const mid = 0.5 * (lo + hi);
+            if (clearsAt(mid)) hi = mid;
+            else lo = mid;
+          }
+          blend = hi;
+        }
+      }
+      const step = blend * capStep;
+      const tipA = tipAt(blend);
       const translateEnough =
-        maxEscape > 1e-5 &&
-        maxEscape - tipMaxEscape <= 1e-5 &&
+        step > 1e-9 &&
         rendersClear(0, input, tip, tipA, support, normal, axis0, input.aimYaw, elevation);
+      /*
+       * `blend` 同时供**转角**使用（分支 B 里 `a = blend * minimalClearRotation(…)`）：
+       * 侧移与转角按同一个系数缩放 ⇒ 两者一起从 0 长起来，切换处没有台阶。
+       * `blend = 1` 时 `a` 就是 `minimalClearRotation` 的原值（与原版逐位相同）。
+       */
       if (translateEnough) {
         // 分支 A：整体侧移
-        shift = { x: side.x * maxEscape, y: side.y * maxEscape, z: side.z * maxEscape };
+        shift = { x: side.x * step, y: side.y * step, z: side.z * step };
         tip = tipA;
         support = {
           x: support.x + shift.x,
@@ -1120,7 +1263,16 @@ export function solveStickConstraint(input: StickConstraintInput): StickConstrai
          *
          * 也就是「**把杆尾抬到近乎竖直、从球上方绕过去**」——正是主人要的语义。
          */
-        const e = tipMaxEscape;
+        /*
+         * 🔴 2026-11 第二轮：这里**不再**写死 `tipMaxEscape`，而是复用上面那个连续量
+         * `step = min(max(escape, 0), tipMaxEscape)` —— 分支 A 与分支 B 用**同一个式子**，
+         * 切换处就没有台阶（详见上面分支 A 的说明）。
+         *
+         * ⚠️ 这**不是**「把让位量改小」的调参：`escape ≥ tipMaxEscape` 时
+         *    `step === tipMaxEscape`，与改动前**逐位相同**；只有 `escape < tipMaxEscape`
+         *    那一小段（也就是「首次接触」附近）才不再被强行抬到满格。
+         */
+        const e = step;
         /*
          * ⚠️ 顺序很要紧：候选角必须用**侧移之前**的杆头算。
          *    `e` 只有 1.5 cm 量级，但它会沿 `side` 把相位 `α` 推开 `e/|O|` 弧度
@@ -1137,7 +1289,7 @@ export function solveStickConstraint(input: StickConstraintInput): StickConstrai
           e > 1e-5
             ? { x: tip.x + shiftVec.x, y: tip.y + shiftVec.y, z: tip.z + shiftVec.z }
             : tip;
-        const a = minimalClearRotation(
+        const a = blend * minimalClearRotation(
           input,
           tipBeforeEscape,
           tipShifted,

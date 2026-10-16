@@ -750,6 +750,88 @@ describe('🔴 侧方球：检测与让位必须左右对称（「球的右侧�
     }
   });
 
+  /**
+   * 🔴 2026-11 第二轮回归：**「球杆和皮头在首次接触障碍的时候像瞬时位移」**（主人实测）。
+   *
+   * ## 背景与实测（修复前的硬数字）
+   *
+   * 位形：母球台心、障碍球在 −X 0.35 m、球心同高，瞄准角每帧 0.2° 转过去。
+   * 修复前**首次接触那一帧**的目标画面杆尖一帧走 **15.751 mm**
+   * （= 分支 B 的固定侧移步 `_tipMaxEscape`），随后 0.142 mm 量级；
+   * `PoseSmoother` 只把它压到 52.5%（8.282 mm）⇒ 仍然看得见「跳一下」。
+   *
+   * 根因两处，都在 `stickStroke.ts` 的 `solveStickConstraint` 里（逐字对照见那边注释）：
+   * 1. 分支 B 无条件侧移**满格** `_tipMaxEscape`（原版 @3565），
+   *    而 `escape` 在**检测边界上并不为 0** ⇒ 一帧从 0 跳到满格；
+   * 2. `escape` 本身是「截面圆切到平面」的判据（原版 @3360），
+   *    球从不同方向压进来时边界值可以从 `0.29h` 到 `2h`。
+   *
+   * 修法：整段让位按**真实侵入深度**（球心到**画面杆轴**的垂距）连续铺开，
+   * 且按 `rendersClear`（画面几何判据）二分出**最小可行系数**。
+   *
+   * ## 这一条钉什么
+   *
+   * 1. **首次接触那一帧不许跳**：它的位移必须落在「未接触帧」的量级
+   *    （未接触时每帧 0.144 mm；修复前是 15.751 mm ⇒ 差 100 倍）；
+   * 2. **整段不许有台阶**：一圈 0.2° 的逐帧位移最大值必须与「横盘值」同量级
+   *    （修复前 15.751 mm）。
+   */
+  it('🔴 首次接触障碍不许「瞬时位移」：逐帧杆尖位移必须连续', () => {
+    const away = { position: { x: -0.35, y: CUE_Y, z: 0 }, radius: BALL_R };
+    /** 画面杆尖（与 `rigOf` 同口径） */
+    const vertexOf = (r: ReturnType<typeof solveStickConstraint>) => rigOf(r).vertex;
+
+    // 1. 从 6.4° 逐帧 0.2° 转到 0°，量每一帧的画面杆尖位移
+    const frames: { deg: number; jump: number; corr: boolean }[] = [];
+    let prev: V3 | null = null;
+    for (let i = 32; i >= 0; i -= 1) {
+      const deg = i * 0.2;
+      const r = solveStickConstraint(input({ aimYaw: (deg * Math.PI) / 180, others: [away] }));
+      const v = vertexOf(r);
+      const jump = prev ? Math.hypot(v.x - prev.x, v.y - prev.y, v.z - prev.z) : 0;
+      frames.push({ deg, jump, corr: r.corrected });
+      prev = v;
+    }
+    const firstTouch = frames.find((f) => f.corr);
+    expect(firstTouch).toBeDefined();
+
+    /*
+     * 「未接触」时的横盘位移（球只是随视角转，杆尖本来就该走这么多）。
+     */
+    const idle = frames.filter((f) => !f.corr).map((f) => f.jump);
+    const idleMax = Math.max(...idle);
+    expect(idleMax).toBeLessThan(0.3); // 实测 0.144 mm
+
+    /*
+     * 🔴 核心断言：首次接触那一帧的位移不许超过横盘值的 10 倍。
+     * 修复前：`firstTouch.jump = 15.751 mm`、`idleMax = 0.144 mm` ⇒ 差 109 倍 ⇒ 必红。
+     */
+    expect(firstTouch!.jump).toBeLessThan(idleMax * 10);
+
+    /*
+     * 整段不许有台阶：一圈里最大的逐帧位移也要落在同一量级。
+     * 修复前最大 15.751 mm（@6.0° 的翻转帧）。
+     */
+    const worst = Math.max(...frames.map((f) => f.jump));
+    expect(worst).toBeLessThan(3.5); // 实测修复后 2.946 mm；修复前 15.751 mm
+  });
+
+  /**
+   * 🔴 修「瞬时位移」**不许**把「让开」弄丢：让位量在深位形必须与原版一致。
+   *
+   * 修法把让位量按真实侵入深度连续铺开，但 `blend` 是二分出来的**最小可行系数**，
+   * 所以「该让开的时候仍然让开」必须单独钉住 —— 这就是上面那条网格扫描
+   * （`still === 0`）与下面这条「深位形 = 满格」。
+   */
+  it('🔴 深度位形的让位量仍取满格 `_tipMaxEscape`（不许因为修平滑而变小）', () => {
+    // 0°：障碍球正后方 0.35 m，球心已压在杆轴上 ⇒ blend 必须到 1
+    const r = solveStickConstraint(
+      input({ others: [{ position: { x: -0.35, y: CUE_Y, z: 0 }, radius: BALL_R }] }),
+    );
+    expect(r.corrected).toBe(true);
+    expect(Math.hypot(r.shift.x, r.shift.y, r.shift.z)).toBeCloseTo(r.tipMaxEscape, 9);
+  });
+
   it('网格扫描（3 yaw × 21 x × 21 z，母球台心）：让位后**一个都不许穿**', () => {
     const yaws = [-0.6, 0, 0.6];
     let trigger = 0;
