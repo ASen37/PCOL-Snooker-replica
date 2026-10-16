@@ -50,6 +50,22 @@ export class Solver {
   interrupt = false;
   private callback: SolveCallback | null = null;
 
+  /**
+   * 本次 `solveList` 是否**抑制穿透偏置**（见 `solveList` 的 `freshPass` 说明）。
+   *
+   * 只在「解本子步刚撞出来的接触」那一趟为 true；其余（含 `shoot()` 的单次
+   * `solveContact`）都是 false，行为与之前完全一致。
+   */
+  private suppressPenetrationBias = false;
+
+  /**
+   * 本次 `solveList` 是否**当场结算穿透分离**（TOI 路径，见 `separate()`）。
+   *
+   * 与 `suppressPenetrationBias` 同生共死：两者都只在「解本子步刚撞出来的接触」
+   * 那一趟为 true。
+   */
+  private applyPenetrationNow = false;
+
   /** 复用的临时向量（避免每步分配，见 docs/10 §3.3） */
   private readonly _tmpA = new Vec3();
   private readonly _tmpB = new Vec3();
@@ -90,21 +106,83 @@ export class Solver {
   }
 
   /**
-   * 求解所有岛。
+   * 求解岛列表。
    *
    * 岛的顺序由 `IslandManager` 保证确定（按根序号升序），
    * 因此求解顺序可复现（docs/10 §3.3）。
+   *
+   * ## 🔴 `force` 参数（2026-11 新增，照抄原版 `Solver.solveList(t, e)`）
+   *
+   * 原版 `1.pretty.js:6214`：
+   * ```js
+   * solveList(t, e) {
+   *   let i = t.entry;
+   *   if (e) for (; i;) this.solveIsland(i), i = i.next;
+   *   else    for (; i;) i.dirty && this.solveIsland(i), i = i.next;
+   * }
+   * ```
+   * `force = true` 解**所有**岛；`force = false` 只解 `dirty` 的岛。
+   *
+   * 原版一个物理步里只调用一次 `force = true`（步首，见 `__internalStep__` 的
+   * `solver.solveList(actings, !0)`），其后 TOI 循环里的每一次都是 `force = false`
+   * ——这正是「**同一物理步内，已经解过的持续接触不再重复求解**」这条不变量的实现方式。
+   *
+   * 少了它会出现「撞后地面接触被二次求解、把刚获得的上旋啃掉」：
+   * 母球撞点步末 `w.z` 只有真靶的 39%、撞后 0.5 s 位移只有真靶的 39%
+   * （真靶 −7.931774 / 0.017260 m，见 `tools/.smoke-out/_orig-phys-targets.md`）。
+   *
+   * ⚠️ 「一个岛脏了」的判据由 `IslandManager` 维护，见 `buildIslands`：只有
+   *    **包含「相对上一子步新出现的接触」的岛**才是脏的。
+   *
+   * ⚠️ 本工程的 `World.substep()` 在**位置积分之前**那一趟用的是 `force = true`
+   *    （而不是「第一个子步 true、后续 false」）。原因写在 `World.substep` 里：
+   *    重力按 CCD 子步施加，后续子步的 `g·dt_sub` 必须由台面接触抵消，否则球每子步下沉。
+   *    `force = false` 用在**位置积分之后**那一趟（`freshPass`）——也就是「撞后地面接触
+   *    把刚获得的上旋啃掉」真正发生的地方。
+   *
+   * ## 🔴 `freshPass` 参数（2026-11 新增）
+   *
+   * `true` 表示这一趟解的是「**本子步位置积分之后才刚撞出来的接触**」——
+   * 原版在 TOI 时刻求解，那时两球**恰好相切**（`penetration === 0`），所以
+   * `targetN` 里只有 `-(1+e)·vN` 一项；本工程没有真正的 TOI，撞击点是在
+   * **穿透已经发生之后**才被检测到的（穿透量最高可达 `v·dt_sub`，实测 4.8 mm）。
+   * 若照常叠加 Baumgarte 偏置，法向冲量会被抬高约 3%：
+   *
+   * | | 法向冲量 J_n | 母球撞后 `v.x` | 目标球撞后 `v` |
+   * |---|---|---|---|
+   * | 真靶（TOI、零穿透） | 1.347036 | **+0.006786** | 0.898024 |
+   * | 带偏置（本项目旧行为） | 1.38894 | **−0.021151** | 0.924572 |
+   *
+   * `v.x` 从「几乎停住」翻成「往回走」，撞后 0.5 s 位移因此少掉一半以上。
+   * 所以这一趟**不叠加穿透偏置**：刚撞出来的重叠交给 `solveChildrenPenetration`
+   * 用位置修正（`peneOffset`）逐步推出——正是原版的做法
+   * （原版 `solveContact` 里没有 Baumgarte 项，只有 `_sloveChildrenPene`）。
    */
-  solveList(islandList: IslandManager): void {
+  solveList(islandList: IslandManager, force = true, freshPass = false): void {
     const islands = islandList.islands;
-    this.stats.nIslands = islands.length;
+    this.stats.nIslands = 0;
     this.stats.nSolvedCts = 0;
     this.stats.nInterrupts = 0;
 
+    const savedSuppress = this.suppressPenetrationBias;
+    const savedApplyNow = this.applyPenetrationNow;
+    this.suppressPenetrationBias = freshPass;
+    this.applyPenetrationNow = freshPass;
+
     for (let i = 0; i < islands.length; i++) {
-      if (this.interrupt) return;
-      this.solveIsland(islands[i]);
+      if (this.interrupt) {
+        this.suppressPenetrationBias = savedSuppress;
+        this.applyPenetrationNow = savedApplyNow;
+        return;
+      }
+      const island = islands[i];
+      // `force = false` 时只解脏岛：持续接触（上一子步就已经存在且已解过）不再重复求解
+      if (!force && !island.dirty) continue;
+      this.stats.nIslands++;
+      this.solveIsland(island);
     }
+    this.suppressPenetrationBias = savedSuppress;
+    this.applyPenetrationNow = savedApplyNow;
   }
 
   /** 求解单个岛 */
@@ -209,8 +287,22 @@ export class Solver {
   /**
    * 位置修正（原版的 `_sloveChildrenPene` + `addPeneOffset`）。
    *
-   * ⚠️ 这里**不直接搬动位置**，而是把分离位移记到物体的 `peneOffset` 上，
-   *    由下一个子步的 `Body.step()` 统一施加。原因见 `Body.addPeneOffset`。
+   * ## 两条路径
+   *
+   * 1. **常规（`applyPenetrationNow === false`）**：**不直接搬动位置**，而是把分离位移
+   *    记到物体的 `peneOffset` 上，由下一个子步的 `Body.step()` 统一施加。
+   *    原因见 `Body.addPeneOffset`。
+   * 2. **TOI 路径（`applyPenetrationNow === true`，只在 `solveList` 的 `freshPass` 里）**：
+   *    当场把位置搬到「刚好相切」的位形。
+   *
+   * ## 为什么有两种
+   *
+   * `freshPass` 解的是「本子步位置积分之后才刚撞出来的接触」——原版在 TOI 时刻
+   * **先把球推进到刚好接触的位形、再解冲量**（`PendingStack.step2` 的 TOI 推进）。
+   * 本工程没有 TOI，撞击点是在穿透已经发生之后才被发现的（穿透量最高 `v·dt_sub`，
+   * 实测 4.8 mm）。若这时仍然走「记下偏移、下一步再推」的常规路径，那个偏移会在
+   * **撞点步之后**才生效，把母球往后拽回 ~1.9 mm —— 撞后 0.5 s 位移因此从
+   * 真靶的 0.017260 掉到 0.015196。当场结算就等价于原版的 TOI 推进。
    *
    * ⚠️ 修正方向（很容易写反，写反的后果是**把球往碰撞面里推**）：
    *    接触法线 `n` 由 `bj` 指向 `bi`，所以
@@ -225,14 +317,34 @@ export class Solver {
     const totalInvMass = contact.bi.invMass + contact.bj.invMass;
     if (totalInvMass <= 0) return;
 
-    // 分离比例：一次修正掉大部分重叠但不完全（避免抖动）
-    const BETA = 0.8;
+    // 分离比例：一次修正掉大部分重叠但不完全（避免抖动）。
+    // TOI 路径要「刚好相切」，所以一次修正到位。
+    const BETA = this.applyPenetrationNow ? 1 : 0.8;
     const correction = (pen * BETA) / totalInvMass;
     const n = contact.normal;
 
     // 负值 = 重叠（与原版 addPeneOffset 的符号约定一致）
     this._tmpA.scaleVector(correction * contact.bi.invMass, n);
     this._tmpB.scaleVector(-correction * contact.bj.invMass, n);
+
+    if (this.applyPenetrationNow) {
+      /*
+       * TOI 路径：当场搬位置。
+       *
+       * ⚠️ 静态体（多面体，`invMass === 0`）**绝对不能搬** —— 那会把整张台面推走
+       *    （开发期真实踩过：球越推越陷进台面，最后掉出台面）。
+       * ⚠️ `canSleep = false`：刚被推开说明仍在接触中，此时冻住会把重叠永久留在场景里
+       *    （与 `Body.step()` 施加 `peneOffset` 时的行为一致）。
+       */
+      contact.bi.position.add(this._tmpA);
+      contact.bi.canSleep = false;
+      if (contact.bj.invMass > 0) {
+        contact.bj.position.add(this._tmpB);
+        contact.bj.canSleep = false;
+      }
+      return;
+    }
+
     contact.bi.addPeneOffset(-pen, this._tmpA);
     contact.bj.addPeneOffset(-pen, this._tmpB);
   }
@@ -450,8 +562,13 @@ export class Solver {
    *
    * 原版用 `tPrecision` 作为时间精度阈值。这里用「每秒允许恢复的穿透深度」形式，
    * 避免速度被拉爆。
+   *
+   * ⚠️ `suppressPenetrationBias` 为真时返回 0：那是「本子步刚撞出来的接触」那一趟，
+   *    原版在 TOI（零穿透）求解，本工程没有 TOI，再叠加偏置会把法向冲量抬高约 3%
+   *    （见 `solveList` 的表格）。
    */
   private penetrationBias(penetration: number): number {
+    if (this.suppressPenetrationBias) return 0;
     if (penetration <= 0) return 0;
     const slop = 1e-4; // 允许的残余穿透，避免反复抖动
     const beta = 0.2;

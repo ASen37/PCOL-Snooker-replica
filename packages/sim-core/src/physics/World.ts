@@ -346,13 +346,24 @@ export class World {
     const dt = this.stepSize;
     const n = this.ccd.planSubsteps(this.balls, this.meshBody, dt);
 
+    /*
+     * ⚠️ `solver.stepDt` 用**整个物理步**，不用子步时长。
+     *
+     * 它只影响 `bounceThreshold = 2.3·stepDt·(g·n)`。原版把它挂在 `stepSize` 上，
+     * 语义是「本步的正常重力接近速度 `g·stepSize` 以内的接触都按完全非弹性处理」。
+     * 若改成按子步缩放（`2.3·(dt/n)·19`），n 大时阈值会小于单步的重力接近速度
+     * ⇒ 台面接触被误判成「高速撞击」、按 `restitution.ground` 弹起来
+     * ⇒ 静置的球开始微跳、永远睡不着。
+     */
+    this.solver.stepDt = dt;
+
     if (n <= 1) {
-      this.substep(dt);
+      this.substep(dt, true);
     } else {
-      // CCD：把一步均分成 n 份，每份都跑完整管线。
+      // CCD：把一步均分成 n 份，每份跑一次「求解 → 位置积分 → 重新检测 → 求解新接触」。
       // 只要单份内位移 < 球半径 × maxTravelFraction，就不可能漏检碰撞面。
       const sub = dt / n;
-      for (let k = 0; k < n; k++) this.substep(sub);
+      for (let k = 0; k < n; k++) this.substep(sub, k === 0);
     }
 
     // 击球日志：每物理步采一次白球球心高度（**纯记录**，放在整个步之后，
@@ -369,7 +380,7 @@ export class World {
    * ## ⚠️ 顺序：**先求解，后积分位置**（与 `docs/06` §9.1 的伪码顺序不同）
    *
    * 原版 `__internalStep__` 的实际时序是
-   * `predVelocities(重力) → solveList → { step(位置) → 更新岛 → solveList }`，
+   * `predVelocities(重力) → solveList(force=true) → TOI 循环{ step(位置) → 更新岛 → solveList(force=false) }`，
    * 也就是**速度求解发生在位置积分之前**。
    *
    * 这个顺序不是细节，它决定「静置的球会不会每步下沉」：
@@ -379,9 +390,35 @@ export class World {
    *   位置积分时 `v ≈ 0`，球稳定停在台面高度上。
    *
    * `docs/06` §9.1 的伪码是**简化描述**，这里按 bundle 的实际时序实现。
+   *
+   * ## 🔴 2026-11：位置积分之后还有一次「检测 + 只解新接触」
+   *
+   * 原版 TOI 循环每推进一段就 `actings.add(新接触)` 然后 `solveList(actings, false)`。
+   * 这一段在本工程原来**缺失**，后果是「位置积分过程中新出现的球-球接触」只能等到
+   * **下一个子步开头**才被检测到；而那一刻 `integrateVelocity` 已经把重力重新施加了一遍
+   * ⇒ 母球会在同一次 `solveList` 里先被解掉球-球冲量、再被自己的台面接触
+   * 二次求解，刚获得的上旋被啃掉。
+   *
+   * 原版为什么不会：母球吃到球-球切向冲量后 `v.y > 0`（离开台面），台面接触是
+   * 「分离中」因而不会被解——前提是台面接触在球-球冲量**之前**就已经结算过。
+   *
+   * 实测（正碰、母球 v0 = 1、w = 0、两球 3R）：
+   *
+   * | | 撞点步末 `w.z` | 撞后 0.5 s 位移 |
+   * |---|---|---|
+   * | 缺这一段（旧行为） | −3.055163 | 0.006729 m |
+   * | 补上这一段 | **−7.929416** | **0.016904 m** |
+   * | 真靶 | −7.931774 | 0.017260 m |
+   *
+   * ⚠️ 第二次检测用 `emitEvents = false`：它只为「发现新接触」服务，**不重复抛事件、
+   *    不重复写击球日志**。两次检测看到的位置序列是同一串（只有 `integratePosition`
+   *    会改位置），事件的时序与「每子步只检测一次」时完全一致，总数也不变。
+   *
+   * @param dt 本子步时长（秒）
+   * @param first 是否为本物理步的**第一个**子步（角阻尼与滚动阻力只在它为 true 时施加）
    */
-  private substep(dt: number): void {
-    this.integrateVelocity(dt); //               1. 速度积分
+  private substep(dt: number, first: boolean): void {
+    this.integrateVelocity(dt, first); //          1. 速度积分
     /*
      * 🔴 F3（2026-11）：记下「求解开始之前」的 motion，供 `Body.step()` 的休眠 EMA 使用。
      *
@@ -400,10 +437,30 @@ export class World {
       const vy = b.v.y;
       b.motionBefore = Math.max(0, b.vSq - vy * vy) + b.wSq * b.radiusSq;
     }
-    this.detectContacts(); //                    3. 碰撞检测
-    this.solver.stepDt = dt;
-    this.solver.solveList(this.islandManager); // 5. 岛式求解
+    // 位置积分**之前**的检测：只为「把现有接触交给求解器」，不抛事件 / 不写日志
+    // （事件统一由下面那次「仍在接近」的检测负责，见 `detectContacts` 的说明）。
+    this.detectContacts(false); //               3. 碰撞检测
+    /*
+     * `force = true`：本子步的接触（持续接触 + 新接触）全部求解。
+     *
+     * ⚠️ 这里**不能**沿用「第一个子步 force=true、后续 force=false」（原版的写法）：
+     *    原版重力每物理步只施加一次，持续接触解一次就够；本工程重力按 CCD 子步施加
+     *    （见 `integrateVelocity`），后续子步的 `g·dt_sub` 必须由台面接触抵消，
+     *    否则球每子步下沉 `g·dt_sub²`。
+     *    真正需要「只解新接触」的是**位置积分之后**那一趟（见下面 `force = false`）——
+     *    「撞后地面接触把刚获得的上旋啃掉」正是发生在那一趟。
+     */
+    this.solver.solveList(this.islandManager, true); // 5. 岛式求解
     const nAwake = this.integratePosition(dt); // 2. 位置/朝向 + 6. 休眠
+
+    // 位置积分后重新检测（**抛出事件 / 写日志**），并**只解新出现的接触**
+    // （原版 TOI 循环里的 `solveList(false)`；`IslandManager` 用「接触对键的差集」
+    //   判定哪些岛含新接触）。持续接触在这一趟不会被重新求解。
+    // `freshPass = true`：这些接触是「本子步刚撞出来的」，原版在 TOI（零穿透）处求解，
+    // 这里不叠加 Baumgarte 穿透偏置、并把位置修正当场结算（见 `Solver.solveList`）。
+    this.detectContacts(true);
+    this.solver.solveList(this.islandManager, false, true);
+
     this.checkOutOfBounds(); //                  7. 出界检测
 
     this.nAwakened = nAwake;
@@ -414,25 +471,53 @@ export class World {
   /**
    * 第 1 步：速度积分（重力 + 角阻尼 + 滚动阻力）。
    *
-   * ⚠️ 阻尼按**整步量纲**折算：`airAngularDamping^(dt/stepSize)`。
-   *    原版是「每步乘 0.99」，若子步细分时也每子步乘 0.99，
-   *    快球的旋转会被衰减 n 倍——那是子步细分引入的伪影，不是物理。
+   * ## 🔴 2026-11：三个量各有各的施加频率
+   *
+   * | 量 | 原版（`predVelocities(stepSize)`） | 本实现 |
+   * |---|---|---|
+   * | 空气角阻尼 `×0.99` | 每物理步 1 次 | `first` 子步 1 次 |
+   * | 滚动阻力削顶 `0.2357 rad/s` | 每物理步 1 次 | `first` 子步 1 次 |
+   * | 重力 `g·dt` | 每物理步 1 次 | **每子步** 1 次 |
+   *
+   * ### 为什么角阻尼 / 滚动阻力必须回到整步口径
+   *
+   * 原来它们写在 `substep()` 里 ⇒ CCD 把一步切成 n 份时被施加 **n 次**
+   * （角阻尼乘 n 次、滚动阻力削 n 份，而且中间还夹着 n 次台面摩擦求解）。
+   * 实测撞前 `w.z` 因此比真靶低 **3.5%**：
+   * 我们 −8.645985 / 真靶 −8.787035（`tools/.smoke-out/_orig-phys-targets.md`）。
+   * 改成「第一个子步按整步量纲施加一次」后是 **−8.7871**（差 0.03%）。
+   *
+   * ### 为什么重力反而不回到整步口径
+   *
+   * 若把整步的重力一次性加上，弹道就退化成 `dt = stepSize` 的一阶欧拉：
+   * 实测抬头飞出的落点会短 ~4%，`test/physics/offTable.test.ts` 与
+   * `shotLog.test.ts` 里整片实测基线都要跟着漂。
+   *
+   * 代价是「持续贴地」的球每个子步都会重新获得 `g·dt_sub` 的法向接近速度，
+   * 所以**位置积分之前**那一次求解必须用 `force = true`（见 `substep` 的说明）——
+   * 否则后续子步的重力没有接触来抵消，球会每子步下沉 `g·dt_sub²`
+   * （这正是 `substep` 上面那段「先求解后积分」反复强调不能碰的护栏）。
+   *
+   * @param dt 本子步时长（秒）
+   * @param first 是否为本物理步的第一个子步
    */
-  private integrateVelocity(dt: number): void {
+  private integrateVelocity(dt: number, first: boolean): void {
     const p = getParams();
     const g = p.gravity;
-    const wDamp = Math.pow(p.airAngularDamping, dt / p.solver.stepSize);
+    const stepDt = p.solver.stepSize;
+    // 角阻尼「每物理步乘 0.99」⇒ 只在第一个子步施加，后续子步乘 1
+    const wDamp = first ? p.airAngularDamping : 1;
 
     for (const ball of this.balls) {
       if (!ball.active || ball.asleep) continue;
 
-      // 重力
+      // 重力（每子步）
       ball.v.x += g.x * dt;
       ball.v.y += g.y * dt;
       ball.v.z += g.z * dt;
 
-      // 空气角阻尼
-      ball.w.scale(wDamp);
+      // 空气角阻尼（每物理步一次）
+      if (first) ball.w.scale(wDamp);
 
       /*
        * ---- 滚动阻力（贴地时）----
@@ -486,11 +571,14 @@ export class World {
        *    （v0=0.1 → 390/390 步、v0=0.05 → 163/163 步，`|v|/|w|` 最大差 3.5e-8）
        *    ⇒ 除滚动阻力外，两条管线等价。所以这一处就是「停不下来」的全部原因。
        */
-      if (ball.onGround) {
+      // 滚动阻力削顶：**每物理步只做一次**，且按整步量纲算削顶量
+      // （原来在子步里按子步 dt 削，削顶量被切成 n 份、又和中间的摩擦求解交替，
+      //   实测撞前 w.z 比真靶低 3.5%）。
+      if (first && ball.onGround) {
         const wLen = ball.w.length();
         if (wLen > 0) {
           // `0.013` = 原版球-布的 `rollingFriction`（球-球是 0），由原版线上活靶实测确认。
-          const chop = (0.013 * ball.mass * Math.abs(g.y) * dt) / ball.radius;
+          const chop = (0.013 * ball.mass * Math.abs(g.y) * stepDt) / ball.radius;
           ball.w.scale(Math.max(0, wLen - chop) / wLen);
         }
       }
@@ -527,8 +615,22 @@ export class World {
    * ⚠️ 顺序必须确定（球按数组序、面按组序与组内序），否则接触的求解顺序
    *    会随对象地址变化，破坏「同状态跑两次逐位一致」的确定性要求
    *    （docs/10 §3.3）。
+   *
+   * @param emitEvents 是否抛出事件 / 写击球日志（默认 true）。
+   *
+   *   `World.substep()` 每个子步检测**两次**：位置积分之前一次（`emitEvents = false`）、
+   *   位置积分之后一次（`emitEvents = true`）。这样做的原因是**事件必须发生在求解之前**：
+   *
+   *   - 位置积分后检测到的「球-球接触」此刻还**在接近**（`getCloseSpeed() < 0`），
+   *     击球日志的 `firstHits` / `contactEvents` 判据（`closingSpeed > CONTACT_APPROACH_EPS`）
+   *     才能成立；
+   *   - 若把事件挂在「下一子步开头」的检测上，那时冲量已经施加，两球在分开，
+   *     判据会全部落空（实测：满力开球 `cueBallHitAnything === false`、`firstHits` 为空）。
+   *
+   *   两次检测看到的位置序列是**同一串**（只有 `integratePosition` 会改位置），
+   *   所以事件总数与「每子步只检测一次」时完全一致，不存在重复上报。
    */
-  detectContacts(): void {
+  detectContacts(emitEvents = true): void {
     const pool = this.contactPool;
     pool.beginStep();
 
@@ -537,7 +639,7 @@ export class World {
     const cue = this.cueBall;
 
     // 击球日志：贴着的球一旦分开，「初始相贴」状态即失效（纯记录）
-    this.shotLogRecorder.checkSeparations(cue);
+    if (emitEvents) this.shotLogRecorder.checkSeparations(cue);
 
     // ---- 1. 球-球 ----
     for (let i = 0; i < balls.length; i++) {
@@ -560,6 +662,8 @@ export class World {
           a.wakeUp();
           b.wakeUp();
         }
+
+        if (!emitEvents) continue;
 
         // 母球碰到球 → 记录结果并抛出事件
         //
@@ -594,7 +698,7 @@ export class World {
     }
 
     // 击球日志：结算本次检测里「同时」碰到的球（纯记录）
-    this.shotLogRecorder.commitStepHits();
+    if (emitEvents) this.shotLogRecorder.commitStepHits();
 
     // ---- 2. 球-面 ----
     for (let i = 0; i < balls.length; i++) {
@@ -629,7 +733,9 @@ export class World {
           c.resetRestingWithPeneCP(ball, poly, dist - ball.radius, this._closest);
 
           if (poly.ground) ball.onGround = true;
-          else {
+          if (!emitEvents) continue;
+
+          if (!poly.ground) {
             this.onCushionHit?.(ball, poly);
             // 击球日志：白球吃到非台面接触 → 之后的推动不算「初始推杆」（纯记录）；
             // M3-2b 起同一次调用还会记一条库边接触事件（供 evaluateJump 的例外 20(c)，
@@ -722,6 +828,20 @@ export class World {
     this.solver.stepDt = this.stepSize;
     this.solver.solveContact(this.tipContact);
     cueBall.wakeUp();
+
+    /*
+     * 🔴 2026-11：出杆后立刻做一次接触检测。
+     *
+     * `World.substep()` 现在每个子步检测两次，**事件只由「位置积分之后」的那一次上报**
+     * （理由见 `detectContacts` 的说明）。于是「出杆瞬间就已经相贴、而且被压向对方」
+     * 这一类接触会在**子步开头**那次不抛事件的检测里就被求解掉，等到抛事件的那次
+     * 它们已经在分开了 ⇒ 日志的 `pushedTouching` / `firstHits` 会全部落空
+     * （实测：`twoBallWorld(2R)` + `shoot(power 0.3)` 得到 `pushedTouching = []`）。
+     *
+     * 出杆这一刻本来就该上报一次接触（贴球推杆正是靠它），所以这里补一次检测。
+     * 它只重建接触集合与岛，不改任何速度/位置。
+     */
+    this.detectContacts();
   }
 
   /** 清空上一杆的结果记录 */

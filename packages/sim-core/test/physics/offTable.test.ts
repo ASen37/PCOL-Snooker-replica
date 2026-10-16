@@ -103,7 +103,11 @@ describe('中袋直推：只记进 potted', () => {
     // 越台面点贴着袋口中心（这正是判据成立的原因）
     const nearest = nearestPocketDistance(cue.position.x, cue.position.z);
     // ⚠️ 2026-11：滚动阻力改成原版的库仑削顶（见 `World.ts`）后重新实测 = 0.0283
-    expect(nearest).toBeCloseTo(0.0283, 3);
+    // ⚠️ 2026-11（求解相位修复，见 `Solver.solveList` 与 `World.substep`）：
+    //    「位置积分后新出现的接触」现在**当场求解**（原版 TOI 循环里那次 `solveList(false)`），
+    //    不再等到下一子步 ⇒ 袋口/库边接触少一个子步的穿透 ⇒ 越台面点内移 1.7 mm。
+    //    分类结果不变（仍是 `potted`），这里如实更新实测值。
+    expect(nearest).toBeCloseTo(0.0266, 3);
     expect(nearest).toBeLessThan(POCKET_CAPTURE_RADIUS / 4);
   });
 
@@ -118,7 +122,8 @@ describe('中袋直推：只记进 potted', () => {
     // 球速快时它越台面时走得更远一点，但仍在袋口中心附近
     // ⚠️ 2026-11：摩擦合成改回原版的 `max`（0.0387 → 0.15，见 `SPContact.ts`）、
     //    且滚动阻力改成原版的库仑削顶（见 `World.ts`）后重新实测 = 0.0351
-    expect(nearestPocketDistance(cue.position.x, cue.position.z)).toBeCloseTo(0.0351, 3);
+    // ⚠️ 2026-11（求解相位修复）：同上的原因，重新实测 = 0.0276（分类仍是 `potted`）
+    expect(nearestPocketDistance(cue.position.x, cue.position.z)).toBeCloseTo(0.0276, 3);
   });
 
   it('角袋方向直推：摩擦修正后**不再滚进袋**（停在台面上，如实记录）', () => {
@@ -185,8 +190,10 @@ describe('抬头满力飞出：只记进 outOfBounds', () => {
     // 实测（power = 1）：pitch 0.3 → 3.4000、0.4 → 1.6104、0.5 → 2.1272、
     // 0.6 → 2.5203、0.8 → 2.8226（都是「距最近袋口中心的距离」）
     // ⚠️ 2026-11：pitch = 0.3 又变了（摩擦合成改回原版 `max` + 滚动阻力改成库仑削顶）。
+    // ⚠️ 2026-11（求解相位修复）：pitch = 0.3 是 58 步的长弹道，累积差 4.1 mm → 3.3959；
+    //    0.4/0.5/0.6/0.8 只差 0.2 mm，仍在 1e-3 容差内。五次判**出界**的结论都没变。
     const expected: Record<number, number> = {
-      0.3: 3.4,
+      0.3: 3.3959,
       0.4: 1.6104,
       0.5: 2.1272,
       0.6: 2.5203,
