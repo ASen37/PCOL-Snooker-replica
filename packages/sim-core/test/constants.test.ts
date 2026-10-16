@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { BALL, GLOBAL, PREDICTOR, RESTITUTION, SOLVER } from '../src/physics/constants.js';
+import { BALL, COLLISION_GROUP, GLOBAL, PREDICTOR, RESTITUTION, SOLVER } from '../src/physics/constants.js';
 import { AI_DIFFICULTIES } from '../src/data/aiDifficulty.js';
 import { BALL_SET, RED_TRIANGLE, parseBallSet } from '../src/data/ballSet.js';
 import { CUSHION_BOUNDS, PLAY_AREA, STICK_SPECS } from '../src/data/playArea.js';
@@ -39,10 +39,22 @@ describe('物理常量基线（docs/06 §1）', () => {
     expect(SOLVER.maxIter).toBe(4);
   });
 
-  it('轨迹预测 70 步，碰撞掩码 12（= side | tunnel）', () => {
+  it('轨迹预测 70 步，碰撞掩码 = 台面组', () => {
     expect(PREDICTOR.maxSteps).toBe(70);
-    expect(PREDICTOR.collisionMask).toBe(12);
-    expect(PREDICTOR.collisionMask).toBe(4 | 8);
+    /*
+     * 🔴 2026-11 修（「母球行进轨迹指向袋口时形变」的真根因）：
+     * 这里的掩码**不是** `4 | 8`，而是**台面组**（= 2）。
+     *
+     * 原版 `onImpact` 写死 `collisionMask = 12`，但它的判据是**「跳过表」**
+     * （`a.collisionGroup & b.collisionMask → skip`，`1.pretty.js` @7214/@7280）
+     * ⇒ 12 = 跳过 `side | tunnel` ⇒ **只碰台面**。
+     * 我们的判据是**「包含表」**（`World.detectContacts`：
+     * `if ((group.collisionGroup & ball.collisionMask) === 0) continue`）
+     * ⇒ 照抄 12 会变成「只碰库边/袋道、忽略台面」—— **语义正好反了**：
+     * 预测期母球撞完就穿布下坠、被判定出界，撞后那段轨迹整条跑偏。
+     */
+    expect(PREDICTOR.collisionMask).toBe(COLLISION_GROUP.ground);
+    expect(PREDICTOR.collisionMask).toBe(2);
   });
 });
 
