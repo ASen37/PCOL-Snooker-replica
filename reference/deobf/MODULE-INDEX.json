@@ -1,0 +1,604 @@
+﻿[
+    {
+        "id":  "10",
+        "size":  264617,
+        "deps":  "11,14,19,96",
+        "shader":  "",
+        "label":  "游戏主逻辑（球杆约束 / 相机 FPC / 场景 / 动画 大杂烩）"
+    },
+    {
+        "id":  "12",
+        "size":  5422,
+        "deps":  "",
+        "shader":  "",
+        "label":  "Vec3 + EPSILON"
+    },
+    {
+        "id":  "13",
+        "size":  253,
+        "deps":  "12,23,95,39,84,36,80",
+        "shader":  "",
+        "label":  "Vec3（另一份/兼容层）"
+    },
+    {
+        "id":  "14",
+        "size":  3750,
+        "deps":  "",
+        "shader":  "",
+        "label":  "EventEmitter（事件总线）"
+    },
+    {
+        "id":  "15",
+        "size":  140,
+        "deps":  "",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "16",
+        "size":  869,
+        "deps":  "12",
+        "shader":  "",
+        "label":  "模块级常量（tPrecision / EPSILON 等）"
+    },
+    {
+        "id":  "17",
+        "size":  4285,
+        "deps":  "",
+        "shader":  "",
+        "label":  "Mat3（3x3 矩阵）"
+    },
+    {
+        "id":  "18",
+        "size":  1541,
+        "deps":  "13",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "19",
+        "size":  676,
+        "deps":  "",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "20",
+        "size":  794,
+        "deps":  "90,89",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "21",
+        "size":  2468,
+        "deps":  "20,12",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "22",
+        "size":  6222,
+        "deps":  "12,17",
+        "shader":  "",
+        "label":  "物理（接触/冲量，Mat3）"
+    },
+    {
+        "id":  "23",
+        "size":  4863,
+        "deps":  "",
+        "shader":  "",
+        "label":  "Quaternion（四元数 x/y/z/w）"
+    },
+    {
+        "id":  "24",
+        "size":  1565,
+        "deps":  "",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "25",
+        "size":  142,
+        "deps":  "",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "26",
+        "size":  132,
+        "deps":  "",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "27",
+        "size":  102,
+        "deps":  "",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "28",
+        "size":  115,
+        "deps":  "",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "29",
+        "size":  157,
+        "deps":  "",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "30",
+        "size":  587,
+        "deps":  "",
+        "shader":  "",
+        "label":  "规则枚举（FoulCode 等）"
+    },
+    {
+        "id":  "31",
+        "size":  1066,
+        "deps":  "",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "32",
+        "size":  4007,
+        "deps":  "13",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "33",
+        "size":  45629,
+        "deps":  "11",
+        "shader":  "shader",
+        "label":  "★ 自定义 IBL 着色器（pcolDyIBLVertexShader / PixelShader / Fragment / UBO）"
+    },
+    {
+        "id":  "34",
+        "size":  10253,
+        "deps":  "20,12,16",
+        "shader":  "",
+        "label":  "★ CCD / TOI（用 tPrecision；PendingStack 相关）"
+    },
+    {
+        "id":  "35",
+        "size":  7508,
+        "deps":  "12,17,23,16",
+        "shader":  "",
+        "label":  "物理求解（Mat3 + Quaternion + EPSILON）"
+    },
+    {
+        "id":  "36",
+        "size":  664,
+        "deps":  "35,12,23",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "37",
+        "size":  3485,
+        "deps":  "22,17,12",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "38",
+        "size":  1978,
+        "deps":  "",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "39",
+        "size":  11019,
+        "deps":  "94,38,92,37,36,35,22,91,16,21,34,20",
+        "shader":  "",
+        "label":  "物理/光照混合（依赖 94/38/92/37/36）"
+    },
+    {
+        "id":  "40",
+        "size":  1422,
+        "deps":  "",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "41",
+        "size":  568,
+        "deps":  "",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "42",
+        "size":  669,
+        "deps":  "",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "43",
+        "size":  968,
+        "deps":  "",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "44",
+        "size":  1998,
+        "deps":  "",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "45",
+        "size":  1103,
+        "deps":  "",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "46",
+        "size":  1645,
+        "deps":  "",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "47",
+        "size":  1300,
+        "deps":  "",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "48",
+        "size":  1732,
+        "deps":  "47,46,13,25",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "49",
+        "size":  254,
+        "deps":  "13",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "50",
+        "size":  6560,
+        "deps":  "14,28,27,26,49,29,13,19",
+        "shader":  "",
+        "label":  "装配/场景（EventEmitter + 26/27/28/49）"
+    },
+    {
+        "id":  "51",
+        "size":  1718,
+        "deps":  "13,18",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "52",
+        "size":  1726,
+        "deps":  "18,13",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "53",
+        "size":  947,
+        "deps":  "14,52",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "54",
+        "size":  6410,
+        "deps":  "30,53,29,51,32,13",
+        "shader":  "",
+        "label":  "★ 规则 / 犯规判定（FoulCode + 计分）"
+    },
+    {
+        "id":  "55",
+        "size":  365,
+        "deps":  "54",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "56",
+        "size":  605,
+        "deps":  "",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "57",
+        "size":  246,
+        "deps":  "",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "58",
+        "size":  79,
+        "deps":  "",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "59",
+        "size":  79,
+        "deps":  "",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "60",
+        "size":  83,
+        "deps":  "",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "61",
+        "size":  79,
+        "deps":  "",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "62",
+        "size":  79,
+        "deps":  "",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "63",
+        "size":  83,
+        "deps":  "",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "64",
+        "size":  79,
+        "deps":  "",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "65",
+        "size":  79,
+        "deps":  "",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "66",
+        "size":  79,
+        "deps":  "",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "67",
+        "size":  79,
+        "deps":  "",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "68",
+        "size":  79,
+        "deps":  "",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "69",
+        "size":  79,
+        "deps":  "",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "70",
+        "size":  79,
+        "deps":  "",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "71",
+        "size":  79,
+        "deps":  "",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "72",
+        "size":  79,
+        "deps":  "",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "73",
+        "size":  79,
+        "deps":  "",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "74",
+        "size":  79,
+        "deps":  "",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "75",
+        "size":  79,
+        "deps":  "",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "76",
+        "size":  79,
+        "deps":  "",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "77",
+        "size":  79,
+        "deps":  "",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "78",
+        "size":  79,
+        "deps":  "",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "79",
+        "size":  24489,
+        "deps":  "11",
+        "shader":  "shader",
+        "label":  ""
+    },
+    {
+        "id":  "80",
+        "size":  2725,
+        "deps":  "12",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "81",
+        "size":  769,
+        "deps":  "16",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "82",
+        "size":  2973,
+        "deps":  "12",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "83",
+        "size":  363,
+        "deps":  "12",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "84",
+        "size":  3171,
+        "deps":  "12,83,82,81",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "85",
+        "size":  1532,
+        "deps":  "21,12",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "86",
+        "size":  825,
+        "deps":  "37,12,17",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "87",
+        "size":  893,
+        "deps":  "",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "88",
+        "size":  3695,
+        "deps":  "87",
+        "shader":  "",
+        "label":  "★ Recorder（击球记录/回放，precision + 320 缓冲）"
+    },
+    {
+        "id":  "89",
+        "size":  1384,
+        "deps":  "88",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "90",
+        "size":  1592,
+        "deps":  "",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "91",
+        "size":  3424,
+        "deps":  "16",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "92",
+        "size":  1902,
+        "deps":  "22,12",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "93",
+        "size":  2203,
+        "deps":  "",
+        "shader":  "",
+        "label":  ""
+    },
+    {
+        "id":  "94",
+        "size":  10130,
+        "deps":  "38,93,12",
+        "shader":  "",
+        "label":  "几何/物理（class，依赖 38/93）"
+    },
+    {
+        "id":  "95",
+        "size":  3846,
+        "deps":  "39,34,21,85,12",
+        "shader":  "",
+        "label":  "预测（依赖 39/34/21/85）"
+    },
+    {
+        "id":  "96",
+        "size":  885,
+        "deps":  "",
+        "shader":  "",
+        "label":  ""
+    }
+]

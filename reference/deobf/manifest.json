@@ -1,0 +1,42 @@
+﻿{
+    "sources":  [
+                    {
+                        "out":  "pcol-reverse/0.chunk",
+                        "sha256":  "BD0983FAB902463BDB24056E98A5517C0C419D32C7F9E281CCF55DBA3D51E09B",
+                        "src":  "web-game/reverse/bundles/0.chunk.js"
+                    },
+                    {
+                        "out":  "pcol-reverse/1.chunk",
+                        "sha256":  "B37E6A4D5D2E9AD9BEBA2C9EA7D96DCF399EDC2257CCBF37BA6098F791DF78A6",
+                        "src":  "web-game/reverse/bundles/1.chunk.js"
+                    },
+                    {
+                        "out":  "pcol-reverse/page",
+                        "sha256":  "EBE7389A5C32F9FE90524A2FD1968065F0328ED7D10A736B62D32E1969BD55A0",
+                        "src":  "web-game/reverse/page/index.js"
+                    },
+                    {
+                        "out":  "pcol-site/0.chunk",
+                        "sha256":  "FBFBCD0A6C4F54E873FFCE09D2C80FCE37369C755B23B9FF15BF75C92C30C2E9",
+                        "src":  "agent-rea-space/work/site/0.chunk.js"
+                    },
+                    {
+                        "out":  "pcol-site/1.pretty",
+                        "sha256":  "AB2942944535CD42D5427A9A5C0B35026FCF8D6B502FEAED8C1DF4B59B086D9B",
+                        "src":  "agent-rea-space/work/site/1.pretty.js"
+                    },
+                    {
+                        "out":  "pcol-site/page",
+                        "sha256":  "same-as-web-game/reverse/page/index.js",
+                        "src":  "agent-rea-space/work/site/index.js"
+                    },
+                    {
+                        "out":  "pcol-site/index.pretty",
+                        "sha256":  "0650A57A85762DE96B77D784A29D904A2EDB53CD7E4D40BB1A229BA8EC9210DC",
+                        "src":  "agent-rea-space/work/site/index.pretty.js"
+                    }
+                ],
+    "toolVersion":  "2.16.0",
+    "tool":  "webcrack",
+    "generatedBy":  "fishtail (dsh agent)"
+}

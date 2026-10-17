@@ -1,0 +1,1 @@
+module.exports = "<section class=\"difficulty-item clickable-section\">\n\t<div class=\"ai-name label-div-420\"></div>\n\t<div class=\"diff-label\">\n\t\t<div class=\"diff-dots\"></div>\n\t\t<h3 class=\"diff-desp\"></h3>\n\t</div>\n</section>\n";

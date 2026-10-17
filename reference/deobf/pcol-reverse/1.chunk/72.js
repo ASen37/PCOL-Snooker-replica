@@ -1,0 +1,1 @@
+module.exports = require.p + "pcol_1_0_0/819e348970711b27f3ad5f5ffeeac62e.hdr";

@@ -1,0 +1,1 @@
+module.exports = require.p + "pcol_1_0_0/71d7e9a206dbcc1777cadd7484cc700e.jpg";

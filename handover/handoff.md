@@ -1317,3 +1317,78 @@ this.friction    = t.friction    > e.friction    ? t.friction    : e.friction   
    （怀疑「岛屿每步重建」的顺序，见 `IslandManager.ts`），**尚未定位**。
    这不是糊过去，是如实记录「物理基线已变、非确定性未查清」。
 2. **真靶还没固化成工程侧对照测试** ⇒ 建议下一轮把 §39.3 那张表变成逐项验收用例。
+
+## 40. ⚠️ 血泪坑：改 `sim-core` 后**不重新 build，游戏里就是旧物理**
+
+> 2026-11 主人连续多次验收「没修好」，最后发现：**源码早就改对了，但游戏跑的是旧的编译产物。**
+> 这一节务必在每次「改物理 → 让人验收」之前读一遍。
+
+### 现象
+
+改了 `packages/sim-core/**`（物理/规则）的源码、`git` 状态干净、单测全绿，
+但**在游戏里完全看不到效果** —— 修好的 bug 依旧存在。
+
+### 根因（两条叠加）
+
+1. **`sim-core` 的包入口指向编译产物，不是源码**：
+
+   ```jsonc
+   // packages/sim-core/package.json
+   "main":    "./dist/index.js",
+   "types":   "./dist/index.d.ts",
+   "exports": { "import": "./dist/index.js" }
+   ```
+
+   ⇒ `client` 运行时读的是 **`packages/sim-core/dist/index.js`**。
+   而 `dist/` 在 `.gitignore` 里 ⇒ **`git checkout` / 切分支都不会碰它** ✗
+   ⇒ 源码切回旧版本了、产物还是新版本（或反之），两边不同步。
+
+   ⚠️ 对比：`client` 自己的源码走 Vite，是**实时**的 ⇒
+   **「改 client 立刻能看见、改 sim-core 看不见」** 就是这个原因。
+
+2. **`tsc -b` 的增量缓存会误判"无需重建"**：
+
+   `tsc -b` 靠 `dist/.tsbuildinfo` 判断，而它可能在**源码改动之后**被刷新过
+   （例如跑过 `pnpm run typecheck`、或在别的分支上构建过）
+   ⇒ 于是出现「`.tsbuildinfo` 比 `dist/index.js` 新」⇒ tsc 认为已是最新、**什么都不做**，
+   但产物其实是旧的 ✗
+
+   **实测**：`pnpm -F @pcol/sim-core build`（= `tsc -b`）**exit 0**，
+   而 `dist/index.js` 的时间戳**纹丝不动**（仍是几天前的）。
+
+### 自查（改完物理后必做）
+
+```powershell
+# ① 产物时间戳是不是刚刚？
+Get-ChildItem packages\sim-core\dist\index.js | Select-Object LastWriteTime
+
+# ② 产物里到底有没有你的改动？（用它特有的标识符去搜）
+Select-String -Path packages\sim-core\dist\index.js -Pattern '<你新加的符号名>'
+```
+
+两条都对不上 ⇒ **产物是旧的**，游戏里看到的一律不算数。
+
+### 正确修法
+
+```powershell
+# 方式一：强制重建（推荐，最快）
+pnpm -F @pcol/sim-core exec tsc -b --force
+
+# 方式二：先清增量缓存再构建
+pnpm run typecheck:clean      # = tsc -b --clean
+pnpm run build                # = pnpm -r build
+```
+
+⚠️ **重建之后必须重启 dev server**：`pnpm dev` 是长驻进程，
+它在启动时就把旧 `dist` 加载进模块图了，产物换了它不会自己重载。
+⇒ 关掉 dev server 窗口、重新 `启动游戏.bat`（或 `pnpm dev`）、再刷新页面。
+
+### 教训（写给下一次）
+
+- **「单测绿」不等于「游戏里生效」**：单测直接跑 `src`（vitest 走源码），
+  而游戏跑 `dist` ⇒ 两者可以**同时**成立却互相矛盾。
+- **任何 `sim-core` 侧的验收，第一步先确认产物时间戳**；不确认就等于在验旧代码。
+- 这条坑的代价很大：2026-11 主人反复报「没修好」，其中**至少一轮是纯粹的产物不同步**，
+  白折腾了一整轮排查。
+- 反过来说也成立：**如果你在游戏里看到某个物理 bug「怎么改都没变」，
+  先怀疑产物，而不是怀疑自己改错了地方。**

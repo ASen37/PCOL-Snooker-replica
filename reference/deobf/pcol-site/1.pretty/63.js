@@ -1,0 +1,1 @@
+module.exports = require.p + "pcol_1_0_0/413ac7b2bf52ce05e45f4f6d8497a651.babylon";
