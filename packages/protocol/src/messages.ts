@@ -3,8 +3,19 @@
  *
  * ⚠️ 版本协商是必须的（docs/10 §7.1）：LAN 场景下两边版本不同是常见事故，
  *    `JOIN` 与 `WELCOME` 都带此字段，不匹配直接拒绝。
+ *
+ * ## 版本史
+ *
+ * | 版本 | 变更 |
+ * |---|---|
+ * | 1 | T1–T7：JOIN / SHOT / PLACE_BALL / SHOT_RESULT / GAME_STATE |
+ * | **2** | ① `SHOT_RESULT` 新增 `shot` + `cue`（对手复现同一段出杆动画，`docs/19` §10）；② `GAME_STATE.inHand` 从布尔改为 **0/1/2 两档**（原版语义：2 = 仅 D 区、1 = 台面任意位置，摆完降档）；③ 同名入座由服务端改名（`PLAYER 1 (2)`） |
+ *
+ * ⚠️ 升版是**故意**的：`inHand` 的语义变了（1 不再是「有手中球」的同义词），
+ *    旧客户端把 `1` 读成「仅 D 区」，混跑会得到「服务端按全台接受、客户端按 D 区判非法」。
+ *    不如直接握手拒绝。
  */
-export const PROTOCOL_VERSION = 1;
+export const PROTOCOL_VERSION = 2;
 
 /** 默认监听端口（HTTP 与 WebSocket 复用同一端口，docs/10 §8.2） */
 export const DEFAULT_PORT = 7777;

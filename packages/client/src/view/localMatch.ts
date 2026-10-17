@@ -284,7 +284,14 @@ export interface BallSnapshotLike {
 export const InHandLevel = {
   /** 0：不在手中——不可移动 */
   NONE: 0,
-  /** 1：在手中——台面任意合法位置 */
+  /**
+   * 1：在手中（**已经摆过一次**）。
+   *
+   * ⚠️ 名字是历史遗留：它**不是**「台面任意位置」——原版 snooker 的
+   * `projectionInSideValidRegion` 无条件查 `_dArea`（见 `sim-core/src/rules/placeBall.ts` 文件头），
+   * 所以 1 与 2 的可放区域**一样**都是 D 区。等级只决定「要不要自动进摆位」与
+   * 「再按 P 才能再摆」。
+   */
   ANYWHERE: 1,
   /** 2：在手中 + 限定区域——开球 / 母球落袋，只能放 D 区 */
   D_AREA: 2,
@@ -346,7 +353,10 @@ export class LocalMatch {
   private _autoStandPending = false;
 
   constructor(options: LocalMatchOptions) {
-    this.world = createWorld({ mesh: options.mesh, ...(options.ballSet ? { ballSet: options.ballSet } : {}) });
+    this.world = createWorld({
+      mesh: options.mesh,
+      ...(options.ballSet ? { ballSet: options.ballSet } : {}),
+    });
     this._actors = options.actors;
     this._mySeat = options.mySeat ?? 0;
     // 默认「本地热座」= 单机（两个人共用一台机器）；联机由服务端下发座位时传 false
@@ -431,7 +441,7 @@ export class LocalMatch {
    *
    * ⚠️ 计时**在 `tickStandTimer()` 里递减**（不是在这里），而到点这件事必须用「越过零」的边沿判定，
    *    否则写得不好就会变成「恰好等于 0 的那一帧才触发」——
-     *    浮点递减几乎不可能正好落在 0 上，结果就是**永远不自动起身**（踩过）。
+   *    浮点递减几乎不可能正好落在 0 上，结果就是**永远不自动起身**（踩过）。
    */
   consumeAutoStand(): boolean {
     if (!this._autoStandPending) return false;
@@ -904,7 +914,18 @@ export class LocalMatch {
       requiresInHand: info.inHand > 0,
       players,
     };
-    this._inHand = info.inHand > 0 ? InHandLevel.D_AREA : InHandLevel.NONE;
+    /*
+     * 🔴 三态要**原样**映射（协议版本 2 起服务端会发 1）：
+     * `1` = 摆过一次之后「台面任意位置」，`2` = 首摆「仅 D 区」。
+     * 以前这里写成 `> 0 ? D_AREA : NONE`，会把 1 当成 2 ⇒
+     * 「服务端按全台接受、客户端预览按 D 区判非法」，摆全台时预览一直红。
+     */
+    this._inHand =
+      info.inHand >= 2
+        ? InHandLevel.D_AREA
+        : info.inHand >= 1
+          ? InHandLevel.ANYWHERE
+          : InHandLevel.NONE;
   }
 
   /**

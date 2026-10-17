@@ -86,8 +86,8 @@ describe('Room.handlePlaceBall：三道校验', () => {
   it('② 不是手中球 ⇒ ERROR NOT_IN_HAND（任何时刻都能摆就是外挂）', () => {
     const room = new Room('place-inhand');
     const alice = room.join('ALICE', 'stickAlpha');
-    // 开局 `requiresInHand = true`；把它关掉模拟「一杆进行中 / 已经出过杆」
-    room.table.frame.requiresInHand = false;
+    // 开局等级是 2；置 0 模拟「一杆进行中 / 已经出过杆」
+    room.table.inHandLevel = 0;
 
     const message = expectCode(
       () => room.handlePlaceBall(alice!.playerId, { x: -1.15, z: 0.05 }),
@@ -151,15 +151,44 @@ describe('Room.handlePlaceBall：三道校验', () => {
     expect(cueSnapshot?.x).toBeCloseTo(-1.15, 12);
     expect(cueSnapshot?.z).toBeCloseTo(0.05, 12);
     /*
-     * 摆完之后仍然是「手中球（仅 D 区）」。
+     * 摆完之后等级**从 2 降到 1**（台面任意位置）——
+     * 原版 `_onRespotCueballResponse`（`1.pretty.js` @2608）的 `inHand > 1 && (inHand = 1)`。
      *
-     * 原版 `_onRespotCueballResponse` 会把它降成 1（台面任意位置），但本服务端**有意不降**：
-     * `FrameState.requiresInHand` 是布尔，而客户端 `LocalMatch.setTurnInfo()` 把
-     * `inHand > 0` 一律读成「仅 D 区」——降档会让「服务端按全台接受、客户端预览按 D 区判非法」
-     * 分叉。保持 2 是两边一致的保守解（理由完整版在 `TableAuthority.placeCueBall()` 的注释里）。
+     * 这正是主人记的「按 P 还能再摆」：降档之后 `Room` 的自动进入判据（`inHand === 2`）
+     * 不再成立，再摆要玩家自己按 `P`；而且第二摆的合法区域是**全台**（见下一条用例）。
      */
-    expect(payload.inHand).toBe(2);
+    expect(payload.inHand).toBe(1);
+    // 规则层的布尔不变（母球仍在手中，出杆之前一直有效）
     expect(room.table.frame.requiresInHand).toBe(true);
+  });
+
+  it('⑤ 降档只影响「要不要再按 P」，**不放大可放区域**：第二摆仍须在 D 区内', () => {
+    /*
+     * 🔴 2026-11 主人实测：「为什么我都能放到 D 形区外面了」。
+     * 原版 `projectionInSideValidRegion` 在 snooker 类里被整段重写成 `this._dArea...`
+     * （`1.pretty.js` @8251），**不看 `inHand`** ⇒ 等级 1 与 2 的可放区域一样。
+     * 上一版把等级 1 当成「整张台面」，正是主人踩到的那个口子。
+     */
+    const room = new Room('place-again');
+    const alice = room.join('ALICE', 'stickAlpha');
+
+    // 首摆必须在 D 区内
+    room.handlePlaceBall(alice!.playerId, { x: -1.15, z: 0.05 });
+    expect(room.table.inHandLevel).toBe(1);
+
+    // 第二摆：D 区之外、但台面内的点 ⇒ **仍然拒绝**
+    const msg = expectCode(
+      () => room.handlePlaceBall(alice!.playerId, { x: 0.5, z: 0 }),
+      ErrorCode.PLACE_REJECTED,
+    );
+    expect(msg).toContain('D 区');
+    // 母球一动没动（被拒时不改世界）
+    expect(room.gameStatePayload().balls[0]?.x).toBeCloseTo(-1.15, 12);
+
+    // 第二摆在 D 区内换了位置 ⇒ 接受，等级还是 1
+    const result = room.handlePlaceBall(alice!.playerId, { x: -1.20, z: 0.10 });
+    expect(result.position.x).toBeCloseTo(-1.20, 12);
+    expect(room.gameStatePayload().inHand).toBe(1);
   });
 
   it('载荷非法（缺 x / x 不是数字 / 整个载荷缺失）⇒ BAD_PAYLOAD，而不是默默当成 (0,0)', () => {
@@ -299,7 +328,8 @@ describe('PLACE_BALL 的联机链路（真服务端 + 真 ws）', () => {
 
     for (const state of [stateA, stateB]) {
       expect(state.data?.balls).toHaveLength(22);
-      expect(state.data?.inHand).toBe(2);
+      // 摆好一次 ⇒ 等级 2 → 1（台面任意位置），两端拿到的是同一个值
+      expect(state.data?.inHand).toBe(1);
       expect(state.data?.balls[0]?.active).toBe(true);
       expect(state.data?.balls[0]?.x).toBeCloseTo(-1.15, 9);
       expect(state.data?.balls[0]?.z).toBeCloseTo(0.05, 9);

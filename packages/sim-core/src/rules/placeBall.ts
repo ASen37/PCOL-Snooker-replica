@@ -54,7 +54,7 @@
  * | `inHand` | 含义 | 可放区域（`docs/07` §2.2 的表） |
  * |---|---|---|
  * | `0` | 不在手中 | **不可移动** |
- * | `1` | 在手中 | **整张台面**（原版 snooker 走 `_dArea`，见下） |
+ * | `1` | 在手中（**已摆过一次**） | **仅 D 区内**（原版 snooker 的 `_dArea`，与 2 档同区域） |
  * | `2` | 在手中 + 限定区域 | **仅 D 区内**（原版 `_dArea.projectionInside`） |
  *
  * ### 2. 🔴 **「逐字复刻 vs 等价替代」的分界（必须说清）**
@@ -64,7 +64,7 @@
  * | D 区几何 | config `dArea={cx:-1.04,cz:0,sx:-1.33,sz:0}` ⇒ 圆心 `(-1.04,0)`、半径 `0.29`、弧朝 −x 的半圆 | 圆心 = `BALL_SET` 咖啡球球位、半径 = `D_AREA_RADIUS`、朝 −x 半圆 | **等价**（三方交叉验证，见 `view/tableMarkings.ts` 文件头） |
  * | 区域判定的**平面** | 射线与「区域所在平面」求交（`_dArea.intersectionWithRay`，`maxT=10`） | 射线与**台面平面** `y = PLAY_AREA.position.y` 求交 | **等价**（两者是同一个水平面） |
  * | 射线在相机背后 | `t<0` 被**夹到 0**（落点 = 相机位置），于是可能「放在自己脚下」 | `t<0` 直接判**没有交点**（预览隐藏） | **等价替代**（更严；原版那条夹取在抬头看天时会把球放到台面上，是它的边角行为） |
- * | `inHand===1` 的区域 | snooker 类把 `projectionInSideValidRegion` **也**重写成 `_dArea`（@278909）⇒ 实际上**任何**手中球都只能放 D 区 | `1` = 整张台面，`2` = 仅 D 区 | **本工程按 docs/07 §2.2 / 任务书的表实现**（比原版宽松一档；原版行为已在两个测试文件里逐条注明） |
+ * | `inHand===1` 的区域 | snooker 类把 `projectionInSideValidRegion` 整段重写成 `_dArea`（@8251）⇒ **任何**手中球都只能放 D 区 | 同左：`1` 与 `2` 都是「仅 D 区」 | **逐字复刻**（2026-11 修正：上一版把 1 档做成整张台面，是照 `docs/07 §2.2` 的表读错了） |
  * | 台面范围 | `Model.pointProjectionOnTable` = 台面**布料多边形**（`ground`，含库边下方与袋口豁口） | `CUSHION_BOUNDS` 推导出的**库边鼻线矩形**，再向内收一个球半径 | **等价替代**（更严且物理自洽：球心离库边鼻线至少一个半径，球才不会嵌进库里） |
  * | 重叠余量 | `1.02 × ballRadius` | 同左（`TOUCH_MARGIN_FACTOR`） | **逐字复刻** |
  * | 预览反馈 | `respotIcon1` 贴在落点、合法 `HOT`/非法 `RED`、`alpha=0.8`；`respotIcon0` 是母球当前位置的旋转白环 | 预览球（绿=合法 / 红=非法）+ HUD 文案 | **等价替代**（本工程没有 `table2d` 批处理的贴花层，改用一颗真球大小的半透明球，更直观） |
@@ -279,7 +279,8 @@ const REASON_TEXT: Readonly<Record<PlaceRejectValue, string>> = {
   [PlaceReject.OK]: '可以放在这里',
   [PlaceReject.NOT_IN_HAND]: '母球不在手中（手中球才能摆位）',
   [PlaceReject.OUTSIDE_TABLE]: '台面之外：球必须完整落在库边内沿以内',
-  [PlaceReject.OUTSIDE_D_AREA]: '开球阶段母球只能放在 D 区内',
+  // 手中球（开球或犯规后都一样）只能放 D 区 —— 原版 snooker 的投影无条件走 `_dArea`
+  [PlaceReject.OUTSIDE_D_AREA]: '手中球：母球只能放在 D 区内',
   [PlaceReject.OVERLAP]: '与另一颗球重叠，请稍微移开',
   [PlaceReject.NO_TABLE_HIT]: '鼠标没指向台面',
 };
@@ -322,8 +323,20 @@ export function validatePlacement(req: PlacementRequest): PlacementVerdict {
   }
   if (req.requireInHand !== false && !(inHand > 0)) return fail(PlaceReject.NOT_IN_HAND);
   if (!isBallCentreOnTable(x, z, radius)) return fail(PlaceReject.OUTSIDE_TABLE);
-  // 原版 `projectionInSideValidRegion`：snooker 一律查 `_dArea`（见文件头对照表）
-  if (inHand >= 2 && !isInDArea(x, z)) return fail(PlaceReject.OUTSIDE_D_AREA);
+  /*
+   * 🔴 原版 `projectionInSideValidRegion` **不看 `inHand`**：snooker 类把它整段重写成
+   *
+   * ```js
+   * projectionInSideValidRegion(t, e, i) { return this._dArea.projectionInside(t, e, i) }   // @8251
+   * ```
+   *
+   * ⇒ **任何**手中球（等级 1 与 2）都只能放 D 区。等级只影响「要不要自动进摆位」
+   * （原版 @5430 的 `inHand === 2`）与「再按 P 才能再摆」，**不影响可放区域**。
+   *
+   * 2026-11 主人实测：「为什么我都能放到 D 形区外面了」——上一版把等级 1 实现成
+   * 「整张台面」（照 `docs/07 §2.2` 的表），那比原版宽松一档，是错的。
+   */
+  if (inHand > 0 && !isInDArea(x, z)) return fail(PlaceReject.OUTSIDE_D_AREA);
 
   const overlap = overlapsAnyBall(x, z, radius, req.balls ?? [], req.ignoreIndex ?? -1);
   if (overlap >= 0) return fail(PlaceReject.OVERLAP, overlap);

@@ -15,6 +15,7 @@ import {
   raySphere,
   slowDownDistance,
   stickTipDistance,
+  strokeLeadInSeconds,
   STROKE_ANIM,
   TipMotion,
   type StrokeSpec,
@@ -215,5 +216,31 @@ describe('射线-球求交（原版 Ji）', () => {
   it('背离球：打不到', () => {
     const h = raySphere({ x: 1, y: 0, z: 0 }, 1, { x: 1, y: 0, z: 0 }, 1, 0.25);
     expect(h).toBe(Number.MAX_VALUE);
+  });
+});
+
+/**
+ * 🔴 联机时间线对齐的护栏（2026-11 主人报「p2 的母球先飞」）。
+ *
+ * `strokeLeadInSeconds(power)` 是给**对手**用的纯函数（`docs/19` §10）：
+ * 它必须与出杆方 `TipMotion.launch()` 的返回值**逐位相同** ——
+ * 否则两端各等一个不同的时长，画面又会错开。
+ */
+describe('strokeLeadInSeconds 与 launch() 的返回值逐位一致', () => {
+  it('power 0..1 全档：同一 power 下两者完全相同', () => {
+    for (let i = 0; i <= 40; i++) {
+      const power = i / 40;
+      const motion = new TipMotion();
+      const fromLaunch = motion.launch(spec(power), CUE);
+      const fromHelper = strokeLeadInSeconds(power);
+      expect(fromHelper, `power=${power}`).toBe(fromLaunch);
+    }
+  });
+
+  it('量级与端点：power=0 时 0.36 s（0.3 回拉 + 0.06 前送），power=1 时最长', () => {
+    expect(strokeLeadInSeconds(0)).toBeCloseTo(0.36, 6);
+    expect(strokeLeadInSeconds(1)).toBeGreaterThan(strokeLeadInSeconds(0.5));
+    // 0.4–0.9 s 是「按住空格到杆碰到球」的实测区间
+    expect(strokeLeadInSeconds(1)).toBeLessThan(0.9);
   });
 });

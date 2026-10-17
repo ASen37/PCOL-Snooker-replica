@@ -40,6 +40,18 @@ export interface ShotOutcome {
   /** 出杆方座位号（判罚会换边，所以必须在推进前就记下来） */
   playerIndex: number;
   trace: Trace;
+  /**
+   * 本杆实际采用的出杆参数（服务端解析/夹取后的那一份）。
+   *
+   * 🔴 对手要用它**在本地复现同一段出杆动画**（`docs/19` §10）：
+   * 动画时长 `stick.beginStroke()` 是 `(params, 母球, 球半径, 杆头半径)` 的纯函数，
+   * 两端拿到同一份参数就会得到**逐位相同**的延迟 ⇒ 「球在杆碰到它的那一刻开始动」
+   * 对两个玩家同时成立。不回显的话，对手只能立刻起播关键帧，
+   * 于是比出杆方早 0.4–0.7 s 看到球动（主人 2026-11 实测的「不同步」）。
+   */
+  shot: ShotParams;
+  /** 出杆**瞬间**的母球球心（世界坐标；对手据此摆杆，权威值不是客户端报的） */
+  cueBefore: { x: number; y: number; z: number };
   /** 规则裁定 */
   judge: AdjudicateResult;
   /** 局面推进（新状态、重摆指令、罚分、是否手中球…） */
@@ -105,6 +117,26 @@ export class TableAuthority {
   frame: FrameState;
   /** 已完成杆数（也是下一杆的种子来源） */
   shotSeq = 0;
+
+  /**
+   * 手中球**等级**（原版 `_gContext.inHand` 的三态）：`0` = 不在手中、`1` = 已摆过一次、
+   * `2` = 首摆。**可放区域与等级无关**（原版 snooker 的 `projectionInSideValidRegion`
+   *
+   * ## 为什么等级放在这里、而不塞进 `FrameState`
+   *
+   * `FrameState.requiresInHand` 是**规则**的输出（「母球要放回去」），布尔；
+   * 而「已经放过一次，所以下次可以放全台」是**摆位记账**（原版
+   * `_onRespotCueballResponse` @2608 的 `inHand > 1 && (inHand = 1)`）。
+   * 把记账塞进规则引擎会逼着 `adjudicate` / `advanceFrame` 也改成两档，
+   * 那是一片与规则无关的连带改动；放在权威桌面这一层则只影响 `GAME_STATE` 与摆放校验。
+   *
+   * ## 生命周期
+   *
+   * - 每杆结束（`applyShot`）：`requiresInHand ? 2 : 0` —— 原版开球/犯规都是 2；
+   * - 摆好一次（`Room.handlePlaceBall` 成功）：`2 → 1` —— 原版同一处；
+   * - 出杆：`advanceFrame` 重新判 `requiresInHand`，本字段跟着重算（不会粘住）。
+   */
+  inHandLevel: 0 | 1 | 2 = 2;
 
   private readonly cushions: ReturnType<typeof makeStickCushions>;
   private readonly stepSize: number;
@@ -222,6 +254,8 @@ export class TableAuthority {
 
     const respotNotes = this.applyRespot(advance);
     if (advance.inHand) respotNotes.push(...this.prepareCueBallInHand());
+    // 手中球等级跟着规则重算：开球 / 犯规 / 母球落袋都是「仅 D 区」（原版 `inHand = 2`）
+    this.inHandLevel = advance.inHand ? 2 : 0;
     this.settle();
 
     return {
@@ -229,6 +263,9 @@ export class TableAuthority {
       seed,
       playerIndex: shooter,
       trace,
+      // 对手复现出杆动画要用的两件事实（见 `ShotOutcome.shot` / `.cueBefore`）
+      shot: params,
+      cueBefore: { x: cue.position.x, y: cue.position.y, z: cue.position.z },
       judge,
       advance,
       inHand: advance.inHand,
@@ -331,8 +368,9 @@ export class TableAuthority {
       x,
       z,
       radius: cue.radius,
-      // 手中球等级：本服务端只有 2（仅 D 区）与 0（不在手中）两档，理由见方法注释
-      inHand: this.frame.requiresInHand ? 2 : 0,
+      // 手中球等级用**记账值**（0/1/2）：摆过一次之后是 1（台面任意），
+      // 首次是 2（仅 D 区）—— 与原版 `_gContext.inHand` 同源。见 `inHandLevel` 的注释。
+      inHand: this.inHandLevel,
       balls: this.world.balls.map((b) => ({
         x: b.position.x,
         z: b.position.z,
@@ -346,6 +384,15 @@ export class TableAuthority {
 
     const y = PLAY_AREA.position.y + cue.radius;
     this.world.placeBall(cue, x, y, z);
+    /*
+     * 原版 `_onRespotCueballResponse`（`1.pretty.js` @2608）：
+     * `t.respotIndexXYZ(0, …); this._gContext.inHand > 1 && (this._gContext.inHand = 1)`
+     * ⇒ **放好一次就从「仅 D 区」降成「台面任意位置」**，出杆才归 0。
+     *
+     * 这条就是主人记的「再按 P 还能再摆」：降档之后 `Room` 的自动进入判据
+     * （`inHand === 2`）不再成立，要玩家自己按 P 才会再进摆位态。
+     */
+    if (this.inHandLevel > 1) this.inHandLevel = 1;
     // `placeBall()` 会把球唤醒（asleep = false），这里让世界重新安静下来，
     // 否则下一杆的「球还在动」判据会被这颗刚摆好的球带偏（与重摆同一条路）。
     this.settle();

@@ -123,7 +123,7 @@ export interface GameStatePayload {
   playerIndex: number;
   /** 当前必须击打的球（位掩码） */
   ballOn: number;
-  /** 母球是否在手中：0=否 / 1=台面任意位置 / 2=D 区内 */
+  /** 母球是否在手中：0=否 / 1=已摆过一次 / 2=首摆（**1 与 2 的可放区域都是 D 区**） */
   inHand: number;
   /** 双方比分 */
   scores: [number, number];
@@ -182,6 +182,25 @@ export interface ShotResultPayload {
    * `decodeBinaryMessage()` 解析后填进这里。只发 JSON 的场景（测试/日志）下它缺省。
    */
   trace?: Uint8Array;
+  /**
+   * 本杆实际采用的出杆参数（**服务端夹取后的权威值**）。
+   *
+   * 🔴 对手要用它在**本地复现同一段出杆动画**（`docs/19` §10）：
+   * `stick.beginStroke()` 返回的「物理延迟」是这组参数的**纯函数** ⇒
+   * 两端算出的延迟逐位相同 ⇒ 「球在杆碰到它的那一刻开始动」对双方同时成立。
+   *
+   * 协议版本 2 起必填（版本 1 没有它，对手只能立刻起播关键帧，
+   * 于是比出杆方早 0.4–0.7 s 看到球动 —— 2026-11 主人实测的「不同步」）。
+   */
+  shot: {
+    power: number;
+    aimYaw: number;
+    aimPitch: number;
+    spinSide: number;
+    spinTop: number;
+  };
+  /** 出杆**瞬间**的母球球心（服务端权威值；对手据此摆杆） */
+  cue: { x: number; y: number; z: number };
   /** 判定结果 */
   judge: JudgeResult;
   /** 出杆方 */
@@ -190,7 +209,7 @@ export interface ShotResultPayload {
 
 export interface BallInHandPayload {
   playerIndex: number;
-  /** 0=否 / 1=台面任意位置 / 2=仅 D 区内 */
+  /** 0=否 / 1=已摆过一次 / 2=首摆（1 与 2 都只能放 D 区，等级只影响自动进摆位与否） */
   inHand: number;
 }
 

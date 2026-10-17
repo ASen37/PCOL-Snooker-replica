@@ -246,8 +246,14 @@ export class Session {
      */
     this.send(Op.GAME_STATE, room.gameStatePayload());
 
+    /*
+     * 日志里**必须带座位号与 playerId 短码**：
+     * `displayName` 只是给人看的标签，去重也挡不住「两个人都手填了 BOB」这种极端情况；
+     * 座位号 + `playerId` 才是真正的身份（`playerId` 形如 `default-p3`，取尾段即可）。
+     */
+    const tag = `${seat.displayName} [座位 ${seat.index} / ${seat.playerId.split('-').pop()}]`;
     console.info(
-      `[pcol] 入座：${seat.displayName} → 房间 ${room.id} 座位 ${seat.index}（${room.seats.length}/${MAX_SEATS}）` +
+      `[pcol] 入座：${tag} → 房间 ${room.id}（${room.seats.length}/${MAX_SEATS}）` +
         `，已同步局面（第 ${room.shotSeq} 杆后，轮到座位 ${room.table.frame.playerIndex}）`,
     );
   }

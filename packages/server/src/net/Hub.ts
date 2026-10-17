@@ -141,6 +141,16 @@ export class Hub {
       shotSeq: outcome.shotSeq,
       seed: outcome.seed,
       traceLength: traceBytes.byteLength,
+      // 对手靠这两项在本地**复现同一段出杆动画**，并把关键帧压到「接触时刻」再起播
+      // （协议版本 2 起必填，见 `ShotResultPayload.shot`）
+      shot: {
+        power: outcome.shot.power,
+        aimYaw: outcome.shot.aimYaw,
+        aimPitch: outcome.shot.aimPitch,
+        spinSide: outcome.shot.sideSpin,
+        spinTop: outcome.shot.verticalSpin,
+      },
+      cue: outcome.cueBefore,
       judge: {
         score: outcome.judge.score,
         foulCode: outcome.judge.foulCode,

@@ -1660,9 +1660,10 @@ pnpm dev:server   # 打印本机 + 局域网地址，HTTP 与 WS 共用 7777
   `NOT_IN_HAND` / `PLACE_REJECTED`，都带中文原因）→ `TableAuthority.placeCueBall` → `World.placeBall`
   → 广播 `GAME_STATE`（不新增消息：摆球没有关键帧、不动轮次、`shotSeq` 不变，已断言）。
 - 协议 `PlaceBallPayload` 收 `{x, z, y?}`，**服务端忽略 `y`**（否则改包可把球放到台面以下）。
-- 🔴 **有意不对齐原版的一处**：摆完不把 `inHand` 从 2 降成 1（原版会降）。因为
-  `FrameState.requiresInHand` 是布尔、客户端 `setTurnInfo` 把 `>0` 一律读成 D 区 ⇒ 降档会造成
-  「服务端按全台接受、客户端按 D 区判非法」。代价：**HUD 一直显示手中球直到出杆 + 可在 D 区内反复微调落点**。
+- ✅ **降档已补齐**（第十四轮，见 §47.2）：T7 当时**有意不做**的「摆完把 `inHand` 从 2 降成 1」现在做了。
+  当时不做的理由是 `FrameState.requiresInHand` 是布尔、客户端把 `>0` 一律读成 D 区 ⇒ 降档会造成
+  「服务端按全台接受、客户端按 D 区判非法」；第十四轮把等级搬到 `TableAuthority.inHandLevel`（0/1/2）
+  并把客户端 `setTurnInfo` 改成三态原样映射，这个分叉就没有了。
 - `main.ts` 两处接线由父代理补：删掉联机挡 `P` 的守卫、入座后 `setOnlinePlaceBallSender(...)`；
   `Shift+P` 摆球编辑器**联机仍禁用**。
 - ⚠️ **没做浏览器端到端**：「点台面 → 母球出现在那里 → 画面不跳」目前只有服务端载荷断言 + 客户端单测证据。
@@ -1689,12 +1690,77 @@ pnpm dev:server   # 打印本机 + 局域网地址，HTTP 与 WS 共用 7777
    没有 `energy/asleep/canSleep/penetration/peneOffset/motionBefore`；而 `predict()` 用 `restore()` 收尾
    ⇒ **在权威世界上跑 `predict()` 可能留下预测期休眠状态**（`asleep` 甚至可能与 `v ≠ 0` 矛盾）。
    5 组时刻实测**没测出变化**，是结构性隐患；修它要动序列化**字节布局**（牵 `protocol/codec`）。
-2. **T7 的 `inHand` 降档**：要让 HUD 正确、并禁掉「反复微调落点」，需改 `sim-core/src/rules/state.ts`
-   （布尔 → 两档）+ `client/src/view/localMatch.ts` 的 `setTurnInfo`。
+2. ✅ **T7 的 `inHand` 降档**——第十四轮已完成（见 §47.2）：等级放在 `TableAuthority.inHandLevel`，
+   规则引擎的布尔没动；客户端 `setTurnInfo` 改成三态原样映射。
 3. **联机摆位的浏览器端到端**：点台面 → `GAME_STATE` → 母球真的出现在那里且镜头不跳。
+4. **双方看得见对方的球杆**（主人 2026-11 提的）：`AIM_STATE` ~10 Hz + 第二根杆实例。
 
 ### 46.5 一条方法论
 
 **「两次跑结果不同」的第一步不是怀疑业务代码，而是先证明「两次的初始状态真的相同」。**
 本轮的真凶是一个**只影响进程里第一个世界**的模块级可变状态。判据：
 **任何依赖模块级可变状态的字段，都要在模块加载时定型，而不是等第一次运行时填。**
+
+---
+
+## 47. 2026-11 第十四轮（续）：出杆时间线对齐 + 手中球指示 + 同名去重（详见 `docs/19` §10/§11）
+
+> ⚠️ **本轮改动没有提交**（主人新规矩：没有明确说「提交/推送」就不动 git）。
+
+### 47.1 联机出杆不同步（`docs/19` §10）
+
+- 根因：p1 早发 `SHOT` 后要等 `出杆提前量`（0.4–0.9 s，= 杆头碰到球的时刻）才起播关键帧，
+  而 p2 收到 `SHOT_RESULT` 就播 ⇒ p2 早 0.4–0.7 s。
+- 修法：提前量只是 `power` 的纯函数（`strokeLeadInSeconds()`，与 `TipMotion.launch()` 同公式），
+  服务端在 `SHOT_RESULT` 回显 `shot` + `cue`，对手按同一公式等这么久再播。**两端差 = 单程 RTT。**
+- 顺手补：等待期 `GAME_STATE` 必须延后（否则「先瞬移再倒回」）、等待期不许俯身。
+- 🔴 **还没做**：主人要的「双方看得见对方的球杆」需要 `AIM_STATE`（~10 Hz）+ 第二根杆实例，下一轮。
+
+### 47.2 手中球（`docs/19` §11）
+
+- **指示贴图**：原版 `respotIcon0` = `table-ui` 图集帧 `respot0`（带四个外指三角的圆环），
+  0.11 m / alpha 0.75 / 每帧 +0.06 rad 自转。新文件 `client/src/view/respotIcons.ts` 复刻，
+  可见条件「轮到我 + inHandLevel > 0」。**已 A/B 截图验证**（`tools/.smoke-out/respot-marker-*.png`）。
+- **自动进入摆位**：原版 @5430 的 `轮到你 && inHand === 2 → _activateSubControl("inHand")`。
+- **降档 2 → 1** 补上了（T7 那轮故意没做）：等级放在 `TableAuthority.inHandLevel`（摆位记账，不动规则引擎），
+  放好一次降成 1 ⇒「再按 P 才能再摆，且第二次可放全台」——正是主人记得的行为。
+- 协议版本升到 **2**（`SHOT_RESULT.shot/cue` + `inHand` 三态），不匹配直接拒绝握手。
+
+### 47.3 同名玩家（`docs/19` §11.3）
+
+两个窗口默认名都是 `PLAYER 1` ⇒ 日志/HUD 分不清。服务端 `Room.uniqueDisplayName()` 同名加 ` (2)`，
+日志行补 **座位号 + playerId 短码**：`ALICE [座位 0 / p1]`。
+
+### 47.4 一条教训（给下一任省时间）
+
+**`pnpm format:check` 会红 15 篇 `docs/*.md`，那是常态**（文档手写、不过 prettier）。
+本轮我误跑了一次 `prettier --write docs/10`，重排出 1200+ 行噪音，已撤回。
+另外：把文件复制到 `tools/.smoke-out/` 再 `prettier --check` 会得到**假的「已格式化」**（该目录被跳过）。
+
+### 47.5 主人复测提的三处（同轮补完）
+
+1. **日志 `PLAYER 1 (2)` → `PLAYER 2`**：改名规则改成「把名字末尾的整数往上加」，
+   不再加后缀（`PLAYER 1`→`PLAYER 2`、`BOB`→`BOB 2`）。见 docs/19 §11.3。
+2. **放好之后指示图标要收起来**：可见条件从「轮到我 + 手中球等级>0」改成
+   **「正在摆位」**（`placingSource()`）—— 原版就是 `je.activate()` 里 show、
+   `_onDeactvate()` 里 hide。现在是「放下即收、再按 P 才出现」。
+3. **鼠标在 D 区要显示对应的绿圆环**：补了原版第二个面片 `respot1`
+   （`table-ui` 帧 383,383,120×120，一圈带外发光的圆环，0.08 m、alpha 0.8、平躺台呢）。
+   原来的「实心半透明球体」占位实现已删除。
+   三处都有截图取证：`tools/.smoke-out/preview-ring-*.png`、`respot-marker-*.png`。
+
+### 47.6 🔴 修正：手中球「已摆过一次」那一档也必须留在 D 区
+
+主人复测报「**为什么我都能放到 D 形区外面了**」。根因是上一版把 `inHand === 1` 实现成
+「整张台面」（照 `docs/07 §2.2` 的表读错了）：原版 snooker 的
+`projectionInSideValidRegion` 被**整段重写**成 `this._dArea.projectionInside(...)`
+（`1.pretty.js` @8251），**不看 `inHand`** ⇒ 等级 1 与 2 的可放区域**一样**。
+
+- 判据改：`sim-core/src/rules/placeBall.ts` 从 `inHand >= 2` 改成 `inHand > 0`；
+- 等级现在只决定「要不要自动进摆位」（原版 @5430 的 `inHand === 2`）与「再按 P」；
+- 文案跟着改（拒绝原因 / HUD / `where`），`docs/07 §2.2` 那张表已注明对本作是错的；
+- 3 条编码了旧规则的测试改写（重叠夹具挪进 D 区；「第二摆可放全台」反转为「仍然拒绝」）；
+- 实测等级 1：`(0.5,0)` 红环拒绝、`(-1.20,0.05)` 绿环通过。
+
+**教训**：`docs/07 §2.2` 的表是**通用**规则表（`1` = 整张台面），而本作是 snooker 子类，
+把投影重写成了 D 区。**看到「文档说 A、源码里有子类重写」时，一律以源码为准。**

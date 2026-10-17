@@ -168,18 +168,23 @@ describe('落点合法性（validatePlacement == 服务端与客户端共用的�
   });
 
   it('贴球：把母球放到另一颗球身上 ⇒ OVERLAP，并指出是第几个', () => {
+    /*
+     * ⚠️ 重叠判定排在**区域判定之后**：2026-11 起 `inHand > 0` 一律要求 D 区，
+     *    所以夹具必须放在 D 区内（以前 1 档允许全台，用台面中部也能过）。
+     */
     const balls: BallLike[] = [
-      { x: 0, z: 0, radius: R }, // 母球自己（ignoreIndex 排除）
-      { x: 0.6, z: 0, radius: R }, // 红球
+      { x: -1.28, z: 0.05, radius: R }, // 母球自己（ignoreIndex 排除）
+      { x: -1.12, z: 0.05, radius: R }, // 红球（在 D 区内）
     ];
-    const v = validatePlacement({ x: 0.6, z: 0, radius: R, inHand: 1, balls, ignoreIndex: 0 });
+    const hit = { x: -1.12, z: 0.05 };
+    const v = validatePlacement({ ...hit, radius: R, inHand: 1, balls, ignoreIndex: 0 });
     expect(v.ok).toBe(false);
     expect(v.code).toBe(PlaceReject.OVERLAP);
     expect(v.overlapIndex).toBe(1);
     // 只挪开一点点（仍在 2.02 r 的门槛内）依然算重叠
     const closer = validatePlacement({
-      x: 0.6 + R * TOUCH_MARGIN_FACTOR + R - 1e-6,
-      z: 0,
+      x: hit.x + R * TOUCH_MARGIN_FACTOR + R - 1e-6,
+      z: hit.z,
       radius: R,
       inHand: 1,
       balls,

@@ -50,6 +50,7 @@ import {
   type AimSegmentFrame,
 } from './aimOverlay.js';
 import { createBalls, type BallMeshSet } from './balls.js';
+import { createRespotIcons, type RespotIcons } from './respotIcons.js';
 import { createBallShadows, type BallShadowSet } from './ballShadows.js';
 import {
   FirstPersonController,
@@ -217,6 +218,20 @@ export class GView {
   private match: LocalMatch | null = null;
   /** 瞄准辅助线（**简化版**，见 `view/aimOverlay.ts` 文件头） */
   private aimOverlay: AimOverlay | null = null;
+  /** 手中球指示（原版 respotIcon0；见 view/respotIcons.ts） */
+  private respotIcons: RespotIcons | null = null;
+  /**
+   * 「轮到你 + 手中球等级 2」时自动进摆位态的回调（`main.ts` 接到 `placeHandle.toggleInHand`）。
+   *
+   * 为什么不直接调 `placeBallView`：`GView` 不认识那个控制器（它由 `main.ts` 装配），
+   * 反转依赖比让视图层互相 import 干净。
+   */
+  private onAutoPlaceInHand: (() => void) | null = null;
+
+  /** 注册「自动进入手中球摆位」的回调（原版 @5430 的 `_activateSubControl("inHand")`） */
+  setAutoPlaceInHand(handler: (() => void) | null): void {
+    this.onAutoPlaceInHand = handler;
+  }
   /** 当前相机模式 */
   private camMode: CameraModeValue = CameraMode.FPC;
 
@@ -602,6 +617,12 @@ export class GView {
 
     // ---- 瞄准辅助线（简化版）----
     this.aimOverlay = createAimOverlay(this.scene, this.match.world.cueBall?.radius ?? 0.02625);
+    /*
+     * ---- 手中球指示（原版 `respotIcon0`，@1292/1327/1339）----
+     * 建在这里而不是 `placeBallView`：它的可见性由「回合 + 手中球等级」决定，
+     * 而不是「有没有进摆位态」—— 只要轮到你在手中球，母球下方那圈就该在转。
+     */
+    this.respotIcons = createRespotIcons(this.scene);
   }
 
   // ------------------------------------------------------------ 每帧逻辑
@@ -656,6 +677,23 @@ export class GView {
     //
     // 两条路互斥：要么本地权威在算（单机），要么在播服务端的录像（联机）。
     // 同时跑会让「本地算出来的球位」与「关键帧的球位」互相覆盖。
+    /*
+     * 🔴 对手那一杆：先等「出杆提前量」再起播（`docs/19` §10）。
+     *
+     * 出杆方在本地要等 `strokeLeadInSeconds(power)` 秒（= 杆头碰到球的时刻）才开始播；
+     * 对手若收到就播，会比出杆方早 0.4–0.7 s 看到球动 —— 2026-11 主人实测的「不同步」。
+     * 这个量只是 `power` 的纯函数，两端算出来逐位相同，所以不需要传时间戳。
+     */
+    if (this.remoteTraceAt > 0) {
+      this.remoteTraceAt -= dt * 1000;
+      if (this.remoteTraceAt <= 0) {
+        this.remoteTraceAt = 0;
+        const buffered = this.pendingTrace;
+        this.pendingTrace = null;
+        if (buffered) this.playTrace(buffered.trace, buffered.judge);
+      }
+    }
+
     if (this.player.isPlaying) {
       this.drivePlayback(dt);
       /*
@@ -668,6 +706,24 @@ export class GView {
       match.update(dt);
     }
 
+    /*
+     * ---- 零. 手中球指示（原版 `respotIcon0`，@1327/@1339）----
+     *
+     * 🔴 可见条件 = **正在摆位**（`placingSource()`），不是「只要轮到你手中球」。
+     *
+     * 原版是 `je.activate()` 里 `showRespotIcons(...)`、`_onDeactvate()` 里
+     * `hideRespotIcons()` —— 也就是**只在手中球子控制组里**才显示。
+     * 2026-11 主人实测：母球放好之后那圈图标还挂在下面（当时按等级判断，
+     * 而放完降成 1 依然 > 0）；正确行为是**放下就收，再按 P 才重新显示**。
+     */
+    if (this.respotIcons) {
+      const m = this.match;
+      const placing = this.placingSource?.() === true;
+      const cue = placing && m && m.inHandLevel > 0 && m.isMyTurn ? m.cueBallState() : null;
+      if (cue) this.respotIcons.showMarker(cue.x, cue.z);
+      else this.respotIcons.hideMarker();
+      this.respotIcons.update(dt);
+    }
     // ---- 0b. 联机：服务端迟迟不回时的兜底 ----
     //
     // 局域网正常是几十毫秒；真收不到（服务端崩了/包丢了）时不能让玩家永久卡在
@@ -771,11 +827,7 @@ export class GView {
   }
 
   /** 瞄准线 + 球杆姿态 */
-  private tickAim(
-    match: LocalMatch,
-    fpc: FirstPersonController,
-    cue: CueBallState | null,
-  ): void {
+  private tickAim(match: LocalMatch, fpc: FirstPersonController, cue: CueBallState | null): void {
     const stroking = this.stick?.stroking ?? false;
 
     /*
@@ -973,6 +1025,15 @@ export class GView {
   private pendingShot: { params: ShotParams; delay: number } | null = null;
 
   /**
+   * 对手那一杆「还要等多少毫秒才起播」（0 = 没有在等）。
+   *
+   * 出杆方本地要等 `strokeLeadInSeconds(power)` 秒（杆头碰到球的时刻）才起播，
+   * 对手收到 `SHOT_RESULT` 后必须等同样久，否则两端画面差 0.4–0.7 s。
+   * 见 `receiveTrace()` 与 `docs/19` §10。
+   */
+  private remoteTraceAt = 0;
+
+  /**
    * 出杆后是否让**注视点**跟着母球（原版 `_launchShot` 的 `t.follow(cueBall)`，@4283）。
    *
    * 生命周期：`submitShot()` 置真 → 每帧把渲染网格的母球位置喂给 FPC
@@ -1134,7 +1195,10 @@ export class GView {
     }
 
     if (judge.score > 0) {
-      this.setMessage(`打进 +${judge.score} 分${advance.notes.length ? ' · ' + advance.notes.join('；') : ''}`, 'info');
+      this.setMessage(
+        `打进 +${judge.score} 分${advance.notes.length ? ' · ' + advance.notes.join('；') : ''}`,
+        'info',
+      );
       return;
     }
 
@@ -1418,8 +1482,13 @@ export class GView {
      * 「按下空格，球瞬间变成终局」，完全没有运动过程），
      * 而且 `applyGameStateNow()` 顺手清了 `awaitingServer`，接触时还会误报
      * 「这次出杆没有生效（服务端已拒绝）」。所以判据必须加上 `pendingShot`。
+     *
+     * 🔴 2026-11 补：**对手那一杆也一样**。对手收到 `SHOT_RESULT` 后要等
+     * `remoteTraceAt` 毫秒才起播（`docs/19` §10），这段时间 `pendingShot` 与
+     * `isPlaying` 都是假 —— 不把它算进来，`GAME_STATE` 会在这段时间被立刻应用，
+     * 球位一帧跳到打完的布局，随后关键帧又从第 0 帧播一遍 ⇒ 球「先瞬移再倒回去」。
      */
-    if (this.pendingShot || this.player.isPlaying) {
+    if (this.pendingShot || this.player.isPlaying || this.remoteTraceAt > 0) {
       this.pendingGameState = state;
       return;
     }
@@ -1444,11 +1513,25 @@ export class GView {
      *    误判成「服务端已拒绝」。
      */
 
+    /*
+     * 自动进入手中球摆位（原版 `1.pretty.js` @5430）：
+     *
+     *     a === n.gPlayerIndex && 2 === l ? this._activateSubControl("inHand")
+     *                                    : this._activateSubControl("gaming")
+     *
+     * 即「轮到你 且 inHand === 2」⇒ 自动进 inHand 子控制组。
+     * ⚠️ 只认 `=== 2`：摆好一次降成 1 之后不再自动进，要玩家自己按 P
+     *    —— 这正是主人记的「按 P 可以再次摆放」。
+     */
+    if (state.inHand === 2 && match.isMyTurn) this.onAutoPlaceInHand?.();
+
     if (quiet) return;
     if (!match.isMyTurn) {
       this.setMessage(`等待对手出杆（座位 ${state.playerIndex + 1}）`, 'info');
-    } else if (state.inHand > 0) {
-      this.setMessage('轮到你出杆（手中球：服务端已把母球放回 D 区）', 'info');
+    } else if (state.inHand === 2) {
+      this.setMessage('手中球：在「D」区内点击台面放置母球（ESC 取消）', 'info');
+    } else if (state.inHand === 1) {
+      this.setMessage('手中球：可再摆一次（仍在 D 区内，ESC 取消）', 'info');
     } else {
       this.setMessage('轮到你出杆', 'info');
     }
@@ -1466,6 +1549,8 @@ export class GView {
 
     this.awaitingServer = false;
     this.awaitingSince = 0;
+    // 起播了就不该再有「还在等出杆提前量」的状态（防上一杆的残留把这一杆挡住）
+    this.remoteTraceAt = 0;
     this.shotJudge = judge;
     /*
      * ⚠️ **不要**清 `pendingGameState`：早发 SHOT 之后它会在接触之前就到达并被暂存
@@ -1595,10 +1680,23 @@ export class GView {
    * ⚠️ 如果**杆还没碰到球**（`pendingShot` 还在，出杆动画未结束），先缓存：
    *    早发 SHOT 的目的就是让结果在接触之前到达（见 `submitShot()`），
    *    这时候直接起播会让球在杆还没碰上去时就滚起来。
+   *
+   * ## 🔴 对手的那一杆：也要等「出杆提前量」（`docs/19` §10）
+   *
+   * `leadInSeconds` 由调用方用 `strokeLeadInSeconds(power)` 算出来（只在**不是**自己出杆时非 0）。
+   * 出杆方本地要等这个延迟才到「接触时刻」，对手必须等同样久 —— 否则两端差
+   * 0.4–0.7 s，训练时看到的就是「我的杆还没碰到球，对面画面里球已经飞了」。
+   *
+   * @param leadInSeconds 起播前要等的秒数（0 = 立刻播；单机恒为 0）
    */
-  receiveTrace(trace: Trace, judge: JudgeResult): void {
+  receiveTrace(trace: Trace, judge: JudgeResult, leadInSeconds = 0): void {
     if (this.pendingShot) {
       this.pendingTrace = { trace, judge };
+      return;
+    }
+    if (leadInSeconds > 0) {
+      this.pendingTrace = { trace, judge };
+      this.remoteTraceAt = leadInSeconds * 1000;
       return;
     }
     this.playTrace(trace, judge);
@@ -1622,7 +1720,8 @@ export class GView {
     const match = this.match;
     if (!match) return false;
     if (match.phase !== MatchPhase.READY) return false;
-    if (this.player.isPlaying || this.awaitingServer) return false;
+    // 「对手的杆还没碰到球」（`remoteTraceAt > 0`）也算「这一杆还没开始」⇒ 先别俯身
+    if (this.player.isPlaying || this.awaitingServer || this.remoteTraceAt > 0) return false;
     return true;
   }
 
@@ -1654,6 +1753,10 @@ export class GView {
     //    放在球/杆之后：材质内部在下一次绑定时不再去碰它（`dispose()` 已把引用置 null）。
     this.lightProbes?.dispose();
     this.lightProbes = null;
+
+    // 手中球指示的 mesh / 材质 / 图集实例先单独释放（`scene.dispose()` 也会兜底，这里显式些）
+    this.respotIcons?.dispose();
+    this.respotIcons = null;
 
     this.scene?.dispose();
     this.engine?.dispose();

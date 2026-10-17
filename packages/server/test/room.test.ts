@@ -36,6 +36,39 @@ describe('Room 座位', () => {
     expect(room.seats.map((s) => s.index)).toEqual([0, 1]);
   });
 
+  /**
+   * 🔴 2026-11 主人实测：两个窗口都不带 `?name=` ⇒ 客户端默认名都是 `PLAYER 1`
+   * ⇒ 服务端日志、`ROOM_STATE`、HUD 上全是同一个名字，分不清谁是谁。
+   *
+   * 去重必须在**服务端**（只有它知道房间里已有哪些名字）。
+   */
+  it('同名入座会被改名：PLAYER 1 → PLAYER 2（原版风格，不加后缀）', () => {
+    const room = new Room('r');
+    const a = room.join('PLAYER 1', 'stickAlpha');
+    const b = room.join('PLAYER 1', 'stickAlpha');
+
+    expect(a?.displayName).toBe('PLAYER 1');
+    // 主人 2026-11 的要求：直接把 1 改成 2，而不是 `PLAYER 1 (2)`
+    expect(b?.displayName).toBe('PLAYER 2');
+    expect(new Set(room.seats.map((s) => s.displayName)).size).toBe(2);
+
+    // 让座后名字被释放：下一位可以重新用回原名
+    room.leave(b!.playerId);
+    expect(room.join('PLAYER 1', 'stickAlpha')?.displayName).toBe('PLAYER 2');
+  });
+
+  it('改名规则：数字往上加；没数字就补一个（BOB → BOB 2）', () => {
+    const room = new Room('r');
+    room.join('PLAYER 1', 'stickAlpha');
+    expect(room.join('PLAYER 1', 'stickAlpha')?.displayName).toBe('PLAYER 2');
+    // `PLAYER 2` 已被占 ⇒ 继续往上找 3
+    expect(room.join('PLAYER 2', 'stickAlpha')).toBeNull(); // 满员
+
+    const room2 = new Room('r2');
+    room2.join('BOB', 'stickAlpha');
+    expect(room2.join('BOB', 'stickAlpha')?.displayName).toBe('BOB 2');
+  });
+
   it('statePayload 是按座位号排序的座位表', () => {
     const room = new Room('r');
     room.join('ALICE', 'stickAlpha');

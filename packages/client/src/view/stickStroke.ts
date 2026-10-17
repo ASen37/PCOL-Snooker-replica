@@ -270,6 +270,43 @@ export class TipMotion {
 }
 
 /**
+ * 「按下空格 → 杆头碰到球」的时间（秒）。**联机时它是两条时间线的对齐基准。**
+ *
+ * 逐字来自 `TipMotion.launch()` 的返回值（`dura_s1 + dura_s2`，见本文件顶部抄录的原版
+ * `1.pretty.js` @125600 附近）：
+ *
+ * ```
+ * e  = Power1.easeOut(power)
+ * s1 = .3 + .3 * e                       // 回拉时长
+ * d1 = e * maxPullbackLen                // 回拉距离
+ * n  = d1 - gap                          // gap = restLead = -.015
+ * s2 = 2n / touchSpeed                   // 前送到接触所需时长
+ * 返回 s1 + s2
+ * ```
+ *
+ * ## 为什么单拎出来
+ *
+ * 联机时**出杆方与对手都要用同一个延迟**（`docs/19` §10）：
+ * - 出杆方：按下空格即发 `SHOT`，本地等到「接触」才起播关键帧；
+ * - 对手：收到 `SHOT_RESULT` 后要**等同样长的时间**再起播，否则会比出杆方
+ *   早 0.4–0.7 s 看到球动（2026-11 主人实测的「两端不同步」）。
+ *
+ * 这个量**只取决于 `power`**（`touchSpeed` 也是 `0.5 + 11*power` 的纯函数），
+ * 与母球位置、杆轴方向无关 —— 所以双方各算一次就能得到同一个数，不需要额外传时间戳。
+ *
+ * ⚠️ 必须与 `TipMotion.launch()` 保持一致：`test/stickStroke.test.ts` 有一条
+ *    「`strokeLeadInSeconds(p)` 与 `beginStroke()` 返回的延迟逐位相同」的护栏。
+ */
+export function strokeLeadInSeconds(power: number): number {
+  const e = power1EaseOut(power);
+  const duraS1 = 0.3 + 0.3 * e;
+  const distanceS1 = e * STROKE_ANIM.maxPullbackLen;
+  const touchSpeed = 0.5 + 11 * power;
+  const duraS2 = (2 * (distanceS1 - STROKE_ANIM.restLead)) / touchSpeed;
+  return duraS1 + duraS2;
+}
+
+/**
  * 随挥减速距离（原版 `Ei.getSlowDownDistance`，@111100）。
  *
  * ```js
@@ -410,7 +447,6 @@ export interface StickConstraintResult {
   /** `_tipMaxEscape`：杆头还能沿侧向"逃"多远 */
   readonly tipMaxEscape: number;
 }
-
 
 /**
  * 球杆姿态的**自适应平滑**。
@@ -557,8 +593,6 @@ export class PoseSmoother {
   }
 }
 
-
-
 /**
  * 球杆打点限制 —— sim-core `solveStickGeom` 的**薄壳**（摆姿角反解在这里做）。
  *
@@ -620,8 +654,6 @@ export function solveStickConstraint(input: StickConstraintInput): StickConstrai
   };
 }
 
-
-
 /**
  * 受限杆轴 → **摆姿角**（原版 `Ei.updateAnimation`，`1.pretty.js` @3527，逐字）：
  * ```js
@@ -655,8 +687,6 @@ function poseAngles(dir: Vec3Like, inputYaw: number): { poseYaw: number; poseEle
   };
 }
 
-
 function clampNum(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
 }
-

@@ -65,6 +65,7 @@
 import { BABYLON, color3, vec3, type BabylonNS } from '../engine/babylon.js';
 import { FpcState, type FirstPersonController, type CueBallState } from './fpc.js';
 import { MatchPhase, type LocalMatch } from './localMatch.js';
+import { createRespotPreview } from './respotIcons.js';
 import {
   D_AREA_CENTRE,
   CUSHION_RECT,
@@ -209,6 +210,8 @@ class PlaceBallView implements PlaceBallHandle {
   /** 预览球（常驻；`isVisible` 控制显隐） */
   private readonly preview: BabylonNS.Mesh;
   private readonly previewMat: BabylonNS.StandardMaterial;
+  /** 预览面片的释放函数（图集纹理也要回收） */
+  private previewDispose: (() => void) | null = null;
   /** 预览球的基准半径（`CreateSphere` 建的时候用的直径的一半） */
   private readonly baseRadius: number;
 
@@ -246,23 +249,18 @@ class PlaceBallView implements PlaceBallHandle {
       Math.max(0.001, CUSHION_RECT.halfZ / 100);
     this.baseRadius = radius;
 
-    this.preview = BABYLON.MeshBuilder.CreateSphere(
-      'place-ball-preview',
-      { segments: 16, diameter: radius * 2 },
-      this.scene,
-    );
-    this.preview.isPickable = false;
-    this.preview.isVisible = false;
-
-    this.previewMat = new BABYLON.StandardMaterial('place-ball-preview-mat', this.scene);
-    // 与 `view/tableMarkings.ts` 同一套做法：不吃场景光、直接发光的半透明材质
-    this.previewMat.disableLighting = true;
-    this.previewMat.diffuseColor = color3(0, 0, 0);
-    this.previewMat.specularColor = color3(0, 0, 0);
+    /*
+     * 鼠标落点预览 = 原版 `respotIcon1`（`table-ui` 图集的 `respot1` 帧）：
+     * 一圈带柔和外发光的圆环，0.08 m、alpha 0.8、合法绿 / 非法红。
+     *
+     * 2026-11 主人实测：「手中球时，鼠标在 D 形区的显示状态应该也是有对应的贴图的，
+     * 一个绿色的圆」。原来这里是个**实心半透明球体**（占位实现），现在换成原版贴图。
+     */
+    const preview = createRespotPreview(this.scene);
+    this.preview = preview.mesh;
+    this.previewMat = preview.material;
+    this.previewDispose = () => preview.dispose();
     this.previewMat.emissiveColor = color3(...PLACE_PREVIEW_COLOURS.valid);
-    this.previewMat.alpha = 0.55;
-    this.previewMat.backFaceCulling = false;
-    this.preview.material = this.previewMat;
 
     this.ray = new BABYLON.Ray(vec3(0, 0, 0), vec3(0, -1, 0));
 
@@ -369,7 +367,8 @@ class PlaceBallView implements PlaceBallHandle {
 
     if (mode === PlaceBallMode.IN_HAND) {
       this.faceValidRegionIfBackTurned();
-      const where = this.match.inHandLevel >= 2 ? 'D 区内' : '台面上任意合法位置';
+      // 原版 snooker 的 `projectionInSideValidRegion` 无条件走 `_dArea` ⇒ 任何手中球都只准 D 区
+    const where = 'D 区内';
       this.message(
         this.remote
           ? `摆位模式（联机）：把鼠标移到目标位置（${where}），左键提交给服务端校验；Esc / 再按 P 取消`
@@ -528,8 +527,8 @@ class PlaceBallView implements PlaceBallHandle {
       ignoreIndex: this.selectedIndex,
     });
 
-    const radius = this.radiusOf(this.selectedIndex);
-    this.preview.position.set(hit.x, ballCentreY(radius), hit.z);
+    // 圆环**平躺在台呢上**（原版 `copyPositionXYZ(n.x, 0, n.z)`），不是悬浮在球心
+    this.preview.position.set(hit.x, TABLE_PLANE_Y + 0.0006, hit.z);
     this.preview.isVisible = true;
     const colour = this.verdict.ok ? PLACE_PREVIEW_COLOURS.valid : PLACE_PREVIEW_COLOURS.invalid;
     this.previewMat.emissiveColor = color3(colour[0], colour[1], colour[2]);
@@ -547,8 +546,8 @@ class PlaceBallView implements PlaceBallHandle {
       this.rejectFlash > 0
         ? 1 + (REJECT_FLASH_SCALE - 1) * (this.rejectFlash / REJECT_FLASH_SECONDS)
         : 1;
-    const scale = (radius / this.baseRadius) * flash;
-    this.preview.scaling.set(scale, scale, scale);
+    // 原版圆环是**固定 0.08 m**，不随球半径缩放；只在「被拒」时闪一下
+    this.preview.scaling.set(flash, flash, flash);
   }
 
   /**
@@ -723,13 +722,7 @@ class PlaceBallView implements PlaceBallHandle {
   pickTable(screenX: number, screenY: number): { x: number; z: number } | null {
     const cam = this.scene.activeCamera;
     if (!cam) return null;
-    this.scene.createPickingRayToRef(
-      screenX,
-      screenY,
-      BABYLON.Matrix.Identity(),
-      this.ray,
-      cam,
-    );
+    this.scene.createPickingRayToRef(screenX, screenY, BABYLON.Matrix.Identity(), this.ray, cam);
     const o = this.ray.origin;
     const d = this.ray.direction;
     const hit = rayTablePoint(
@@ -759,9 +752,7 @@ class PlaceBallView implements PlaceBallHandle {
         g: this.previewMat.emissiveColor.g,
         b: this.previewMat.emissiveColor.b,
       },
-      cueBall: cue
-        ? { x: cue.position.x, y: cue.position.y, z: cue.position.z }
-        : null,
+      cueBall: cue ? { x: cue.position.x, y: cue.position.y, z: cue.position.z } : null,
       online: this.remote,
     };
   }
@@ -782,7 +773,10 @@ class PlaceBallView implements PlaceBallHandle {
     this.disposed = true;
     this.canvas.removeEventListener('pointermove', this.onPointerMove);
     this.canvas.removeEventListener('pointerdown', this.onPointerDown);
-    this.previewMat.dispose();
-    this.preview.dispose();
+    if (this.previewDispose) this.previewDispose();
+    else {
+      this.previewMat.dispose();
+      this.preview.dispose();
+    }
   }
 }

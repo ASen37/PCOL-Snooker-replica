@@ -31,6 +31,7 @@ import {
   setOnlinePlaceBallSender,
   type PlaceBallHandle,
 } from './view/placeBallView.js';
+import { strokeLeadInSeconds } from './view/stickStroke.js';
 import { NetClient } from './net/connection.js';
 import { decodeTrace } from '@pcol/sim-core';
 import type {
@@ -183,6 +184,15 @@ async function main(): Promise<void> {
       // 让 HUD/探针能看到「是否在摆位态」（GView 自己不持有摆位层）
       const placeHandle = placeBall;
       view.setPlacingSource(() => placeHandle.active);
+      /*
+       * 手中球自动进摆位（原版 `1.pretty.js` @5430：轮到你且 `inHand === 2` ⇒ 进 inHand 组）。
+       *
+       * `GView` 在应用 `GAME_STATE` 时回调这里；只认等级 2，
+       * 摆好一次降成 1 之后不再自动进 —— 要玩家自己按 `P`（主人记的那个行为）。
+       */
+      view.setAutoPlaceInHand(() => {
+        if (!placeHandle.active) placeHandle.toggleInHand();
+      });
 
       input = installFpcInput({
         pointerTarget: canvas,
@@ -317,7 +327,15 @@ async function main(): Promise<void> {
         return;
       }
       // 早发的 SHOT 可能让关键帧在「杆还没碰到球」时就到 ⇒ 由 GView 决定缓存还是立刻播
-      view.receiveTrace(trace, data.judge);
+      /*
+       * 🔴 出杆提前量（`docs/19` §10）：只对**对手那一杆**非 0。
+       *
+       * 出杆方本地要等 `strokeLeadInSeconds(power)`（= 杆头碰到球的时刻）才起播；
+       * 对手若收到就播，会比出杆方早 0.4–0.7 s 看到球动（2026-11 主人实测）。
+       * 这个量只是 `power` 的纯函数，两端各算一次就得到同一个数。
+       */
+      const leadIn = data.playerIndex === net.mySeat ? 0 : strokeLeadInSeconds(data.shot.power);
+      view.receiveTrace(trace, data.judge, leadIn);
     });
 
     // ---- 权威局面：播放期间会被 GView 暂存，播完再应用 ----
@@ -547,7 +565,7 @@ async function main(): Promise<void> {
         },
         /** 直接退出摆位态 */
         placeBallCancel: () => placeBall?.cancel(),
-        /** 直接设置母球手中球等级（0/1/2；造「台面任意位置」那一档用） */
+        /** 直接设置母球手中球等级（0/1/2；造「已摆过一次」那一档用 —— 区域仍是 D 区） */
         setInHandLevel: (level: 0 | 1 | 2) => view.localMatch?.setInHandLevel(level),
         /** HUD 状态 */
         hudState: () => view.hudState(),

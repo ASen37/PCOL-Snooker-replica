@@ -95,6 +95,21 @@ export class Room {
    * ⚠️ **座位回收**：有人退出后，新玩家坐回**最小空闲座位号**，
    *    而不是让座位号一直往上涨。本期不做断线重连（docs/16 §5 D5），
    *    所以「退出 = 让座」是这里唯一诚实的语义。
+   *
+   * ## 🔴 同名去重（2026-11 主人实测：日志里两个 `PLAYER 1`）
+   *
+   * 两个窗口都不带 `?name=` 时，客户端默认名都是 `'PLAYER 1'`
+   * （`client/src/main.ts` 的 `queryParam('name') ?? 'PLAYER 1'`）⇒
+   * 服务端日志、`ROOM_STATE`、对手 HUD 上全是同一个名字，**分不清谁是谁**。
+   *
+   * 去重放在**服务端**而不是客户端：
+   * - 客户端各改各的默认名解决不了「两个人手填了同名」；
+   * - 名字是**房间里**的唯一标签（比分栏、`ROOM_STATE` 都靠它），只有服务端知道全局；
+   * - 客户端不需要改一行即可获得「PLAYER 1 / PLAYER 2」。
+   *
+   * 规则：与**现存座位**重名时，从 2 开始往后找第一个没被占用的 `名字 (n)`。
+   * （用后缀而不是「PLAYER 2」这种整体替换，是因为主人可能自己填了 `BOB`，
+   *   那样 `BOB (2)` 比 `PLAYER 2` 更如实。）
    */
   join(displayName: string, stickName: string, human = true): Seat | null {
     if (this.isFull) return null;
@@ -106,7 +121,8 @@ export class Room {
     const seat: Seat = {
       index,
       playerId: `${this.id}-p${this.playerSeq}`,
-      displayName,
+      // ⚠️ 去重后的名字才是「房间里唯一的名字」，日志/HUD/比分栏都用它
+      displayName: this.uniqueDisplayName(displayName),
       stickName,
       connected: true,
       human,
@@ -114,6 +130,40 @@ export class Room {
     this.seats.push(seat);
     this.seats.sort((a, b) => a.index - b.index);
     return seat;
+  }
+
+  /**
+   * 取一个在**本房间内唯一**的显示名。
+   *
+   * ## 规则：把名字里的数字往上加，而不是加后缀
+   *
+   * 2026-11 主人看到日志 `PLAYER 1` / `PLAYER 1 (2)` 后明确要求：
+   * 「**不能直接把 1 改成 2 吗？**」—— 对，直接改成 `PLAYER 2` 更干净，也像原版。
+   *
+   * | 输入 | 已占用 `PLAYER 1` 时得到 |
+   * | --- | --- |
+   * | `PLAYER 1` | **`PLAYER 2`** |
+   * | `PLAYER 7` | `PLAYER 8` |
+   * | `BOB` | `BOB 2`（没有数字就补一个，保持可读） |
+   * | `BOB 3` | `BOB 4` |
+   *
+   * 只跟**现存座位**比：有人让座后名字会被释放，下一位可以重新用回原名。
+   */
+  private uniqueDisplayName(raw: string): string {
+    const taken = new Set(this.seats.map((s) => s.displayName));
+    if (!taken.has(raw)) return raw;
+
+    // 末尾的整数（`PLAYER 1` → 前缀 `PLAYER `、数字 1）；没有就当前缀处理
+    const m = /^(.*?)(\d+)$/.exec(raw);
+    const prefix = m ? m[1] : `${raw} `;
+    // `PLAYER 1` 被占 ⇒ 从 2 开始试；`PLAYER 7` 被占 ⇒ 从 8 开始试
+    let n = m ? Number(m[2]) + 1 : 2;
+    for (let guard = 0; guard < 100; guard += 1, n += 1) {
+      const candidate = `${prefix}${n}`;
+      if (!taken.has(candidate)) return candidate;
+    }
+    // 理论上到不了（一个房间最多 2 个座位）；保底给个一定唯一的名字
+    return `${prefix}${this.playerSeq}`;
   }
 
   /** 让座（断线/主动离开）；返回被移除的座位 */
@@ -128,35 +178,38 @@ export class Room {
   statePayload(): RoomStatePayload {
     return {
       roomId: this.id,
-      seats: this.seats.map(
-        (s): SeatInfo => ({
-          index: s.index,
-          playerId: s.playerId,
-          displayName: s.displayName,
-          stickName: s.stickName,
-          connected: s.connected,
-          human: s.human,
-        }),
-      ),
+      seats: this.seats.map((s): SeatInfo => ({
+        index: s.index,
+        playerId: s.playerId,
+        displayName: s.displayName,
+        stickName: s.stickName,
+        connected: s.connected,
+        human: s.human,
+      })),
     };
   }
 
   /**
    * 权威局面（`GAME_STATE` 的载荷）。
    *
-   * ⚠️ `inHand` 直接取规则状态 `requiresInHand`：开球、母球落袋、以及**摆好之后到出杆之前**
-   *    都是 `2`（仅 D 区）。T7 起这条语义要连起来读：
-   *    - 服务端先把母球放回 D 区开球点（兜底，保证没有「无母球」局面）；
-   *    - 玩家随后可以用 `PLACE_BALL` 在 D 区内自选位置，服务端校验通过就广播新的 `GAME_STATE`；
-   *    - 出杆时 `advanceFrame()` 重新算 `requiresInHand`。
-   *    为什么不降成 `1`（台面任意位置）：`TableAuthority.placeCueBall()` 的注释里有完整理由。
+   * ⚠️ `inHand` 取的是 `TableAuthority.inHandLevel`（**0/1/2 三态**，原版 `_gContext.inHand`）：
+   * - 开球 / 犯规 / 母球落袋 ⇒ `2`（**仅 D 区**）；
+   * - 玩家摆好一次 ⇒ `1`（原版 `inHand > 1 && (inHand = 1)`，**区域仍是 D 区**）；
+   * - 出杆后由 `advanceFrame()` 重新判定 ⇒ 回到 `0` 或 `2`。
+   *
+   * 配合服务端兜底（`prepareCueBallInHand()` 先把母球放回 D 区开球点），
+   * 完整时序是：
+   * ```
+   * 一杆结束 → 兜底放回 D 区 → GAME_STATE(inHand=2) → 玩家 PLACE_BALL（D 区内）
+   *          → GAME_STATE(inHand=1) → 玩家可再按 P 在 D 区内再摆 → 出杆
+   * ```
    */
   gameStatePayload(): GameStatePayload {
     const frame = this.table.frame;
     return {
       playerIndex: frame.playerIndex,
       ballOn: frame.ballOn,
-      inHand: frame.requiresInHand ? 2 : 0,
+      inHand: this.table.inHandLevel,
       scores: [frame.players[0].score, frame.players[1].score],
       balls: this.table.snapshot(),
     };
@@ -221,7 +274,12 @@ export class Room {
         `现在轮到座位 ${this.table.playerIndex}，你是座位 ${seat.index}，不能摆球`,
       );
     }
-    if (!this.table.frame.requiresInHand) {
+    /*
+     * 判据用**等级**（`inHandLevel`）而不是规则的布尔：
+     * 等级 1（摆过一次之后）仍然允许再摆 —— 原版 `P` 键的条件就是 `inHand > 0`，
+     * 不是 `inHand === 2`。`placeCueBall()` 会按等级自己收紧合法区域。
+     */
+    if (this.table.inHandLevel === 0) {
       throw new ServerError(
         ErrorCode.NOT_IN_HAND,
         '母球不在手中：只有开球或母球落袋后（手中球）才能摆放',
@@ -241,7 +299,11 @@ export class Room {
     return {
       playerIndex: seat.index,
       position,
-      note: `座位 ${seat.index} 把母球摆到 (${position.x.toFixed(3)}, ${position.z.toFixed(3)})`,
+      // `placeCueBall()` 已经把等级从 2 降到 1（原版 `inHand > 1 && (inHand = 1)`），
+      // 所以这条 note 里的等级是**摆完之后**的值。
+      note:
+        `座位 ${seat.index} 把母球摆到 (${position.x.toFixed(3)}, ${position.z.toFixed(3)})` +
+        `；手中球等级 → ${this.table.inHandLevel}`,
     };
   }
 }
@@ -272,7 +334,10 @@ function readNumber(value: unknown, field: string): number {
 function readRanged(value: unknown, field: string, [min, max]: readonly [number, number]): number {
   const n = readNumber(value, field);
   if (n < min || n > max) {
-    throw new ServerError(ErrorCode.BAD_PAYLOAD, `${field} 必须在 ${min}..${max} 之间（收到 ${n}）`);
+    throw new ServerError(
+      ErrorCode.BAD_PAYLOAD,
+      `${field} 必须在 ${min}..${max} 之间（收到 ${n}）`,
+    );
   }
   return n;
 }

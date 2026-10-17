@@ -173,6 +173,8 @@ describe('重叠判定（逐字复刻原版 touchBalls 的 1.02 余量）', () =
 
 describe('落点合法性（validatePlacement）', () => {
   const onTableOutsideD = { x: 0.5, z: 0 };
+  /** D 区内、且不压咖啡球的一个点（圆心 (-1.04,0)、半径 0.29、朝 -x 半圆） */
+  const inD = { x: -1.20, z: 0.05 };
 
   it('inHand = 0：母球不在手中 ⇒ 拒绝（原版 P 键 ss:READY + inHand>0 才进摆位）', () => {
     const v = validatePlacement({ ...onTableOutsideD, radius: R, inHand: 0 });
@@ -212,19 +214,36 @@ describe('落点合法性（validatePlacement）', () => {
     expect(v.code).toBe(PlaceReject.OK);
   });
 
-  it('inHand = 1（已在手中）同一位置 ⇒ 允许（比原版宽松的那一档，见文件头对照表）', () => {
-    const v = validatePlacement({ ...onTableOutsideD, radius: R, inHand: 1 });
-    expect(v.ok).toBe(true);
+  it('🔴 inHand = 1（已摆过一次）**也**只准 D 区 —— 原版 snooker 的投影无条件走 `_dArea`', () => {
+    /*
+     * 2026-11 主人实测：「为什么我都能放到 D 形区外面了」。
+     * 根因是上一版把等级 1 实现成「整张台面」（照 `docs/07 §2.2` 的表读错了）：
+     * 原版 `projectionInSideValidRegion` 在 snooker 类里被**整段重写**成
+     * `this._dArea.projectionInside(...)`（`1.pretty.js` @8251），**不看 `inHand`**。
+     * ⇒ 等级只决定「要不要自动进摆位」「要不要再按 P」，**不改变可放区域**。
+     */
+    const outside = validatePlacement({ ...onTableOutsideD, radius: R, inHand: 1 });
+    expect(outside.ok).toBe(false);
+    expect(outside.code).toBe(PlaceReject.OUTSIDE_D_AREA);
+
+    // D 区内的点，两档都该允许
+    expect(validatePlacement({ ...inD, radius: R, inHand: 1 }).ok).toBe(true);
+    expect(validatePlacement({ ...inD, radius: R, inHand: 2 }).ok).toBe(true);
   });
 
-  it('与另一颗球重叠 ⇒ 拒绝，并指出是哪一颗', () => {
+  it('与另一颗球重叠 ⇒ 拒绝，并指出是哪一颗（点在 D 区里）', () => {
+    /*
+     * ⚠️ 重叠判定排在区域判定**之后**，所以这条用例的点必须在 D 区内 ——
+     *    2026-11 之前 1 档允许全台，这条一直用台面中部的点，D 区收紧后它会先撞上
+     *    `OUTSIDE_D_AREA`。夹具因此挪进 D 区（红球也跟着挪）。
+     */
     const balls: BallLike[] = [
-      { x: 0, z: 0, radius: R }, // 母球自己（ignoreIndex 排除）
-      { x: 0.6, z: 0, radius: R }, // 红球
+      { x: -1.28, z: 0.05, radius: R }, // 母球自己（ignoreIndex 排除）
+      { x: -1.12, z: 0.05, radius: R }, // 红球（仍在 D 区内）
     ];
     const v = validatePlacement({
-      x: 0.6,
-      z: 0,
+      x: -1.12,
+      z: 0.05,
       radius: R,
       inHand: 1,
       balls,
