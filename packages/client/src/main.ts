@@ -28,13 +28,28 @@ import { createDebugHud, type DebugCamera, type DebugHudHandle } from './view/de
 import { installFpcInput, type FpcInputHandle } from './view/fpcInput.js';
 import { createPlaceBallView, type PlaceBallHandle } from './view/placeBallView.js';
 import { NetClient } from './net/connection.js';
+import { decodeTrace } from '@pcol/sim-core';
+import type {
+  BallInHandPayload,
+  GameStatePayload,
+  RoomStatePayload,
+  ShotResultPayload,
+} from '@pcol/protocol';
 
 /** WebSocket 地址：同源（生产由服务端托管）或 Vite 代理（开发） */
 function resolveWsUrl(): string {
+  // https 页面必须用 wss，否则浏览器直接拦掉混合内容
+  const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
   const base = import.meta.env.DEV
-    ? `ws://${location.hostname}:5173`
-    : `ws://${location.host}`;
+    ? `${scheme}://${location.hostname}:5173`
+    : `${scheme}://${location.host}`;
   return `${base}/ws`;
+}
+
+/** 查询参数（`?room=` / `?name=`），局域网测试时用来区分两台机器 */
+function queryParam(key: string): string | undefined {
+  const value = new URLSearchParams(location.search).get(key)?.trim();
+  return value ? value : undefined;
 }
 
 /**
@@ -81,8 +96,8 @@ function hasWebGL(canvas: HTMLCanvasElement): boolean {
   try {
     return Boolean(
       canvas.getContext('webgl2') ??
-        canvas.getContext('webgl') ??
-        canvas.getContext('experimental-webgl'),
+      canvas.getContext('webgl') ??
+      canvas.getContext('experimental-webgl'),
     );
   } catch {
     return false;
@@ -173,12 +188,20 @@ async function main(): Promise<void> {
           isMyTurn: () => match.isMyTurn,
           submitShot: () => {
             const res = view.submitShot();
-            view.setMessage(res.accepted ? null : (res.reason ?? '出杆被拒绝'), res.accepted ? 'info' : 'warn');
+            view.setMessage(
+              res.accepted ? null : (res.reason ?? '出杆被拒绝'),
+              res.accepted ? 'info' : 'warn',
+            );
             return res;
           },
           onHelp: () => hud.toggleHelp(),
           // `P` = 手中球摆位（原版）；`Shift+P` = 摆球编辑器（本工程新增的调试入口）
           onPlaceBall: (shift) => {
+            if (view.onlineMode) {
+              // 摆放的合法区域校验在服务端（T7 才接）；本地摆只会和服务端打架
+              view.setMessage('联机模式暂不支持摆球：服务端会把母球放回 D 区开球点', 'warn');
+              return;
+            }
             if (shift) placeHandle.toggleEditor();
             else placeHandle.toggleInHand();
           },
@@ -239,24 +262,74 @@ async function main(): Promise<void> {
     return;
   }
 
-  // ---- 第三步：连服务端（M4b 才实现，理由见 shouldConnect）----
+  // ---- 第三步：连服务端并入座；联机之后由服务端权威（T4）+ 关键帧回放（T5）驱动 ----
   if (!shouldConnect()) {
-    console.info('[pcol] 已跳过服务端连接（M4b 之前没有房间逻辑；加 ?connect=1 可强制尝试）');
+    console.info('[pcol] 已跳过服务端连接（加 ?connect=1 可强制尝试）');
   } else {
     const net = new NetClient(resolveWsUrl());
 
-    net.on('ROOM_STATE', (data) => {
+    net.on<RoomStatePayload>('ROOM_STATE', (data) => {
       console.info('[pcol] 房间状态:', data);
+      const other = data?.seats?.find((s) => s.playerId !== net.myPlayerId);
+      if (other) view.setMessage(`对手已就位：${other.displayName}（座位 ${other.index + 1}）`, 'info');
     });
-    net.on('ERROR', (data) => {
+
+    net.on<{ code: string; message: string }>('ERROR', (data) => {
       console.error('[pcol] 服务端错误:', data);
+      view.onServerError(`${data?.code ?? 'ERROR'}：${data?.message ?? '服务端拒绝了这条消息'}`);
+    });
+
+    // ---- 关键帧：服务端发来的是「JSON 前缀 + 二进制尾巴」，NetClient 已把尾巴填进 payload ----
+    net.on<ShotResultPayload>('SHOT_RESULT', (data) => {
+      const bytes = data?.trace;
+      const trace = bytes ? decodeTrace(bytes) : null;
+      if (!trace) {
+        view.onServerError('收到一杆结果，但关键帧解析失败');
+        return;
+      }
+      view.playTrace(trace, data.judge);
+    });
+
+    // ---- 权威局面：播放期间会被 GView 暂存，播完再应用 ----
+    net.on<GameStatePayload>('GAME_STATE', (data) => {
+      if (data) view.applyGameState(data);
+    });
+
+    net.on<BallInHandPayload>('BALL_IN_HAND', (data) => {
+      console.info('[pcol] 母球手中球:', data);
     });
 
     try {
-      await net.connect({ roomId: 'default', displayName: 'PLAYER 1', stickName: 'stickAlpha' });
-      console.info('[pcol] 已连接服务端，seat =', net.mySeat);
+      await net.connect({
+        roomId: queryParam('room') ?? 'default',
+        displayName: queryParam('name') ?? 'PLAYER 1',
+        stickName: 'stickAlpha',
+      });
+      console.info(`[pcol] 已入座：seat = ${net.mySeat}, playerId = ${net.myPlayerId}`);
+
+      /*
+       * 进入联机模式：关掉本地权威、锁定座位、把出杆改成发消息。
+       *
+       * ⚠️ 顺序：必须**先** `enterOnline()` 再接后续消息——否则第一杆的
+       *    `SHOT_RESULT` 可能在本地权威还开着的时候到达，两套逻辑会各写一次球位。
+       */
+      view.enterOnline({
+        seat: net.mySeat,
+        submitShot: (params) => {
+          net.submitShot({
+            power: params.power,
+            aimYaw: params.aimYaw,
+            aimPitch: params.aimPitch,
+            spinSide: params.sideSpin,
+            spinTop: params.verticalSpin,
+          });
+        },
+      });
+      view.setMessage(`已加入房间，座位 ${net.mySeat + 1}`, 'info');
     } catch (err) {
-      console.warn('[pcol] 连接服务端失败（M4b 之前属预期）:', err);
+      const detail = err instanceof Error ? err.message : String(err);
+      console.warn('[pcol] 连接服务端失败:', detail);
+      view.setMessage(`连接服务端失败：${detail}`, 'warn');
     }
   }
 
@@ -378,8 +451,20 @@ async function main(): Promise<void> {
         },
         /** 渲染位与物理位的最大偏差 */
         meshPhysicsDelta: () => view.localMatch?.maxMeshPhysicsDelta() ?? null,
-        /** 对局阶段（0 = READY，1 = SIMULATING） */
+        /** 对局阶段（0 = READY，1 = SIMULATING，2 = 播放关键帧） */
         phase: () => view.localMatch?.phase ?? -1,
+        /**
+         * 联机状态（端到端探针用）。
+         *
+         * `playing` = 正在播服务端的关键帧；`waiting` = 已出杆、在等 `SHOT_RESULT`。
+         */
+        online: () => ({
+          online: view.onlineMode,
+          playing: view.isPlayingTrace,
+          waiting: view.waitingForServer,
+          progress: Number(view.playbackProgress.toFixed(4)),
+          authority: view.localMatch?.authorityEnabled ?? true,
+        }),
         /** 局面（比分 / 目标球 / 击球方） */
         frame: () => view.localMatch?.frame ?? null,
         /**
@@ -410,7 +495,8 @@ async function main(): Promise<void> {
         worldToScreen: (x: number, y: number, z: number) =>
           placeBall?.worldToScreen(x, y, z) ?? null,
         /** 画布 CSS 坐标 → 台面落点（自检「投影 ↔ 反投影」是否一致） */
-        pickTable: (screenX: number, screenY: number) => placeBall?.pickTable(screenX, screenY) ?? null,
+        pickTable: (screenX: number, screenY: number) =>
+          placeBall?.pickTable(screenX, screenY) ?? null,
         /** 直接切换摆位态（探针用；正常玩法请用真实按键 P / Shift+P / Esc） */
         placeBallToggle: (mode: 'in-hand' | 'editor') => {
           if (!placeBall) return false;

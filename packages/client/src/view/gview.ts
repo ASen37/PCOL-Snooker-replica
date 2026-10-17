@@ -61,6 +61,9 @@ import {
 } from './fpc.js';
 import type { HudState } from './hud.js';
 import { LocalMatch, MatchPhase, type ShotRecord } from './localMatch.js';
+import { TracePlayer } from '../net/tracePlayer.js';
+import type { GameStatePayload, JudgeResult } from '@pcol/protocol';
+import type { Trace, TraceEvent } from '@pcol/sim-core';
 import { beautifyScene, type BeautifyReport } from './sceneBeautify.js';
 import { applyTableMaterials, type TableMaterialReport } from './tableMaterials.js';
 import { loadStick, slowDownDistance, STROKE_ANIM, type StickHandle } from './stick.js';
@@ -87,6 +90,9 @@ export const PlaybackState = {
 } as const;
 
 export type PlaybackStateValue = (typeof PlaybackState)[keyof typeof PlaybackState];
+
+/** 等 `SHOT_RESULT` 的超时（毫秒）。局域网实测 65–130 ms，15 s 只是兜底 */
+const SERVER_RESULT_TIMEOUT_MS = 15_000;
 
 /**
  * 相机模式（M4a 新增）。
@@ -219,6 +225,23 @@ export class GView {
 
   /** 上一帧是否在瞄准态（用于在「切进瞄准」的那一刻复位出杆动画） */
   private wasAiming = false;
+
+  // ------------------------------------------------------------ 联机（服务端权威）
+
+  /** 关键帧播放器（只在联机模式用；单机时永远空闲） */
+  private readonly player = new TracePlayer();
+  /** 播放期间到达的 `GAME_STATE`：**等播完再应用**（否则球会先跳一下） */
+  private pendingGameState: GameStatePayload | null = null;
+  /** 本杆的判罚（播完才提示，避免与画面对不上） */
+  private shotJudge: JudgeResult | null = null;
+  /** 联机：把 `SHOT` 发出去的回调（`main.ts` 接到 `NetClient`） */
+  private shotSubmitter: ((params: ShotParams) => void) | null = null;
+  /** 已提交、正在等服务端结果（期间不许重复出杆） */
+  private awaitingServer = false;
+  /** 提交时刻（毫秒）；用于「服务端一直不回」的超时兜底 */
+  private awaitingSince = 0;
+  /** 是否为联机模式（服务端权威） */
+  private online = false;
 
   /**
    * 上一次画瞄准线用的「瞄准参数指纹」。
@@ -601,8 +624,35 @@ export class GView {
     const fpc = this.fpc;
     if (!match || !fpc) return;
 
+    // ---- 0. 联机：播放关键帧优先（播放期间**不跑**本地物理）----
+    //
+    // 两条路互斥：要么本地权威在算（单机），要么在播服务端的录像（联机）。
+    // 同时跑会让「本地算出来的球位」与「关键帧的球位」互相覆盖。
+    if (this.player.isPlaying) {
+      this.drivePlayback(dt);
+      /*
+       * ⚠️ 播放期间 `update()` 不会被调用（本地物理停摆），但「出杆后 0.5 s 自动起身」
+       *    的计时**必须照走**：否则玩家会举着杆、维持俯身视角站满整段回放
+       *    （2026-11 主人实测：「击球后还是俯身视角，没有起身收杆」）。
+       */
+      match.tickStandTimer(dt);
+    } else {
+      match.update(dt);
+    }
+
+    // ---- 0b. 联机：服务端迟迟不回时的兜底 ----
+    //
+    // 局域网正常是几十毫秒；真收不到（服务端崩了/包丢了）时不能让玩家永久卡在
+    // 「已出杆、等结果」——那是比「出杆失败」更难受的状态。
+    if (
+      this.awaitingServer &&
+      this.awaitingSince > 0 &&
+      Date.now() - this.awaitingSince > SERVER_RESULT_TIMEOUT_MS
+    ) {
+      this.onServerError('等服务端结果超时，已恢复可操作（球可能没动，可重新出杆）');
+    }
+
     // ---- 1/2/3 ----
-    match.update(dt);
     if (match.consumeAutoStand()) {
       fpc.setLocalState(FpcState.STAND, false, match.cueBallState());
     }
@@ -629,9 +679,7 @@ export class GView {
       pending.delay -= dt;
       if (pending.delay <= 0) {
         this.pendingShot = null;
-        if (!match.shoot(pending.params)) {
-          this.setMessage('出杆被物理层拒绝', 'warn');
-        }
+        this.fireShot(pending.params);
       }
     }
 
@@ -920,6 +968,10 @@ export class GView {
     }
     if (match.phase !== MatchPhase.READY) return { accepted: false, reason: '球还在滚动' };
     if (this.pendingShot || this.stick?.stroking) return { accepted: false, reason: '正在出杆' };
+    // 联机：已经发出去一杆，等服务端回来之前不许再发（否则本地会出两次杆）
+    if (this.online && this.awaitingServer) {
+      return { accepted: false, reason: '已提交，正在等服务端结果' };
+    }
 
     const cue = match.cueBallState();
     if (!cue) return { accepted: false, reason: '母球不在台面上' };
@@ -1214,6 +1266,174 @@ export class GView {
     return cam;
   }
 
+  // ------------------------------------------------------------ 联机：播放与出杆
+
+  /** 是否联机模式（服务端权威） */
+  get onlineMode(): boolean {
+    return this.online;
+  }
+
+  /** 关键帧播放进度 0..1（探针 / 调试面板） */
+  get playbackProgress(): number {
+    return this.player.progress;
+  }
+
+  /** 是否正在播放关键帧 */
+  get isPlayingTrace(): boolean {
+    return this.player.isPlaying;
+  }
+
+  /** 已提交一杆、正在等服务端结果 */
+  get waitingForServer(): boolean {
+    return this.awaitingServer;
+  }
+
+  /**
+   * 进入联机模式（收到 `WELCOME` 后调一次）。
+   *
+   * 三件事，顺序不能乱：
+   * 1. **关掉本地权威**：物理在服务端，本地再算一份就会分叉；
+   * 2. **切固定座位**：`hotseat=false` + `mySeat`，这样 `isMyTurn` 判据才对
+   *    （否则本地热座会给对手也发杆）；
+   * 3. **接上出杆通道**：之后的出杆只发消息，不再本地 `shoot()`。
+   */
+  enterOnline(options: { seat: number; submitShot: (params: ShotParams) => void }): void {
+    const match = this.match;
+    if (!match) return;
+    this.online = true;
+    this.shotSubmitter = options.submitShot;
+    match.setAuthorityEnabled(false);
+    match.setHotseat(false);
+    match.setMySeat(options.seat);
+  }
+
+  /** 服务端报错（例如没轮到你就出杆）→ 解除「等待结果」并提示 */
+  onServerError(message: string): void {
+    this.awaitingServer = false;
+    this.awaitingSince = 0;
+    // ⚠️ 必须把阶段退回来：出杆后本地停在 WAITING，服务端拒绝的话
+    //    没人会再推进它 ⇒ 玩家会永久卡在「举着杆不能动」的状态
+    this.match?.abortAwaiting();
+    this.setMessage(message, 'warn');
+  }
+
+  /**
+   * 应用服务端的权威局面（`GAME_STATE`）。
+   *
+   * ⚠️ **播放期间只暂存、不应用**：`GAME_STATE` 里的球位是「重摆/母球回位之后」的位置，
+   *    而关键帧播的是「停下那一刻」。播放中应用会让球先瞬移到终点、再倒回起点播一遍。
+   */
+  applyGameState(state: GameStatePayload): void {
+    if (this.player.isPlaying) {
+      this.pendingGameState = state;
+      return;
+    }
+    this.applyGameStateNow(state, false);
+  }
+
+  private applyGameStateNow(state: GameStatePayload, quiet: boolean): void {
+    const match = this.match;
+    if (!match) return;
+
+    match.setTurnInfo({
+      playerIndex: state.playerIndex,
+      ballOn: state.ballOn,
+      inHand: state.inHand,
+      scores: [state.scores[0] ?? 0, state.scores[1] ?? 0],
+    });
+    match.syncSnapshot(state.balls);
+    this.awaitingServer = false;
+    this.awaitingSince = 0;
+
+    if (quiet) return;
+    if (!match.isMyTurn) {
+      this.setMessage(`等待对手出杆（座位 ${state.playerIndex + 1}）`, 'info');
+    } else if (state.inHand > 0) {
+      this.setMessage('轮到你出杆（手中球：服务端已把母球放回 D 区）', 'info');
+    } else {
+      this.setMessage('轮到你出杆', 'info');
+    }
+  }
+
+  /**
+   * 播放一杆的关键帧（`SHOT_RESULT` → 这里）。
+   *
+   * 播放期间：不跑本地物理、不能出杆，但**相机照常可动**（维度 A 与回合正交，docs/10 §6.2）。
+   */
+  playTrace(trace: Trace, judge: JudgeResult): void {
+    const match = this.match;
+    if (!match) return;
+    if (trace.frames <= 0) return;
+
+    this.awaitingServer = false;
+    this.awaitingSince = 0;
+    this.shotJudge = judge;
+    this.pendingGameState = null;
+
+    match.beginPlayback();
+    this.player.load(trace);
+    // 先把第 0 帧贴上去：否则「服务端还在传、播放还没开始」的那一两帧会停在上一次的球位上
+    match.applyTraceFrame(trace, 0, 0);
+  }
+
+  /** 每帧推进播放（由 `tick()` 调） */
+  private drivePlayback(dt: number): void {
+    const match = this.match;
+    const trace = this.player.trace;
+    if (!match || !trace) {
+      this.player.reset();
+      return;
+    }
+
+    const from = this.player.currentFrame;
+    const stillPlaying = this.player.advance(dt);
+    const frame = this.player.currentFrame;
+
+    this.applyFrame(trace, frame, this.player.interpolationAlpha);
+
+    for (const event of this.player.drainEvents(from, frame)) this.handleTraceEvent(event);
+
+    if (!stillPlaying) this.finishPlayback();
+  }
+
+  /** 关键帧事件 → 表现（事件由服务端算好，客户端不做判定） */
+  private handleTraceEvent(event: TraceEvent): void {
+    if (event.type === 'POTTED') {
+      const names = event.ballNumbers.map((n) => ballNameZh(n)).join('、');
+      this.setMessage(`落袋：${names}`, 'info');
+    } else if (event.type === 'OFF_TABLE') {
+      const names = event.ballNumbers.map((n) => ballNameZh(n)).join('、');
+      this.setMessage(`飞出球台：${names}`, 'warn');
+    }
+    // FIRST_KISS / CUSHION / SLEEP_ALL 目前只记在 Trace 里，不做表现
+  }
+
+  /** 播放收尾：校正镜像世界 → 退出播放态 → 应用暂存的局面 → 提示判罚 */
+  private finishPlayback(): void {
+    const match = this.match;
+    const trace = this.player.trace;
+    this.player.stop();
+    if (!match || !trace) return;
+
+    // 让本地镜像世界停在关键帧的最后一帧（下一次 `predict()` 的起点才是对的）
+    match.applyTraceToWorld(trace, trace.frames - 1);
+    match.endPlayback();
+
+    const judge = this.shotJudge;
+    this.shotJudge = null;
+    const pending = this.pendingGameState;
+    this.pendingGameState = null;
+
+    if (pending) this.applyGameStateNow(pending, judge !== null);
+    if (judge) {
+      if (judge.foulCode !== 0) {
+        this.setMessage(judge.foulText ?? `犯规（码 ${judge.foulCode}）`, 'error');
+      } else if (judge.score > 0) {
+        this.setMessage(`本杆 +${judge.score} 分`, 'info');
+      }
+    }
+  }
+
   /**
    * 应用一帧关键帧数据。
    *
@@ -1221,8 +1441,43 @@ export class GView {
    *    数据来自服务端下发的 `Trace`（docs/10 §7.2），
    *    本方法只做**插值显示**，不参与任何判定。
    */
-  applyFrame(_trace: unknown, _frame: number, _alpha: number): void {
-    throw new Error('GView.applyFrame 尚未实现（M4b，需要服务端下发 Trace）');
+  applyFrame(trace: Trace, frame: number, alpha: number): void {
+    this.match?.applyTraceFrame(trace, frame, alpha);
+  }
+
+  /**
+   * 出杆动画走到接触点：真正把这一杆「发出去」。
+   *
+   * | 模式 | 做什么 |
+   * | ---- | ------ |
+   * | 单机 | `match.shoot()`（本地权威） |
+   * | 联机 | 只发 `SHOT` 消息，**本地不动**（等 `SHOT_RESULT` 回来再播） |
+   */
+  private fireShot(params: ShotParams): void {
+    const match = this.match;
+    if (!match) return;
+
+    if (this.online) {
+      if (this.awaitingServer) return;
+      this.awaitingServer = true;
+      this.awaitingSince = Date.now();
+      if (!this.shotSubmitter) {
+        this.awaitingServer = false;
+        this.setMessage('联机通道未接好，出杆没有发出', 'error');
+        return;
+      }
+      /*
+       * ⚠️ 必须进 WAITING 并启动自动起身：
+       *    联机不跑本地物理，`phase` 不会自己离开 READY —— 少了这一步，
+       *    出杆后球杆一直举着、母球轨迹线还跟着镜头转（2026-11 主人实测）。
+       */
+      match.beginAwaitingShot();
+      this.shotSubmitter(params);
+      this.setMessage('已出杆，等待服务端结果…', 'info');
+      return;
+    }
+
+    if (!match.shoot(params)) this.setMessage('出杆被物理层拒绝', 'warn');
   }
 
   dispose(): void {

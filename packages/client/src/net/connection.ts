@@ -1,4 +1,40 @@
-import { decode, encode, Op, type Envelope, type JoinPayload } from '@pcol/protocol';
+import {
+  decode,
+  decodeBinaryMessage,
+  encode,
+  Op,
+  PROTOCOL_VERSION,
+  type Envelope,
+  type ErrorPayload,
+  type JoinPayload,
+  type ShotResultPayload,
+  type WelcomePayload,
+} from '@pcol/protocol';
+
+/** 握手超时：服务端没在这么久内回 WELCOME 就算失败（而不是永远转圈） */
+const HANDSHAKE_TIMEOUT_MS = 5000;
+
+/** 一帧 ws 数据拆出来的样子：JSON 信封 + 可选的二进制尾巴 */
+interface Frame {
+  json: string;
+  tail: Uint8Array | null;
+}
+
+/**
+ * 把 `MessageEvent.data` 归一成 `{ json, tail }`。
+ *
+ * - 文本帧 = 纯 JSON（控制消息）
+ * - 二进制帧 = `[u32 jsonLen][JSON][尾巴]`（只有 `SHOT_RESULT` 走这条，
+ *   因为关键帧一杆 143–234 KiB，塞进 JSON 会膨胀 8–33 倍）
+ */
+function readFrame(data: unknown): Frame | null {
+  if (typeof data === 'string') return { json: data, tail: null };
+  if (data instanceof ArrayBuffer) return decodeBinaryMessage(new Uint8Array(data));
+  if (ArrayBuffer.isView(data)) {
+    return decodeBinaryMessage(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
+  }
+  return null;
+}
 
 /**
  * 联机客户端连接。
@@ -29,11 +65,34 @@ export class NetClient {
     return this.seat;
   }
 
-  /** 建立连接并发送 JOIN */
+  /**
+   * 建立连接并入座。
+   *
+   * ⚠️ 完成点（resolve）是**收到 `WELCOME`**，不是 `open`（docs/16 §4 T2）：
+   *    `open` 只证明 TCP/WS 握手成功，此时 `seat` 还是 -1；
+   *    只有服务端分好座位，客户端才算真正「在房间里」。
+   *    服务端拒绝（版本不符/房间满）时会先回 `ERROR` 再断开，
+   *    这里把它变成一句**能看懂**的报错，而不是右上角一个「连不上」。
+   */
   connect(join: Omit<JoinPayload, 'protocolVersion'>): Promise<void> {
     return new Promise((resolve, reject) => {
       const socket = new WebSocket(this.url);
+      // 关键帧是二进制帧；不设这个，浏览器会给 Blob（还要异步读，徒增复杂度）
+      socket.binaryType = 'arraybuffer';
       this.socket = socket;
+      let settled = false;
+
+      const timer = setTimeout(() => {
+        done(new Error(`连接 ${this.url} 后 ${HANDSHAKE_TIMEOUT_MS} ms 内没有收到 WELCOME`));
+      }, HANDSHAKE_TIMEOUT_MS);
+
+      const done = (err?: Error): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (err) reject(err);
+        else resolve();
+      };
 
       socket.addEventListener('open', () => {
         socket.send(
@@ -41,24 +100,66 @@ export class NetClient {
             roomId: join.roomId,
             displayName: join.displayName,
             stickName: join.stickName,
-            protocolVersion: 1,
+            protocolVersion: PROTOCOL_VERSION,
           } satisfies JoinPayload),
         );
-        resolve();
       });
 
-      socket.addEventListener('error', () => reject(new Error('WebSocket 连接失败')));
-      socket.addEventListener('message', (ev) => this.onMessage(String(ev.data)));
-      socket.addEventListener('close', () => this.emit('close', null));
+      socket.addEventListener('error', () => {
+        done(new Error(`无法连接服务端：${this.url}`));
+      });
+
+      socket.addEventListener('message', (ev) => {
+        const frame = readFrame(ev.data);
+        if (!frame) {
+          // 帧格式非法：协议边界上不做容错（docs/10 §5.2）
+          console.error('[pcol] 收到无法解析的帧，断开连接');
+          socket.close();
+          return;
+        }
+
+        // 握手期单独处理：WELCOME 成功，ERROR 失败
+        if (!settled) {
+          const early = decode(frame.json);
+          if (early?.op === Op.ERROR) {
+            const e = early.data as ErrorPayload | undefined;
+            done(new Error(`${e?.code ?? 'ERROR'}：${e?.message ?? '服务端拒绝了连接'}`));
+            return;
+          }
+          if (early?.op === Op.WELCOME) {
+            const w = early.data as WelcomePayload;
+            this.playerId = w.playerId;
+            this.seat = w.seat;
+            this.emit(Op.WELCOME, w);
+            done();
+            return;
+          }
+        }
+
+        this.onMessage(frame);
+      });
+
+      socket.addEventListener('close', () => {
+        // 握手还没完成就断了：把「为什么」说清楚（ERROR 那条已经在上面处理过）
+        done(new Error('与服务端的连接被关闭'));
+        this.emit('close', null);
+      });
     });
   }
 
-  private onMessage(raw: string): void {
-    const env: Envelope | null = decode(raw);
+  private onMessage(frame: Frame): void {
+    const env: Envelope | null = decode(frame.json);
     if (!env) {
       // 协议边界上的一切输入都不可信：格式非法就直接断开
       this.socket?.close();
       return;
+    }
+
+    // 关键帧在二进制尾巴里：填进载荷，调用方拿到的 `SHOT_RESULT` 才是完整的
+    if (frame.tail && env.op === Op.SHOT_RESULT) {
+      const data = (env.data ?? {}) as ShotResultPayload;
+      data.trace = frame.tail;
+      env.data = data;
     }
 
     if (env.op === Op.WELCOME) {

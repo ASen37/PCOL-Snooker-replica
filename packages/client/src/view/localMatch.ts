@@ -116,10 +116,12 @@ import {
   createFrameState,
   createWorld,
   evaluateJump,
+  FRAME_COMPONENTS_PER_BALL,
   getParams,
   makeStickCushions,
   parseBallSet,
   PLAY_AREA,
+  readBallFrame,
   strokeSpeedWithPower,
   type AdjudicateResult,
   type BallView,
@@ -131,6 +133,7 @@ import {
   type ShotLogData,
   type ShotParams,
   type StrokeGeomContext,
+  type Trace,
   type World,
 } from '@pcol/sim-core';
 
@@ -158,6 +161,22 @@ export const MatchPhase = {
   READY: 0,
   /** 球在动，物理占用中 */
   SIMULATING: 1,
+  /**
+   * 回放服务端关键帧（联机）。
+   *
+   * ⚠️ 与「相机」维度**正交**（docs/10 §6.2）：播放期间玩家仍可走动/转视角，
+   *    只是不能出杆。单独一个阶段（而不是复用 `SIMULATING`）是为了让
+   *    HUD/探针能分清「本地在算」和「在播服务端的录像」。
+   */
+  PLAYBACK: 2,
+  /**
+   * 联机：**杆已发出，正等服务端结果**（关键帧还没到）。
+   *
+   * ⚠️ 这个阶段是必须的。联机出杆不跑本地物理，所以 `_phase` 不会自己进
+   *    `SIMULATING`——而 `view/gview.ts` 的瞄准线门控正是 `phase === READY`。
+   *    少了它，玩家出杆之后**球杆还举着、母球轨迹线还跟着镜头转**（2026-11 实测）。
+   */
+  WAITING: 3,
 } as const;
 
 export type MatchPhaseValue = (typeof MatchPhase)[keyof typeof MatchPhase];
@@ -221,6 +240,21 @@ export interface LocalMatchOptions {
   onShotFinished?: (record: ShotRecord) => void;
 }
 
+/**
+ * 服务端下发的球位快照（`GAME_STATE.balls` 的等价物）。
+ *
+ * 刻意用结构类型而不是 import `BallSnapshot`：本模块不该依赖协议包的具体定义，
+ * 只要字段对得上就行（测试里也能直接用假数据喂）。
+ */
+export interface BallSnapshotLike {
+  number: number;
+  x: number;
+  y: number;
+  z: number;
+  /** 是否还在台面上（false = 已落袋/出界） */
+  active?: boolean;
+}
+
 /** 母球手中球等级（与原版 `_gContext.inHand` 的三态一一对应） */
 export const InHandLevel = {
   /** 0：不在手中——不可移动 */
@@ -252,8 +286,8 @@ export class LocalMatch {
   private readonly _stickCushions = makeStickCushions(CUSHION_BOUNDS, CUSHION_Y);
 
   private readonly _actors: readonly BallActor[];
-  private readonly _mySeat: number;
-  private readonly _hotseat: boolean;
+  private _mySeat: number;
+  private _hotseat: boolean;
   private readonly _onShotFinished: ((record: ShotRecord) => void) | undefined;
 
   private _phase: MatchPhaseValue = MatchPhase.READY;
@@ -266,6 +300,20 @@ export class LocalMatch {
 
   /** 母球手中球等级（`InHandLevel`；0 = 不在手中，1 = 台面任意，2 = 仅 D 区） */
   private _inHand: InHandLevelValue = InHandLevel.NONE;
+
+  /**
+   * 是否**本地跑权威物理**。
+   *
+   * - `true`（默认，单机）：本类就是权威，`update()` 每帧 `world.step()`；
+   * - `false`（联机）：物理在服务端，客户端只负责**播放关键帧**。
+   *   此时 `update()` 不再推进物理、`shoot()` 直接拒绝——避免「本地算一份、
+   *   服务端算一份」导致画面与服务端分叉（`docs/10 §5.2`）。
+   */
+  private _authority = true;
+
+  /** `applyTraceFrame()` 的临时缓冲（每帧复用，避免 22 球 × 每帧分配） */
+  private readonly _frameA = new Float32Array(FRAME_COMPONENTS_PER_BALL);
+  private readonly _frameB = new Float32Array(FRAME_COMPONENTS_PER_BALL);
 
   /** 站立/瞄准切换的自动回站计时（原版 `ts._strokToStandUpDelay = .5`） */
   private _autoStandCountdown = -1;
@@ -389,6 +437,7 @@ export class LocalMatch {
    * @returns 是否被接受（正在模拟中、或母球不在台面上时拒绝）
    */
   shoot(params: ShotParams): boolean {
+    if (!this._authority) return false;
     if (this._phase !== MatchPhase.READY) return false;
     const cue = this.world.cueBall;
     if (!cue || !cue.active) return false;
@@ -432,6 +481,20 @@ export class LocalMatch {
   // ------------------------------------------------------------ 每帧推进
 
   /**
+   * 推进「出杆后自动起身」的计时（原版 `_strokToStandUpDelay`）。
+   *
+   * ⚠️ 为什么单独一个方法：联机播放关键帧时 `update()` **不会被调用**
+   *    （那期间不跑本地物理），而这个计时必须照走 —— 否则玩家会举着杆、
+   *    维持俯身视角站满整段回放（2026-11 主人实测）。
+   */
+  tickStandTimer(dt: number): void {
+    if (this._autoStandCountdown > 0) {
+      this._autoStandCountdown -= dt;
+      if (this._autoStandCountdown <= 0) this._autoStandPending = true;
+    }
+  }
+
+  /**
    * 推进一帧。
    *
    * ⚠️ **固定步长与累加器在 `World.step()` 内部**（`solver.stepSize` + `maxSteps`），
@@ -443,12 +506,11 @@ export class LocalMatch {
    */
   update(dt: number): void {
     // 出杆后 0.5 s 自动起身（原版 `_strokToStandUpDelay`）
-    if (this._autoStandCountdown > 0) {
-      this._autoStandCountdown -= dt;
-      if (this._autoStandCountdown <= 0) this._autoStandPending = true;
-    }
+    this.tickStandTimer(dt);
 
     if (this._phase !== MatchPhase.SIMULATING) return;
+    // 联机：物理在服务端，本地不推进（只播关键帧）
+    if (!this._authority) return;
     if (this.world.allAsleep) {
       this.finishShot();
       return;
@@ -733,6 +795,197 @@ export class LocalMatch {
    */
   setInHandLevel(level: InHandLevelValue): void {
     this._inHand = level;
+  }
+
+  // ------------------------------------------------------------ 联机：服务端权威
+
+  /** 是否本地跑权威物理（联机进入后为 `false`） */
+  get authorityEnabled(): boolean {
+    return this._authority;
+  }
+
+  /**
+   * 关掉本地权威（进入联机时调一次）。
+   *
+   * ⚠️ 之后本类只承担三件事：**镜像球位**（给 `predict` 画瞄准线）、
+   *    **播关键帧**（写渲染网格）、**维护轮次信息**（给 UI 用）。
+   */
+  setAuthorityEnabled(enabled: boolean): void {
+    this._authority = enabled;
+    if (!enabled && this._phase === MatchPhase.SIMULATING) this._phase = MatchPhase.READY;
+  }
+
+  /** 联机：我的固定座位（`hotseat === false` 时 `isMyTurn` 靠它判） */
+  setMySeat(seat: number): void {
+    this._mySeat = seat;
+  }
+
+  /** 联机：切换「固定座位」模式（`false` = 只在自己回合才能出杆） */
+  setHotseat(hotseat: boolean): void {
+    this._hotseat = hotseat;
+  }
+
+  /** 进入关键帧回放态（播放期间不能出杆） */
+  beginPlayback(): void {
+    this._phase = MatchPhase.PLAYBACK;
+  }
+
+  /** 退出回放态 */
+  endPlayback(): void {
+    if (this._phase === MatchPhase.PLAYBACK) this._phase = MatchPhase.READY;
+  }
+
+  /**
+   * 联机：杆已经发出去了，**在服务端结果回来之前**进入等待态。
+   *
+   * ⚠️ 必须与 `shoot()` 做同样的三件事（否则表现会与单机不一致）：
+   * 1. 离开 `READY` ⇒ 瞄准线与出杆权限一起关掉；
+   * 2. 启动 0.5 s 的**自动起身**计时（原版 `_strokToStandUpDelay = .5`）——
+   *    不设的话玩家长时间举着杆站在那里；
+   * 3. 清掉「手中球」：杆都出去了，母球当然不再在手里。
+   */
+  beginAwaitingShot(): void {
+    this._phase = MatchPhase.WAITING;
+    this._inHand = InHandLevel.NONE;
+    this._autoStandCountdown = 0.5;
+    this._autoStandPending = false;
+  }
+
+  /** 联机：服务端拒绝了这一杆（或等超时）⇒ 退回可瞄准态，别把玩家卡死 */
+  abortAwaiting(): void {
+    if (this._phase === MatchPhase.WAITING) this._phase = MatchPhase.READY;
+  }
+
+  /**
+   * 联机：用服务端下发的局面覆盖本地镜像（轮次 / 目标球 / 手中球 / 比分）。
+   *
+   * ⚠️ 只在**本地权威关闭**时使用：把「谁该打、该打什么、比分多少」换成服务端的答案。
+   */
+  setTurnInfo(info: {
+    playerIndex: number;
+    ballOn: number;
+    /** 0 = 不在手中 / 1 = 台面任意 / 2 = 仅 D 区 */
+    inHand: number;
+    scores: readonly [number, number];
+  }): void {
+    const players = this._frame.players.map((p, i) => ({
+      ...p,
+      score: info.scores[i] ?? p.score,
+    }));
+    this._frame = {
+      ...this._frame,
+      playerIndex: info.playerIndex,
+      ballOn: info.ballOn,
+      requiresInHand: info.inHand > 0,
+      players,
+    };
+    this._inHand = info.inHand > 0 ? InHandLevel.D_AREA : InHandLevel.NONE;
+  }
+
+  /**
+   * 联机：把**权威球位**写进本地镜像世界与渲染网格。
+   *
+   * 为什么要写进物理世界：`predict()`（瞄准线）是从 `world` 的球位出发算的。
+   * 镜像不同步 ⇒ 瞄准线画在上一杆的球位上，看着像「穿球」。
+   *
+   * ⚠️ 这里**只写状态、不跑物理**（速度清零 + 置为睡着），所以不会和关键帧打架。
+   */
+  syncSnapshot(balls: readonly BallSnapshotLike[]): void {
+    for (let i = 0; i < this.world.balls.length; i++) {
+      const ball = this.world.balls[i];
+      const snapshot = balls[i];
+      if (!ball || !snapshot) continue;
+      ball.position.set(snapshot.x, snapshot.y, snapshot.z);
+      ball.v.set(0, 0, 0);
+      ball.w.set(0, 0, 0);
+      ball.asleep = true;
+      // 直接写标志：本地只是镜像，不参与物理求解，不需要 `inactivateBall()` 的记账
+      ball.active = snapshot.active ?? true;
+    }
+    this.syncBalls();
+  }
+
+  /**
+   * 播放关键帧的某一帧（**只写渲染网格，不动物理世界**）。
+   *
+   * 精度约定（docs/10 §7.5）：关键帧是 Float32、只用于插值显示，不参与判定。
+   *
+   * @param frame 当前逻辑帧（整数部分）
+   * @param alpha `frame` 与 `frame+1` 之间的插值系数
+   */
+  applyTraceFrame(trace: Trace, frame: number, alpha: number): void {
+    if (trace.frames <= 0) return;
+    const last = trace.frames - 1;
+    const f0 = Math.min(Math.max(Math.floor(frame), 0), last);
+    const f1 = Math.min(f0 + 1, last);
+    const a = f1 === f0 ? 0 : Math.min(Math.max(alpha, 0), 1);
+
+    for (let i = 0; i < this._actors.length; i++) {
+      const actor = this._actors[i];
+      if (!actor) continue;
+      readBallFrame(trace, f0, i, this._frameA);
+      readBallFrame(trace, f1, i, this._frameB);
+
+      const goneA = Number.isNaN(this._frameA[0]);
+      const goneB = Number.isNaN(this._frameB[0]);
+
+      if (goneA && goneB) {
+        // 两帧都不在台面上（已落袋/出界）→ 隐藏
+        if (actor.isVisible) {
+          actor.isVisible = false;
+          actor.setEnabled?.(false);
+        }
+        continue;
+      }
+
+      // 一帧在、一帧不在（刚被打掉）：取还在的那一帧，下一帧再隐藏
+      const src = goneB ? this._frameA : goneA ? this._frameB : null;
+      const t = src ? 0 : a;
+      const A = this._frameA;
+      const B = this._frameB;
+      const px = src ? src[0] : A[0] + (B[0] - A[0]) * t;
+      const py = src ? src[1] : A[1] + (B[1] - A[1]) * t;
+      const pz = src ? src[2] : A[2] + (B[2] - A[2]) * t;
+      const ox = src ? src[3] : A[3] + (B[3] - A[3]) * t;
+      const oy = src ? src[4] : A[4] + (B[4] - A[4]) * t;
+      const oz = src ? src[5] : A[5] + (B[5] - A[5]) * t;
+
+      actor.isVisible = true;
+      actor.setEnabled?.(true);
+      actor.position.x = px;
+      actor.position.y = py;
+      actor.position.z = pz;
+      if (actor.rotationQuaternion) {
+        rotationVectorToQuaternion({ x: ox, y: oy, z: oz }, actor.rotationQuaternion);
+      }
+    }
+  }
+
+  /**
+   * 联机：把关键帧的某一帧写进**物理世界**（不写网格）。
+   *
+   * 用途：关键帧播完后，让本地镜像世界停在「播完的位置」，
+   * 这样下一次 `predict()` 的起点是对的。随后到的 `GAME_STATE` 会用
+   * `syncSnapshot()` 再校正一次（重摆与母球回位不在关键帧里）。
+   */
+  applyTraceToWorld(trace: Trace, frame: number): void {
+    if (trace.frames <= 0) return;
+    const f = Math.min(Math.max(Math.floor(frame), 0), trace.frames - 1);
+    for (let i = 0; i < this.world.balls.length; i++) {
+      const ball = this.world.balls[i];
+      if (!ball) continue;
+      readBallFrame(trace, f, i, this._frameA);
+      if (Number.isNaN(this._frameA[0])) {
+        ball.active = false;
+        continue;
+      }
+      ball.position.set(this._frameA[0], this._frameA[1], this._frameA[2]);
+      ball.orientation.set(this._frameA[3], this._frameA[4], this._frameA[5]);
+      ball.v.set(0, 0, 0);
+      ball.w.set(0, 0, 0);
+      ball.asleep = true;
+      ball.active = true;
+    }
   }
 
   // ------------------------------------------------------------ 手中球摆位

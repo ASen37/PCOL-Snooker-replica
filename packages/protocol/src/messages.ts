@@ -25,6 +25,8 @@ export const Op = {
   SHOT_RESULT: 'SHOT_RESULT',
   BALL_IN_HAND: 'BALL_IN_HAND',
   ERROR: 'ERROR',
+  /** `PING` 的回显（含 RTT 测量） */
+  PONG: 'PONG',
 
   // ---- 客户端 → 服务端 ----
   JOIN: 'JOIN',
@@ -51,6 +53,40 @@ export const Op = {
 
 export type OpValue = (typeof Op)[keyof typeof Op];
 
+/**
+ * 每个 opcode 的**合法方向**。
+ *
+ * ⚠️ 为什么要单独列一份（而不是靠命名约定）：
+ *    服务端收到 `WELCOME`、客户端收到 `JOIN` 都属于**协议误用**，必须直接拒绝，
+ *    否则「两端各自实现一套 if」迟早会漏掉一条，而且很难在测试里发现。
+ *    这张表是两端共用的**唯一真相**。
+ */
+export const CLIENT_TO_SERVER_OPS: readonly OpValue[] = [
+  Op.JOIN,
+  Op.SHOT,
+  Op.PLACE_BALL,
+  Op.PING,
+  // 预留（A1/A4）：客户端回传的决策
+  Op.CHOOSE_OPTION,
+  Op.NOMINATE_COLOR,
+];
+
+export const SERVER_TO_CLIENT_OPS: readonly OpValue[] = [
+  Op.WELCOME,
+  Op.ROOM_STATE,
+  Op.GAME_STATE,
+  Op.SHOT_RESULT,
+  Op.BALL_IN_HAND,
+  Op.ERROR,
+  Op.PONG,
+  // 预留：聊天 / 观战 / A1/A3/A4 的服务端决策通知
+  Op.CHAT,
+  Op.SPECTATE,
+  Op.AWAIT_CHOICE,
+  Op.AWAIT_NOMINATION,
+  Op.FREE_BALL_GRANTED,
+];
+
 /** 预留的操作码集合（便于服务端统一拒绝本期未实现的消息） */
 export const RESERVED_OPS: readonly OpValue[] = [
   Op.CHAT,
@@ -61,3 +97,13 @@ export const RESERVED_OPS: readonly OpValue[] = [
   Op.NOMINATE_COLOR,
   Op.FREE_BALL_GRANTED,
 ];
+
+/** 这条消息是否允许由客户端发出 */
+export function isClientToServerOp(op: OpValue): boolean {
+  return CLIENT_TO_SERVER_OPS.includes(op);
+}
+
+/** 这条消息是否允许由服务端发出 */
+export function isServerToClientOp(op: OpValue): boolean {
+  return SERVER_TO_CLIENT_OPS.includes(op);
+}

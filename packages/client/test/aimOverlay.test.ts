@@ -388,6 +388,39 @@ describe('5 段状态机（原版 syncPrediction 的四个分支）', () => {
     expect(segs[0].distance).toBeCloseTo(0.4 - R, 12);
   });
 
+  /**
+   * 🔴 2026-11 修（主人报「有时母球的轨迹会出现两个而且有重叠」）：
+   * 退化样本时 `p1 ≈ p0`，于是「p0 → cue」（第 [0] 段）与「p1 → cue」（第 [2] 段）
+   * 是**同一个向量**，两段 strip 完全重合 ⇒ 看起来是两条母球轨迹叠在一起。
+   * 修法：退化时只画第 [0] 段（它已经覆盖母球的整段行程），第 [2] 段关掉。
+   */
+  it('④″ 母球贴球起手时**只有一条**母球轨迹（第 [2] 段不再重叠）', () => {
+    const p = prediction({
+      p0: { x: 0, y: R, z: 0 },
+      p1: { x: 0.011, y: R, z: 0 }, // 退化样本
+      cue: { x: 0, y: R, z: 0.4 },
+      impactV1: { x: 1, y: 0, z: 0 },
+      cueVSq: 0.5,
+    });
+    const segs = computeAimSegments(p, true, METRICS);
+    expect(segs[0].visible).toBe(true);
+    expect(segs[2].visible).toBe(false);
+    // 幽灵球那一段仍然在（它不是母球轨迹）
+    expect(segs[1].visible).toBe(true);
+  });
+
+  it('④‴ 非退化（正常距离撞球）时第 [2] 段照常画（两段是分开的）', () => {
+    const p = prediction({
+      p0: { x: 0, y: R, z: 0 },
+      p1: { x: 1, y: R, z: 0 },
+      cue: { x: 1.2, y: R, z: 0.05 },
+      cueVSq: 0.5,
+    });
+    const segs = computeAimSegments(p, true, METRICS);
+    expect(segs[0].visible).toBe(true);
+    expect(segs[2].visible).toBe(true);
+  });
+
   it('第 [4] 段长度不足 spacing 时关掉（原版 `a <= u.spacing`）', () => {
     const p = prediction({ targetVSq: 0.01 }); // min(0.005, 0.4) = 0.005 < R
     const segs = computeAimSegments(p, true, METRICS);

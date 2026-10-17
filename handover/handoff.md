@@ -1392,3 +1392,185 @@ pnpm run build                # = pnpm -r build
   白折腾了一整轮排查。
 - 反过来说也成立：**如果你在游戏里看到某个物理 bug「怎么改都没变」，
   先怀疑产物，而不是怀疑自己改错了地方。**
+
+---
+
+## 41. 联机 T1/T2 已落地（2026-11，详见 `docs/17-联机实施记录.md`）
+
+### 41.1 一句话状态
+
+**两台机器能进同一个房间、拿到不同座位、断线即让座——但还不能打球。**
+`SHOT`/`PLACE_BALL` 会被服务端明确拒绝（`ERROR NOT_IMPLEMENTED`），因为权威物理（T4）还没接。
+
+### 41.2 现在怎么跑
+
+```powershell
+pnpm build        # 产物不在版本库；不构建 → GET / 回 503（有中文提示）
+pnpm dev:server   # 打印本机 + 局域网地址，HTTP 与 WS 共用 7777
+# 本机 http://127.0.0.1:7777/ ，另一台 http://<192.168.x.x>:7777/?name=BOB
+```
+
+### 41.3 动过的文件（新增为主）
+
+| 类别 | 文件 |
+| ---- | ---- |
+| 新增 | `server/src/http/static.ts`、`server/src/net/{Hub,Session,lanAddress}.ts`、`server/src/errors.ts`、`server/test/{hub,room}.test.ts`、`protocol/test/codec.test.ts` |
+| 改 | `protocol/src/messages.ts`（+`PONG`、opcode 方向表）、`server/src/{main.ts,room/Room.ts,room/RoomManager.ts}`、`client/src/net/connection.ts`（握手完成点改为 `WELCOME`）、`client/src/main.ts`（`wss`/`?name=`/`?room=`）、`启动服务端.bat`、`启动说明.md`、`docs/README.md` |
+
+### 41.4 下一位接着做什么
+
+**T3（关键帧录制 + 二进制序列化）→ T4（`Room.handleShot` 权威模拟）**，
+格式草案与验收口径写在 `docs/17` §7。两个必须一起做的护栏：
+
+1. `while (!allAsleep) step()` 要有**帧数上限**（防「永不静止的球」钉死事件循环）；
+2. `stateHash` 随 `SHOT_RESULT` 下发，客户端播完自校验——「播完差一点」的 bug 只靠肉眼查不清。
+
+### 41.5 两条新踩的坑（都写进 docs/17 §8 了）
+
+- **Playwright sync API 里 `time.sleep()` 不派发事件**：探针会假报「没入座」，而 `/healthz` 明明 `sessions: 2`。
+  轮询必须用 `page.wait_for_timeout()`。**探针自己也要先被证明。**
+- **`ROOM_STATE` 是连发的**：测试谓词必须锚定内容（`seats.length === n`），只按 opcode 挑会拿到最早那条，
+  于是「两边都看到 2 个座位」假失败。
+
+---
+
+## 42. 服务端权威模拟已落地（T3+T4，详见 `docs/18-服务端权威模拟.md`）
+
+### 42.1 一句话状态
+
+**服务端真的在跑物理了**：一次 `SHOT` 跑完 400+ 步、录出 **218.7 KiB 关键帧**、
+判罚与换手接通，然后广播 `SHOT_RESULT`（二进制帧）+ `GAME_STATE`。
+**但客户端还不会播这份关键帧，出杆也还走本地** ⇒ 联机现在只到「轮次与比分同步」，看不到球动。
+
+### 42.2 关键数字（实测，可复现）
+
+| 项 | 值 |
+| -- | -- |
+| 一杆帧数 / 体量 | 424 帧 / 223,929 B（= 424×22×6×4 + 57 B 头部） |
+| 服务端耗时 | 热态 **20 ms**，首杆含 JIT **106 ms** |
+| 端到端（含 ws 压缩传输） | 65–127 ms |
+| 判罚 | 空杆 → `foulCode 1`、罚 4 分、换手；罚分记给对手 |
+| 可复现性 | 同参数**两次独立运行**：`stateHash` 相同、关键帧 `data` 逐位差 **0** |
+| 测试 | **929 passed / 46 files**（+39） |
+
+### 42.3 新增的文件
+
+| 文件 | 作用 |
+| ---- | ---- |
+| `packages/sim-core/src/trace.ts`（改） | `TraceRecorder` + `computeStateHash` + `encodeTrace/decodeTrace` |
+| `packages/server/src/sim/TableAuthority.ts` | 一张台子的权威：`World` + `FrameState` + `applyShot()` |
+| `packages/server/src/sim/mesh.ts` | 服务端读碰撞网格（`assets/config/`，进程内缓存） |
+| `packages/protocol/src/codec.ts`（改） | `encodeBinaryMessage/decodeBinaryMessage`；`ShotResultPayload` 改为「JSON 元数据 + 二进制尾巴」 |
+
+### 42.4 下一位接着做什么
+
+**T5（客户端播关键帧）→ T6（出杆改发消息）**，验收口径与要改的位置写在 `docs/18 §7`：
+
+1. `GView.applyFrame()` 现在仍抛「未实现」，`TracePlayer` 零实例化 ⇒ 播放链路是下一个从零开始的活；
+2. `GAME_STATE` **必须在关键帧播完之后**才应用（顺序反了画面会跳）；
+3. 出杆改向时，联机模式下**不要**再建本地权威世界（`sim-core` 只留 `predict` 画瞄准线）。
+
+### 42.5 一条要记住的坑
+
+**探针的「收件箱」不消费会把上一杆当成本次结果**（`docs/18 §6.1`）。
+判别方法：探针结论与服务端日志冲突时**先信日志**——日志是产品写的，探针是自己写的。
+
+---
+
+## 43. 客户端回放 + 联机出杆已落地（T5+T6，详见 `docs/19-客户端回放与联机出杆.md`）
+
+### 43.1 一句话状态
+
+**两个人能在同一张台子上轮流打球了。** 出杆只发消息、本地物理关掉，
+服务端算完把关键帧发回来，**两台机器播同一段录像**——
+实测两侧播完的 22 颗球位 `maxΔ = 0.000000 m`，犯规文案与服务端算的完全一致。
+`docs/16 §4` 的 **T1–T6 全部完成**。
+
+### 43.2 关键实现（改动集中在客户端）
+
+| 文件 | 关键点 |
+| ---- | ------ |
+| `view/localMatch.ts` | `MatchPhase.PLAYBACK`；`setAuthorityEnabled(false)` 后**一步物理都不跑**；`applyTraceFrame()` 只写网格、`applyTraceToWorld()` 只写镜像世界；`setTurnInfo()` 吃服务端的轮次/比分 |
+| `view/gview.ts` | `tick()` 里「播关键帧」与「本地 update」**互斥**；`enterOnline()`；`playTrace()/applyGameState()`；`fireShot()`（单机 `shoot` / 联机发消息）；`awaitingServer` 防连点 |
+| `net/tracePlayer.ts` | `drainEvents()` 返回**完整事件**（带 `ballNumbers`，`docs/16 §6.4` 的坑补上了） |
+| `main.ts` | `SHOT_RESULT` → 解关键帧 → `playTrace`；`GAME_STATE` → 暂存/应用 |
+| `protocol/src/codec.ts` | `BallSnapshot` 加 `active`（落袋球要隐藏） |
+
+### 43.3 实测数字
+
+| 项 | 值 |
+| -- | -- |
+| 测试 | **949 passed / 47 files**（T5/T6 +17，两处修复 +3） |
+| 双浏览器 E2E | **25 项全 PASS**（两杆、双向、含犯规换手） |
+| 两侧球位一致性 | `maxΔ = 0.000000 m`（两杆都是） |
+| 球位移量 | 第一杆 1.0547 m / 第二杆 0.5519 m（真的在动） |
+| 生产产物 | 7777 自己托管时两个浏览器都能自动入座（5 项 PASS） |
+| 单机回归 | 9 项 PASS（本地出杆 → `phase 1→0` → 球动 → 判罚记录都在） |
+| bug 回归探针 | **22 项全 PASS**（见下 §43.6） |
+
+### 43.4 下一位接着做什么
+
+**T7（手中球摆放）** 是现在最影响体验的缺口：母球一落袋就只能由服务端自动放回 D 区开球点。
+`docs/16 §6.6` 早已给过路线——`client/src/view/placeBall.ts` 是**纯函数、无 DOM**，
+搬进 `sim-core`（新 `rules/placeBall.ts`），服务端校验坐标合法后再 `World.placeBall` 并广播 `GAME_STATE`。
+之后是 T9（单机也走 server，吃「每天玩单机=给联机跑回归」）与 AI。
+
+### 43.5 两条新坑
+
+- **`progress` 用 `frames` 作分母**，播完只显示 99%（看着像卡在最后一帧）。分母要用 `frames - 1`。
+- **联机时 `phase` 不再自己进 `SIMULATING`**，于是「`phase === READY` 挡连点」这条旧守卫**失效**。
+  这类「因为路径变了而失效的守卫」最难察觉——用显式状态（`awaitingServer`），别复用旧闸门。
+
+### 43.6 主人实测报的两处 bug（已修，详见 `docs/19 §7`）
+
+| bug | 根因（一句话） | 修法 |
+| --- | -------------- | ---- |
+| 出杆后**不收杆**、母球轨迹线还跟着镜头转 | 联机不走 `LocalMatch.shoot()`，于是「离开 READY」和「0.5 s 自动起身」两件事都没发生 | 新增 `MatchPhase.WAITING` + `beginAwaitingShot()`；`abortAwaiting()` 退回 READY；另加 15 s 超时兜底 |
+| 一方**退出再进来** ⇒ 两边轮次矛盾、**谁都动不了** | `GAME_STATE` 只在打完一杆时广播，**入座时从不发**，重进的人拿到「全新开局」的本地状态 | `Session.handleJoin()` 里**无条件**补发一条当前 `GAME_STATE` |
+
+> 两条都是**联机专属**、单机复现不出来的（所以只有真人两台机器对打才会撞上）。
+> 回归探针 22 项全 PASS，含「重进后 22 球位 `maxΔ=0`」「轮流坐庄正好一个人轮得到」。
+
+### 43.7 探针纪律（本轮踩了 5 次，值得单列）
+
+**凡「谁 / 轮次 / 座位」的判断，一律从页面读（`isMyTurn` / `mySeat`），
+不要用自己写的输入顺序去推。**
+
+---
+
+## 44. 第二轮修复（主人复测后，详见 `docs/19 §8`）
+
+### 44.1 「击球后还是俯身视角，没有起身收杆」——计时被冻住
+
+上一轮的 `beginAwaitingShot()` 设了 0.5 s 计时，但**推进计时的代码在 `LocalMatch.update()` 里**，
+而联机播放关键帧时 `GView.tick()` **不调 `update()`** ⇒ 计时冻在 0.48 s，
+玩家举着杆看完整段回放（~7 s）。
+
+**修法**：抽 `LocalMatch.tickStandTimer(dt)`；`update()` 内部照旧调（单机不变），
+播放期间由 `tick()` 单独喂。实测时间线：`t=1.6 s` 起身、`t=4.0 s` 到站立高度（回放仍在播）。
+
+### 44.2 「母球轨迹两条且重叠」——退化样本画了两遍同一段
+
+瞄准线自己的老问题（联机与否都有）：母球**起手贴球**时预测撞击点 `p1 ≈ p0`，
+于是 `[0]`（`cue−p0`）与 `[2]`（`cue−p1`）**同方向同起点**、长度各算一遍 ⇒ 两条几乎重合的带子。
+
+**修法**：`computeAimSegments()` 里 `degenerateImpact` 时只画 `[0]`，`[2]` 关掉。
+实测（浏览器级）：贴球位形可见段 `[0,1]`；对照组 `[0,1,2,3,4]` 且两段起点差 0.193 m。
+
+### 44.3 🔴 最可能让复测白跑的一件事：`dist` 是旧的
+
+`启动服务端.bat` 原来**只在 `dist` 不存在时**才构建，于是「源码改了、测试绿了、
+你打开的还是旧包」。**已改成每次启动都先 `pnpm build`**（~15 s）。
+
+> 这条要写进肌肉记忆：**只要验证走的是 `http://<ip>:7777`，先确认 dist 是不是刚构建的。**
+> 开发态（Vite 5173）直接吃源码，没有这个坑。
+
+本轮具体翻车形态：
+1. 假设「我先创建的页面就是座位 0」——两个页面同时加载，先连上的才拿座位 0；
+2. 用 `canShoot` 判「轮到谁」——它还要求玩家已按 W 进瞄准态（新页面停在 STAND）；
+3. 把**出杆的人**当成「该他打的人」来退出重进，导致断言的前提本身是错的；
+4. `waitFor` 命中「等待中新到的消息」时不消费 ⇒ 同一条消息被二次匹配（**第三次**踩）；
+5. 用 `time.sleep()` 轮询 Playwright 事件（旧账，`docs/17 §8.1`）。
+
+
+

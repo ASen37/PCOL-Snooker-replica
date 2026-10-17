@@ -871,8 +871,18 @@ export function computeAimSegments(
   const n0 = prediction.p1.x - p0.x;
   const r0 = prediction.p1.z - p0.z;
   const a0 = Math.hypot(n0, r0);
+  /**
+   * `p1` 是否是**退化样本**（母球起手就贴着第一颗球，`|p1−p0| ≤ 2·spacing`）。
+   *
+   * 这个标志有两个用途（第二个是 2026-11 修的双线 bug）：
+   * 1. 第 [0] 段改用「母球实际净行程」来画（否则路线整条消失）；
+   * 2. **第 [2] 段必须关掉**——退化时 `p1 ≈ p0`，于是
+   *    「p0 → cue」与「p1 → cue」是**同一个向量**，两段画出来完全重合，
+   *    玩家看到的是「母球轨迹出现两条、而且重叠」（主人实测报的就是这个）。
+   */
+  const degenerateImpact = a0 <= 2 * m0.spacing;
   // ---- 第 [0] 段：母球 → 撞击点 ----
-  if (a0 <= 2 * m0.spacing) {
+  if (degenerateImpact) {
     /*
      * 🔴 2026-11 修（主人报「某些角度母球的行进路线会消失」）：
      * **`p1` 是退化样本时，改用「母球实际净行程」画这一段**，只要它真的会走。
@@ -950,10 +960,15 @@ export function computeAimSegments(
   seg1.z = prediction.p1.z;
 
   // ---- 第 [2] 段：母球撞后路线 ----
+  //
+  // ⚠️ 退化样本（贴球起手）时**不画**：那一刻 `p1 ≈ p0`，
+  //    「p1 → cue」与第 [0] 段的「p0 → cue」是同一个向量，两段会完全重合，
+  //    看起来就是「母球轨迹出现两条、而且重叠」（2026-11 主人实测）。
+  //    此时第 [0] 段已经画完了母球的**整段**行程（撞前 ≈ 撞后），信息不缺。
   const n1 = prediction.cue.x - prediction.p1.x;
   const r1 = prediction.cue.z - prediction.p1.z;
   const after = cueAfterDistance(prediction, a0, maxTime);
-  if (after > m2.spacing) {
+  if (!degenerateImpact && after > m2.spacing) {
     seg2.visible = true;
     seg2.alpha = 1;
     seg2.x = prediction.p1.x;

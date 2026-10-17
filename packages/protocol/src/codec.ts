@@ -97,6 +97,13 @@ export interface BallSnapshot {
   x: number;
   y: number;
   z: number;
+  /**
+   * 是否还在台面上（`false` = 已落袋/已出界）。
+   *
+   * ⚠️ 客户端**必须**靠它决定「这颗球该不该显示」：只发坐标的话，
+   *    落袋的球会停在落袋前最后一刻的位置，看起来像「球卡在袋口」。
+   */
+  active: boolean;
 }
 
 export interface GameStatePayload {
@@ -127,13 +134,42 @@ export interface JudgeResult {
   foulText?: string;
 }
 
+/**
+ * 一杆的结果。
+ *
+ * ## ⚠️ 为什么用「JSON 前缀 + 二进制尾巴」的一帧（D2 的 (c) 案）
+ *
+ * 关键帧一杆 **143–234 KiB 原始**（`docs/16 §6.3` 实测），把它塞进 JSON 会：
+ * - 变成 `number[]`（膨胀 8–12 倍）或 base64（膨胀 33% 且多一次解析）；
+ * - 让「控制消息」与「大块数据」混在一起，将来想压缩/分片都没地方下手。
+ *
+ * 所以 `SHOT_RESULT` 走**一个二进制 ws 帧**：
+ *
+ * ```
+ * [u32 jsonLen][json envelope（UTF-8）][关键帧二进制尾巴]
+ * ```
+ *
+ * 好处：**一次发送**（不用两帧做关联）、控制字段仍是可读 JSON、尾巴是裸字节，
+ * `perMessageDeflate` 对整帧生效（满力一杆 234 KiB → 约 81 KiB）。
+ */
 export interface ShotResultPayload {
   /** 一杆的单调序号 */
   shotSeq: number;
   /** 本杆使用的随机种子（供回放复现，docs/10 §5.3） */
   seed: number;
-  /** 关键帧数据（二进制，见下方 encode/decodeTrace） */
-  traceBytes: Uint8Array;
+  /**
+   * 关键帧二进制的字节数（= 二进制尾巴的长度）。
+   *
+   * 客户端可以据此校验「尾巴收全了没有」，也让只读 JSON 的日志工具知道有大块数据。
+   */
+  traceLength: number;
+  /**
+   * 关键帧数据。
+   *
+   * ⚠️ **不随 JSON 传输**：只在二进制帧的尾巴里出现，由
+   * `decodeBinaryMessage()` 解析后填进这里。只发 JSON 的场景（测试/日志）下它缺省。
+   */
+  trace?: Uint8Array;
   /** 判定结果 */
   judge: JudgeResult;
   /** 出杆方 */
@@ -200,4 +236,67 @@ export function isVersionCompatible(theirVersion: unknown): boolean {
 /** 是否为预留（本期未实现）操作码 */
 export function isReservedOp(op: OpValue): boolean {
   return RESERVED_OPS.includes(op);
+}
+
+// ---------------------------------------------------------------- 二进制帧
+
+/*
+ * 这两个全局在 Node 18+ 与所有现代浏览器里都存在，但本包的 tsconfig
+ * **故意不含 DOM、也不含 @types/node**（协议包必须同构且零环境依赖）。
+ * 所以这里给出最小声明——它不是 polyfill，只是让类型系统认识平台自带的实现，
+ * 比手写 UTF-8 编解码安全得多（代理对/中文一律交给平台）。
+ */
+declare const TextEncoder: new () => { encode(input?: string): Uint8Array };
+declare const TextDecoder: new (label?: string) => { decode(input?: Uint8Array): string };
+
+/** 二进制帧的前缀：4 字节 JSON 长度（小端 u32） */
+export const BINARY_PREFIX_BYTES = 4;
+
+/** 一帧二进制消息拆开后的样子 */
+export interface BinaryEnvelope {
+  /** 可直接交给 `decode()` 的 JSON 信封 */
+  json: string;
+  /** 尾巴（关键帧字节）；没有尾巴时为 `null` */
+  tail: Uint8Array | null;
+}
+
+/**
+ * 组一帧「JSON 前缀 + 二进制尾巴」。
+ *
+ * @param json 已编码好的信封（`encode()` 的产物）
+ * @param tail 大块二进制载荷（如关键帧）
+ */
+export function encodeBinaryMessage(json: string, tail?: Uint8Array): Uint8Array {
+  const jsonBytes = new TextEncoder().encode(json);
+  const tailBytes = tail ?? new Uint8Array(0);
+  const bytes = new Uint8Array(BINARY_PREFIX_BYTES + jsonBytes.length + tailBytes.length);
+  const view = new DataView(bytes.buffer);
+  view.setUint32(0, jsonBytes.length, true);
+  bytes.set(jsonBytes, BINARY_PREFIX_BYTES);
+  bytes.set(tailBytes, BINARY_PREFIX_BYTES + jsonBytes.length);
+  return bytes;
+}
+
+/**
+ * 拆一帧二进制消息；格式非法返回 `null`（调用方按协议错误处理）。
+ */
+export function decodeBinaryMessage(bytes: Uint8Array | ArrayBuffer): BinaryEnvelope | null {
+  const view0 = bytes instanceof ArrayBuffer ? new Uint8Array(bytes) : bytes;
+  if (view0.byteLength < BINARY_PREFIX_BYTES) return null;
+
+  const view = new DataView(view0.buffer, view0.byteOffset, view0.byteLength);
+  const jsonLength = view.getUint32(0, true);
+  const tailOffset = BINARY_PREFIX_BYTES + jsonLength;
+  if (tailOffset > view0.byteLength) return null;
+
+  let json: string;
+  try {
+    // 非法 UTF-8 会被替换成 U+FFFD，随后 `JSON.parse` 必然失败 ⇒ 仍然被下面挡住
+    json = new TextDecoder('utf-8').decode(view0.subarray(BINARY_PREFIX_BYTES, tailOffset));
+  } catch {
+    return null;
+  }
+
+  const tail = tailOffset < view0.byteLength ? view0.subarray(tailOffset) : null;
+  return { json, tail };
 }

@@ -14,9 +14,14 @@ import { describe, expect, it } from 'vitest';
 import {
   adaptBalls,
   BALL_SET,
+  computeStateHash,
+  createTrace,
   createWorld,
   parseBallSet,
+  readBallFrame,
+  writeBallFrame,
   type CollisionMeshJson,
+  type Trace,
 } from '@pcol/sim-core';
 import meshJson from '../../../assets/config/tiger-club-sno-rgb.json';
 import {
@@ -477,5 +482,237 @@ describe('母球手中球：inHand 三态与写回物理（原版 0/1/2）', () 
     expect(match.placeCueBall(-1.2, 0.12)).toBe(true);
     expect(cue.position.x).toBeCloseTo(-1.2, 12);
     expect(match.inHandLevel).toBe(InHandLevel.ANYWHERE);
+  });
+});
+
+/**
+ * 联机形态（T5/T6）：本地不再跑权威，只**播关键帧** + **镜像服务端局面**。
+ *
+ * 这一组测试盯的是「两份真相不要打架」：
+ * 本地物理绝不能悄悄推进（否则画面会与服务端分叉），
+ * 而关键帧必须真的写到渲染网格上。
+ */
+describe('联机形态：本地权威关闭 + 关键帧播放', () => {
+  /** 造一段 3 帧的关键帧：第 0 帧为初始位，之后母球每帧 +0.1 m；第 5 号球第 2 帧起消失 */
+  function makeTrace(): Trace {
+    const trace = createTrace(1, 1, 3);
+    const balls = createWorld({ mesh: MESH }).balls;
+    for (let f = 0; f < 3; f++) {
+      for (let i = 0; i < balls.length; i++) {
+        const ball = balls[i];
+        const gone = i === 5 && f >= 2;
+        writeBallFrame(
+          trace,
+          f,
+          i,
+          gone ? Number.NaN : ball.position.x + (i === 0 ? 0.1 * f : 0),
+          gone ? Number.NaN : ball.position.y,
+          gone ? Number.NaN : ball.position.z,
+          0,
+          0,
+          0,
+        );
+      }
+    }
+    trace.stateHash = computeStateHash(trace);
+    return trace;
+  }
+
+  it('关掉本地权威后：update() 不推进物理，shoot() 直接拒绝', () => {
+    const actors = makeActors(BALL_COUNT);
+    const match = new LocalMatch({ mesh: MESH, actors });
+    const before = match.world.balls.map((b) => b.position.x);
+
+    match.setAuthorityEnabled(false);
+    expect(match.authorityEnabled).toBe(false);
+
+    // 就算进入「模拟中」，也不该真的 step（联机时物理不在本地）
+    for (let i = 0; i < 30; i++) match.update(1 / 60);
+
+    expect(match.world.balls.map((b) => b.position.x)).toEqual(before);
+    expect(match.shoot({ aimYaw: 0, aimPitch: 0, power: 0.5, sideSpin: 0, verticalSpin: 0 })).toBe(
+      false,
+    );
+  });
+
+  it('回放态：阶段变 PLAYBACK，出杆被拒；结束后回到 READY', () => {
+    const match = new LocalMatch({ mesh: MESH, actors: makeActors(BALL_COUNT) });
+    match.beginPlayback();
+    expect(match.phase).toBe(MatchPhase.PLAYBACK);
+    expect(match.shoot({ aimYaw: 0, aimPitch: 0, power: 0.5, sideSpin: 0, verticalSpin: 0 })).toBe(
+      false,
+    );
+
+    match.endPlayback();
+    expect(match.phase).toBe(MatchPhase.READY);
+  });
+
+  it('🔴 联机等待态：出杆后立刻离开 READY（关掉瞄准线）+ 0.5 s 自动起身', () => {
+    /*
+     * 这条盯的是 2026-11 主人实测的一个 bug：
+     * 联机出杆后**球杆一直举着、母球轨迹线还跟着镜头转**。
+     *
+     * 根因：联机不走 `shoot()`，于是它里面那两件事都没发生 ——
+     *   ① `_phase` 离开 READY（`gview.ts` 的瞄准线门控正是 `phase === READY`）；
+     *   ② `_autoStandCountdown = 0.5`（自动起身）。
+     */
+    const match = new LocalMatch({ mesh: MESH, actors: makeActors(BALL_COUNT) });
+    expect(match.phase).toBe(MatchPhase.READY);
+
+    match.beginAwaitingShot();
+    expect(match.phase).toBe(MatchPhase.WAITING);
+    // 等待态不能出杆（避免连点），也不能被误当成「可以瞄准」
+    expect(match.shoot({ aimYaw: 0, aimPitch: 0, power: 0.5, sideSpin: 0, verticalSpin: 0 })).toBe(
+      false,
+    );
+
+    // 0.5 s 后应当自动起身（与单机出杆后同一时序）
+    expect(match.consumeAutoStand()).toBe(false);
+    for (let i = 0; i < 40; i++) match.update(1 / 60); // 0.667 s
+    expect(match.consumeAutoStand()).toBe(true);
+
+    // 服务端拒绝/超时 → 退回可瞄准态，不能把玩家卡死
+    match.abortAwaiting();
+    expect(match.phase).toBe(MatchPhase.READY);
+  });
+
+  it('🔴 自动起身的计时**独立于 update()**：播放关键帧期间也要走', () => {
+    /*
+     * 2026-11 主人实测（同一 bug 的第二层）：
+     * 修好「出杆进 WAITING」之后，**俯身视角仍然不抬起、球杆还举着**。
+     *
+     * 根因：`update()` 里那句计时在联机播放期间**根本不会被调用**
+     * （`GView.tick()` 在播放分支里跳过 `match.update()`），
+     * 于是计时冻在 0.48 s 左右，玩家维持俯身看完 7 秒回放。
+     *
+     * 修法：把计时抽成 `tickStandTimer()`，播放期间由 `tick()` 单独喂。
+     */
+    const match = new LocalMatch({ mesh: MESH, actors: makeActors(BALL_COUNT) });
+    match.beginAwaitingShot();
+    match.beginPlayback(); // 模拟「关键帧到了，进播放态」
+
+    // 播放期间不调 update()，只喂 tickStandTimer —— 计时仍然要走到点
+    expect(match.consumeAutoStand()).toBe(false);
+    for (let i = 0; i < 40; i++) match.tickStandTimer(1 / 60); // 0.667 s
+    expect(match.consumeAutoStand()).toBe(true);
+  });
+
+  it('等待态收到关键帧 → 直接进 PLAYBACK（不经过 READY）', () => {
+    const match = new LocalMatch({ mesh: MESH, actors: makeActors(BALL_COUNT) });
+    match.beginAwaitingShot();
+    match.beginPlayback();
+    expect(match.phase).toBe(MatchPhase.PLAYBACK);
+    match.endPlayback();
+    expect(match.phase).toBe(MatchPhase.READY);
+  });
+
+  it('applyTraceFrame 真的把关键帧写到渲染网格（含落袋球隐藏）', () => {
+    const actors = makeActors(BALL_COUNT);
+    const match = new LocalMatch({ mesh: MESH, actors });
+    const trace = makeTrace();
+    const startX = actors[0].position.x;
+
+    // 第 0 帧
+    match.applyTraceFrame(trace, 0, 0);
+    expect(actors[0].isVisible).toBe(true);
+    expect(actors[5].isVisible).toBe(true);
+
+    // 第 1 帧与第 2 帧之间（alpha = 0.5）→ 母球应在两帧中点
+    const f1 = new Float32Array(6);
+    const f2 = new Float32Array(6);
+    readBallFrame(trace, 1, 0, f1);
+    readBallFrame(trace, 2, 0, f2);
+    match.applyTraceFrame(trace, 1, 0.5);
+    expect(actors[0].position.x).toBeCloseTo((f1[0] + f2[0]) / 2, 5);
+
+    // 第 2 帧：5 号球已落袋 → 隐藏
+    match.applyTraceFrame(trace, 2, 0);
+    expect(actors[5].isVisible).toBe(false);
+
+    // 关键帧只写网格，不写物理世界（物理世界仍是原样）
+    expect(match.world.balls[0].position.x).toBe(startX);
+  });
+
+  it('两帧之间插值：alpha 起作用（不是硬跳）', () => {
+    const actors = makeActors(BALL_COUNT);
+    const match = new LocalMatch({ mesh: MESH, actors });
+    const trace = makeTrace();
+
+    match.applyTraceFrame(trace, 0, 0);
+    const x0 = actors[0].position.x;
+    match.applyTraceFrame(trace, 0, 0.5);
+    const xHalf = actors[0].position.x;
+    match.applyTraceFrame(trace, 1, 0);
+    const x1 = actors[0].position.x;
+
+    expect(xHalf).toBeGreaterThan(x0);
+    expect(xHalf).toBeLessThan(x1);
+    expect(xHalf - x0).toBeCloseTo(x1 - xHalf, 6);
+  });
+
+  it('syncSnapshot 写进镜像世界 + 网格，并尊重 active（落袋球隐藏）', () => {
+    const actors = makeActors(BALL_COUNT);
+    const match = new LocalMatch({ mesh: MESH, actors });
+    match.setAuthorityEnabled(false);
+
+    const snapshot = match.world.balls.map((b, i) => ({
+      number: b.number,
+      x: i === 0 ? 0.5 : b.position.x,
+      y: b.position.y,
+      z: i === 0 ? -0.3 : b.position.z,
+      active: i !== 3,
+    }));
+
+    match.syncSnapshot(snapshot);
+
+    expect(match.world.balls[0].position.x).toBeCloseTo(0.5, 12);
+    expect(actors[0].position.x).toBeCloseTo(0.5, 12);
+    expect(match.world.balls[3].active).toBe(false);
+    expect(actors[3].isVisible).toBe(false);
+    // 镜像之后「渲染位 == 物理位」仍然成立
+    expect(match.maxMeshPhysicsDelta()).toBe(0);
+  });
+
+  it('setTurnInfo 把轮次/比分/手中球换成服务端的答案', () => {
+    const match = new LocalMatch({
+      mesh: MESH,
+      actors: makeActors(BALL_COUNT),
+      hotseat: false,
+      mySeat: 1,
+    });
+    expect(match.isMyTurn).toBe(false); // 开局轮到座位 0
+
+    match.setTurnInfo({ playerIndex: 1, ballOn: 2, inHand: 2, scores: [12, 7] });
+
+    expect(match.isMyTurn).toBe(true);
+    expect(match.playerIndex).toBe(1);
+    expect(match.ballOnMask).toBe(2);
+    expect(match.inHand).toBe(true);
+    expect(match.inHandLevel).toBe(InHandLevel.D_AREA);
+    expect(match.frame.players[0].score).toBe(12);
+    expect(match.frame.players[1].score).toBe(7);
+  });
+
+  it('setMySeat / setHotseat 可以在运行期切换（联机握手后才拿得到座位）', () => {
+    const match = new LocalMatch({ mesh: MESH, actors: makeActors(BALL_COUNT) });
+    expect(match.hotseat).toBe(true);
+
+    match.setHotseat(false);
+    match.setMySeat(1);
+    expect(match.hotseat).toBe(false);
+    expect(match.mySeat).toBe(1);
+    expect(match.isMyTurn).toBe(false);
+  });
+
+  it('applyTraceToWorld 把镜像世界停在关键帧的某一帧（预测起点才对）', () => {
+    const match = new LocalMatch({ mesh: MESH, actors: makeActors(BALL_COUNT) });
+    const trace = makeTrace();
+
+    match.applyTraceToWorld(trace, 2);
+    const out = new Float32Array(6);
+    readBallFrame(trace, 2, 0, out);
+    expect(match.world.balls[0].position.x).toBeCloseTo(out[0], 5);
+    expect(match.world.balls[5].active).toBe(false); // 第 2 帧已落袋
+    expect(match.world.balls[0].asleep).toBe(true);
   });
 });
