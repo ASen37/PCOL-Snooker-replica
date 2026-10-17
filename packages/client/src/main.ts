@@ -207,6 +207,15 @@ async function main(): Promise<void> {
           },
           onCancel: () => placeHandle.cancel(),
           isPlacing: () => placeHandle.active,
+          /*
+           * 🔴 球还在动（单机 SIMULATING / 联机回放）时**不许俯身瞄准**。
+           *
+           * 2026-11 主人实测：球还在滚的时候按 W 能蹲下去，而瞄准用的是
+           * `holdAimAt()` 冻住的**出杆瞬间**母球位置，于是「瞄的是母球运动的起点」。
+           * 原版在 SIMULATING 期间根本不接受输入（回合状态机），这里照此把门关上。
+           */
+          canAim: () => view.canStartAiming(),
+          onAimBlocked: () => view.setMessage('球还在滚，等停了再瞄准', 'info'),
         },
       });
       canvas.focus?.();
@@ -287,7 +296,8 @@ async function main(): Promise<void> {
         view.onServerError('收到一杆结果，但关键帧解析失败');
         return;
       }
-      view.playTrace(trace, data.judge);
+      // 早发的 SHOT 可能让关键帧在「杆还没碰到球」时就到 ⇒ 由 GView 决定缓存还是立刻播
+      view.receiveTrace(trace, data.judge);
     });
 
     // ---- 权威局面：播放期间会被 GView 暂存，播完再应用 ----

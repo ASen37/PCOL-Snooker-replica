@@ -624,14 +624,42 @@ export class GView {
     const fpc = this.fpc;
     if (!match || !fpc) return;
 
-    // ---- 0. 联机：播放关键帧优先（播放期间**不跑**本地物理）----
+    /*
+     * ---- 0. 出杆动画（**必须在物理之前**）----
+     *
+     * 🔴 2026-11 主人报「出杆动画完毕到母球开始动之间有点卡顿、母球动起来很突然」。
+     *
+     * 根因就是这个顺序：原来物理（`match.update`）排在这一段**前面**，于是
+     * `fireShot()` 施加冲量时这一帧的物理已经跑完了 ⇒ 母球要等**下一帧**才动。
+     *
+     * 原版是「同帧切片」（`1.pretty.js` @4294）：
+     * ```js
+     * this._phxStrokeDelay <= t ? (n += t - this._phxStrokeDelay, s._tick -= t - this._phxStrokeDelay,
+     *   t = this._phxStrokeDelay, r = !0, i.stroke(...), ...) : this._phxStrokeDelay -= t
+     * ```
+     * 接触发生在切片**中间**，冲量立刻施加，**剩余时间当场交给物理** ⇒ 同一帧里就动。
+     * 本工程照此把「动画 + 到点发杆」整体挪到物理之前，接触帧直接用整帧 `dt` 起步
+     * （接触前世界是静止的，等价于原版「先跑 pre 段、再跑 post 段」）。
+     */
+    const cuePre = match.cueBallState();
+    if (cuePre) this.stick?.advanceStroke(dt, cuePre, cuePre.radius);
+    const pending = this.pendingShot;
+    if (pending) {
+      pending.delay -= dt;
+      if (pending.delay <= 0) {
+        this.pendingShot = null;
+        this.fireShot(pending.params);
+      }
+    }
+
+    // ---- 1. 联机：播放关键帧优先（播放期间**不跑**本地物理）----
     //
     // 两条路互斥：要么本地权威在算（单机），要么在播服务端的录像（联机）。
     // 同时跑会让「本地算出来的球位」与「关键帧的球位」互相覆盖。
     if (this.player.isPlaying) {
       this.drivePlayback(dt);
       /*
-       * ⚠️ 播放期间 `update()` 不会被调用（本地物理停摆），但「出杆后 0.5 s 自动起身」
+       * ⚠️ 播放期间 `update()` 不会被调用（本地物理停摆），但「出杆后自动起身」
        *    的计时**必须照走**：否则玩家会举着杆、维持俯身视角站满整段回放
        *    （2026-11 主人实测：「击球后还是俯身视角，没有起身收杆」）。
        */
@@ -659,29 +687,8 @@ export class GView {
 
     const cue = match.cueBallState();
 
-    /*
-     * ---- 3b. 出杆动画 → 到点才真的发杆 ----
-     *
-     * 逐字对应原版 `_updateWithTipMotion` 里的：
-     * ```js
-     * -1 !== this._phxStrokeDelay && (this._phxStrokeDelay <= t
-     *   ? (n += t - this._phxStrokeDelay, …, i.stroke(s.launchingController.getStrokeVars()),
-     *      this._evtManager.enabled = !0, this._phxStrokeDelay = -1)
-     *   : this._phxStrokeDelay -= t)
-     * ```
-     * 动画本身在这里推进（原版也是每帧 `s.tick(n)` + `s.updateLength(ball0)`）。
-     */
-    if (cue) {
-      this.stick?.advanceStroke(dt, cue, cue.radius);
-    }
-    const pending = this.pendingShot;
-    if (pending) {
-      pending.delay -= dt;
-      if (pending.delay <= 0) {
-        this.pendingShot = null;
-        this.fireShot(pending.params);
-      }
-    }
+    // ---- 3d. 出杆后注视点跟随母球（起身补间一结束就解绑）----
+    this.updateCueFollow(fpc);
 
     // ---- 4. FPC 状态（消化玩家输入，供下面两步用）----
     fpc.update(dt, cue);
@@ -843,7 +850,19 @@ export class GView {
        * ⚠️ 必须在 `applyFpcPose()` **之前**调用（`fpc.pose` 是实时 getter，
        *    所以相机那一步要排在 `tickAim()` 之后 —— 见 `tick()` 里的顺序说明）。
        */
-      fpc.setConstrainedPitch(fpc.isAiming ? (this.stick?.posePitch ?? null) : null);
+      /*
+       * 🔴 2026-11 修（主人：「俯身到起身的一瞬间，视角会微微向下卡一下，然后再起身」）。
+       *
+       * 原来这里的判据是 `fpc.isAiming`（**状态**），而起身那一刻状态**立刻**变成 STAND，
+       * 可 `stateRatio` 还停在 1（相机仍在瞄准位、1.2 s 补间才刚起步）。
+       * 于是「受限俯仰」被当场撤掉，镜头一帧掉回未受限的俯角 ⇒ 那一下向下的卡顿，
+       * 之后才继续抬起。
+       *
+       * 改成按**过渡比例**门控：只要相机还没完全站回去（`aimTransition > 0`），
+       * 就沿用球杆解出来的受限俯仰；真正站定（比例归零）才放开。
+       */
+      const stillAimPose = fpc.isAiming || fpc.aimTransition > 0;
+      fpc.setConstrainedPitch(stillAimPose ? (this.stick?.posePitch ?? null) : null);
     }
 
     const showAim =
@@ -954,6 +973,22 @@ export class GView {
   private pendingShot: { params: ShotParams; delay: number } | null = null;
 
   /**
+   * 出杆后是否让**注视点**跟着母球（原版 `_launchShot` 的 `t.follow(cueBall)`，@4283）。
+   *
+   * 生命周期：`submitShot()` 置真 → 每帧把渲染网格的母球位置喂给 FPC
+   * → 起身补间比例归零时解绑（原版 `_defaultUpdateHandler` @4324 的 `unfollow()`）。
+   */
+  private followCue = false;
+
+  /**
+   * 早发 SHOT 之后、**接触之前**就已到达的关键帧。
+   *
+   * 早发是为了用出杆动画盖住网络延迟（见 `submitShot()`）；结果比接触先到是常态，
+   * 这时先存这里，等 `fireShot()`（接触时刻）再 `playTrace()`。
+   */
+  private pendingTrace: { trace: Trace; judge: JudgeResult } | null = null;
+
+  /**
    * 用当前的 FPC 瞄准参数出杆。
    *
    * ⚠️ **不自己造 `strokeVars`**：`ShotParams` 交给 `LocalMatch.shoot()`，
@@ -986,6 +1021,17 @@ export class GView {
      */
     fpc.holdAimAt(cue);
 
+    /*
+     * 出杆瞬间开始**注视点跟随母球**（原版 `_launchShot` 的
+     * `t.follow(this._simulator.getBallAtIndex(0))`，`1.pretty.js` @4283）。
+     *
+     * ⚠️ 只跟注视点，不跟相机位置；起身补间一结束就解绑（见 `updateCueFollow()`）。
+     *    不跟的话，起身时视线会被插值到**台心**（实测摆幅 1.04 m），
+     *    观感就是「镜头一边升一边把视线甩开刚打的那一杆」。
+     */
+    this.followCue = true;
+    fpc.followLookAt(cue.x, cue.z);
+
     // ---- 启动球杆的出杆动画，并拿到「物理延迟」----
     const ballRadius = getParams().ball.radius;
     const tipRadius = STICK_SPECS.stickAlpha.tipRadius;
@@ -1010,7 +1056,46 @@ export class GView {
       ) ?? 0;
 
     this.pendingShot = { params, delay };
+
+    /*
+     * ---- 联机：**按下空格就把 SHOT 发出去**（不等到接触时刻）----
+     *
+     * 🔴 为什么要早发：出杆动画本身要 ~0.9 s，正好用来**盖住网络往返 + 服务端算**的
+     *    那 100–250 ms。原版没有网络，接触即动；我们要是不早发，玩家会看到
+     *    「杆已经碰到球了，球却还在原地等」——2026-11 主人报的「卡顿 + 突然」。
+     *
+     * 早发之后：结果到了先**缓存**（`receiveTrace()` 看到 `pendingShot` 就暂存），
+     * 等 `fireShot()` 那一刻（= 接触）再起播 ⇒ 球在杆碰到它的一瞬间开始动。
+     *
+     * 服务端拒绝了怎么办：`onServerError()` 会把 `awaitingServer` 清掉，
+     * 接触时 `fireShot()` 看到它已经是 false 就**不进 WAITING**，这次挥杆作废。
+     */
+    if (this.online) {
+      if (!this.shotSubmitter) return { accepted: false, reason: '联机通道未接好' };
+      this.awaitingServer = true;
+      this.awaitingSince = Date.now();
+      this.pendingTrace = null;
+      this.shotSubmitter(params);
+    }
     return { accepted: true };
+  }
+
+  /**
+   * 出杆后把**渲染网格的母球位置**喂给 FPC 的注视点（原版 `follow(cueBall)`），
+   * **起身补间比例归零时解绑**（原版 `_defaultUpdateHandler` @4324）。
+   *
+   * ⚠️ 为什么用网格而不是 `match.cueBallState()`：
+   *    联机回放关键帧时**物理世界是冻住的**（关键帧只写网格），
+   *    用物理球位就只能在单机里跟对人。网格在两种模式下都是「眼睛看到的那颗球」。
+   */
+  private updateCueFollow(fpc: FirstPersonController): void {
+    if (!this.followCue) return;
+    const mesh = this.balls?.meshes[0];
+    if (mesh) fpc.followLookAt(mesh.position.x, mesh.position.z);
+    if (fpc.localState === FpcState.STAND && fpc.aimTransition === 0) {
+      this.followCue = false;
+      fpc.unfollowLookAt();
+    }
   }
 
   /**
@@ -1324,7 +1409,17 @@ export class GView {
    *    而关键帧播的是「停下那一刻」。播放中应用会让球先瞬移到终点、再倒回起点播一遍。
    */
   applyGameState(state: GameStatePayload): void {
-    if (this.player.isPlaying) {
+    /*
+     * ⚠️ 「杆还在挥」也必须延后（2026-11 主人实测的**瞬移 bug**）。
+     *
+     * 联机现在**按下空格就发 SHOT**（见 `submitShot()`），于是 `SHOT_RESULT` 与
+     * `GAME_STATE` 常常在「杆还没碰到球」时就到了。原来这里只挡 `player.isPlaying`，
+     * 结果局面被**立刻**应用：球位一帧跳到打完的布局（观感就是
+     * 「按下空格，球瞬间变成终局」，完全没有运动过程），
+     * 而且 `applyGameStateNow()` 顺手清了 `awaitingServer`，接触时还会误报
+     * 「这次出杆没有生效（服务端已拒绝）」。所以判据必须加上 `pendingShot`。
+     */
+    if (this.pendingShot || this.player.isPlaying) {
       this.pendingGameState = state;
       return;
     }
@@ -1342,8 +1437,12 @@ export class GView {
       scores: [state.scores[0] ?? 0, state.scores[1] ?? 0],
     });
     match.syncSnapshot(state.balls);
-    this.awaitingServer = false;
-    this.awaitingSince = 0;
+    /*
+     * ⚠️ 这里**不能**清 `awaitingServer`：它是「这一杆还没走完」的标记，
+     *    只有 `playTrace()`（真的开始播了）与 `onServerError()`（真的失败了）能清。
+     *    早发 SHOT 之后 `GAME_STATE` 会先于接触到达，顺手清掉会让 `fireShot()`
+     *    误判成「服务端已拒绝」。
+     */
 
     if (quiet) return;
     if (!match.isMyTurn) {
@@ -1368,7 +1467,12 @@ export class GView {
     this.awaitingServer = false;
     this.awaitingSince = 0;
     this.shotJudge = judge;
-    this.pendingGameState = null;
+    /*
+     * ⚠️ **不要**清 `pendingGameState`：早发 SHOT 之后它会在接触之前就到达并被暂存
+     *    （见 `applyGameState()` 的说明）。这里清掉的话，播完之后就永远拿不到
+     *    「重摆/母球回位之后」的权威局面了，球会停在关键帧最后一帧。
+     *    真正的清理点在 `finishPlayback()`（应用完就置空）。
+     */
 
     match.beginPlayback();
     this.player.load(trace);
@@ -1458,26 +1562,68 @@ export class GView {
     if (!match) return;
 
     if (this.online) {
-      if (this.awaitingServer) return;
-      this.awaitingServer = true;
-      this.awaitingSince = Date.now();
-      if (!this.shotSubmitter) {
-        this.awaitingServer = false;
-        this.setMessage('联机通道未接好，出杆没有发出', 'error');
-        return;
-      }
       /*
+       * 联机：SHOT 早在按下空格时就发出去了（见 `submitShot()`），这里只做「接触时刻」的收尾：
+       * 进入 WAITING（关掉瞄准线/出杆权限）并把**已经缓存好**的关键帧立刻起播。
+       *
        * ⚠️ 必须进 WAITING 并启动自动起身：
        *    联机不跑本地物理，`phase` 不会自己离开 READY —— 少了这一步，
        *    出杆后球杆一直举着、母球轨迹线还跟着镜头转（2026-11 主人实测）。
        */
+      if (!this.awaitingServer) {
+        // 服务端已经拒绝/超时：这次挥杆作废，别把玩家锁进等待态
+        this.setMessage('这次出杆没有生效（服务端已拒绝）', 'warn');
+        return;
+      }
       match.beginAwaitingShot();
-      this.shotSubmitter(params);
-      this.setMessage('已出杆，等待服务端结果…', 'info');
+      const buffered = this.pendingTrace;
+      if (buffered) {
+        this.pendingTrace = null;
+        this.playTrace(buffered.trace, buffered.judge);
+      } else {
+        this.setMessage('已出杆，等待服务端结果…', 'info');
+      }
       return;
     }
 
     if (!match.shoot(params)) this.setMessage('出杆被物理层拒绝', 'warn');
+  }
+
+  /**
+   * 收到一杆的关键帧。
+   *
+   * ⚠️ 如果**杆还没碰到球**（`pendingShot` 还在，出杆动画未结束），先缓存：
+   *    早发 SHOT 的目的就是让结果在接触之前到达（见 `submitShot()`），
+   *    这时候直接起播会让球在杆还没碰上去时就滚起来。
+   */
+  receiveTrace(trace: Trace, judge: JudgeResult): void {
+    if (this.pendingShot) {
+      this.pendingTrace = { trace, judge };
+      return;
+    }
+    this.playTrace(trace, judge);
+  }
+
+  /**
+   * 现在能不能**开始俯身瞄准**（`fpcInput` 在 `W` 上会问它）。
+   *
+   * 🔴 2026-11 主人实测：球还在滚的时候按 W 能蹲下去，而瞄准用的是
+   *    `holdAimAt()` 冻住的**出杆瞬间**母球位置 ⇒ 「瞄的是母球运动的起点」。
+   * 原版在 `SIMULATING` 期间不接受输入，这里等价地把门关上：
+   *
+   * | 情形 | 能不能俯身 |
+   * | --- | --- |
+   * | 单机：球在滚（`phase !== READY`） | ❌ |
+   * | 联机：正在播关键帧（球在画面上滚） | ❌ |
+   * | 联机：已出杆、等服务端结果 | ❌ |
+   * | 其余（球都停稳、轮到你） | ✅ |
+   */
+  canStartAiming(): boolean {
+    const match = this.match;
+    if (!match) return false;
+    if (match.phase !== MatchPhase.READY) return false;
+    if (this.player.isPlaying || this.awaitingServer) return false;
+    return true;
   }
 
   dispose(): void {

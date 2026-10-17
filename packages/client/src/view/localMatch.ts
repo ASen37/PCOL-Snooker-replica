@@ -181,6 +181,31 @@ export const MatchPhase = {
 
 export type MatchPhaseValue = (typeof MatchPhase)[keyof typeof MatchPhase];
 
+/**
+ * 出杆到「自动起身」之间的延迟（秒）。
+ *
+ * ## 原版是多少
+ *
+ * `_strokToStandUpDelay = .5`（`1.pretty.js` @4283）。而且那里这 0.5 s 是从**出杆动画结束**
+ * 才开始算的（@4298 `if (n < 1e-6) return !0` 会让整帧被动画吃掉时不递减）。
+ * 不过随挥段 `_dura_s3 = 2s / (0.92·touchSpd)`（@4102）在 0.5 功率下只有 ≈10 ms，
+ * 所以原版「接触 → 球杆离开瞄准位」实测约 **0.51 s**。
+ *
+ * ## 为什么本工程用 0.25
+ *
+ * 2026-11 主人试玩反馈「出杆后球杆还躺在原处一会儿」，要求「与原版一致或调小一点」。
+ * 逐帧实测（`tools/_stick_delay` 探针，0.5 功率）：
+ *
+ * | 延迟 | 接触 → 球杆开始移动 |
+ * | ---- | ------------------ |
+ * | 0.5 s（= 原版） | **≈ 0.56 s** |
+ * | 0.25 s（现在） | **≈ 0.31 s** |
+ *
+ * 0.25 s 仍留了一拍「刚打完」的停顿，但不会让玩家盯着不动的杆等半秒。
+ * ⚠️ 若以后要「严格对齐原版」，把这里改回 0.5 即可——只有这一个常量。
+ */
+export const AUTO_STAND_DELAY_SECONDS = 0.25;
+
 /** 一杆的完整记录（自检探针就是读它） */
 export interface ShotRecord {
   /** 第几杆（从 1 开始） */
@@ -315,7 +340,7 @@ export class LocalMatch {
   private readonly _frameA = new Float32Array(FRAME_COMPONENTS_PER_BALL);
   private readonly _frameB = new Float32Array(FRAME_COMPONENTS_PER_BALL);
 
-  /** 站立/瞄准切换的自动回站计时（原版 `ts._strokToStandUpDelay = .5`） */
+  /** 站立/瞄准切换的自动回站计时（延迟见 `AUTO_STAND_DELAY_SECONDS`） */
   private _autoStandCountdown = -1;
   /** 计时到点后置位，等调用方 `consumeAutoStand()` 取走 */
   private _autoStandPending = false;
@@ -400,11 +425,11 @@ export class LocalMatch {
    * 是否需要「自动站起」。
    *
    * 原版 `ts._updateWithTipMotion` 里 `(this._strokToStandUpDelay -= n) < 0 &&
-   * (s.launchingController.gotoState0(), ...)`——出杆后 **0.5 s** 自动起身。
+   * (s.launchingController.gotoState0(), ...)`——出杆后自动起身，
+   * 延迟见 [`AUTO_STAND_DELAY_SECONDS`]（本工程比原版调短了，理由写在那里）。
    * 本方法返回 true 表示这一帧刚好到点，调用方（gview）据此把 FPC 切回 STAND。
    *
-   * ⚠️ 计时**在 `update()` 里递减**（不是在这里），因为 `tick()` 每帧只调一次
-   *    `update()`；而到点这件事必须用「越过零」的边沿判定，
+   * ⚠️ 计时**在 `tickStandTimer()` 里递减**（不是在这里），而到点这件事必须用「越过零」的边沿判定，
    *    否则写得不好就会变成「恰好等于 0 的那一帧才触发」——
      *    浮点递减几乎不可能正好落在 0 上，结果就是**永远不自动起身**（踩过）。
    */
@@ -456,8 +481,8 @@ export class LocalMatch {
     this._phase = MatchPhase.SIMULATING;
     // 杆已经出去了，母球不再「在手中」（原版 `checkResult` 里 `t.inHand = 0`）
     this._inHand = InHandLevel.NONE;
-    // 原版出杆后 0.5 s 自动站起来（见 consumeAutoStand 的说明）
-    this._autoStandCountdown = 0.5;
+    // 出杆后自动站起来（延迟见 AUTO_STAND_DELAY_SECONDS）
+    this._autoStandCountdown = AUTO_STAND_DELAY_SECONDS;
     this._autoStandPending = false;
 
     // 先记下参数与杆头速度；判罚结果等球停了再补
@@ -505,7 +530,7 @@ export class LocalMatch {
    * @param dt 帧间隔（秒）
    */
   update(dt: number): void {
-    // 出杆后 0.5 s 自动起身（原版 `_strokToStandUpDelay`）
+    // 出杆后自动起身（延迟见 AUTO_STAND_DELAY_SECONDS）
     this.tickStandTimer(dt);
 
     if (this._phase !== MatchPhase.SIMULATING) return;
@@ -840,14 +865,14 @@ export class LocalMatch {
    *
    * ⚠️ 必须与 `shoot()` 做同样的三件事（否则表现会与单机不一致）：
    * 1. 离开 `READY` ⇒ 瞄准线与出杆权限一起关掉；
-   * 2. 启动 0.5 s 的**自动起身**计时（原版 `_strokToStandUpDelay = .5`）——
+   * 2. 启动**自动起身**计时（原版 `_strokToStandUpDelay = .5`，本工程见 `AUTO_STAND_DELAY_SECONDS`）——
    *    不设的话玩家长时间举着杆站在那里；
    * 3. 清掉「手中球」：杆都出去了，母球当然不再在手里。
    */
   beginAwaitingShot(): void {
     this._phase = MatchPhase.WAITING;
     this._inHand = InHandLevel.NONE;
-    this._autoStandCountdown = 0.5;
+    this._autoStandCountdown = AUTO_STAND_DELAY_SECONDS;
     this._autoStandPending = false;
   }
 

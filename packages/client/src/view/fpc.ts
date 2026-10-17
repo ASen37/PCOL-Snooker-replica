@@ -920,6 +920,9 @@ export class FirstPersonController {
    * 而且让「松手之后」的相机**一个 bit 都不再动**（一阶指数那条路的尾巴永远不为 0）。
    */
   private lookIdle = false;
+
+  /** 是否正在「跟随母球注视点」（原版 `lookAtCtl._isFollowing`） */
+  private followingCue = false;
   /** 注视点阻尼用哪条实现（默认忠实 `Ze`；`?look=exp` 回退到一阶指数） */
   private readonly lookDamper: LookDamperMode;
   /**
@@ -1142,6 +1145,9 @@ export class FirstPersonController {
     if (changed && s === FpcState.AIM) {
       // 进瞄准：解锁「出杆冻结的母球锚点」，让镜头重新以真实母球为中心
       this.releaseAimHold();
+      // 进瞄准也会脱离「跟随母球」（原版 `gotoState1` 走 `lookTo(…, !1)`，而
+      // `lookTo()` 开头就是 `this._isFollowing && this.unfollow()`）
+      this.unfollowLookAt();
       if (cueBall) {
         // 先对齐两条轨道的角度（原版 `ni.update()` 的切轨投影 `ii`/`ti`），
         // 再把注视点**目标**指到母球（原版 `gotoState1` 的 `lookTo(..., !1)`）
@@ -1233,6 +1239,9 @@ export class FirstPersonController {
    * @param dy 鼠标纵向位移（像素，向下为正）
    */
   moveLook(dx: number, dy: number): void {
+    // 原版 `ai.moveLookAt()` 第一句就是 `this._isFollowing && this.unfollow()`
+    // ——玩家一动鼠标就脱离「跟随母球」，免得两套写目标互相打架。
+    this.unfollowLookAt();
     const t = FPC_TUNING.lookSensitivity * dx;
     const e = FPC_TUNING.lookSensitivity * dy;
 
@@ -1758,6 +1767,54 @@ export class FirstPersonController {
     this.lookTarget.x = x;
     this.lookTarget.z = z;
     this.lookIdle = false;
+  }
+
+  // ------------------------------------------------------------ 跟随母球（方案 A）
+
+  /**
+   * 出杆后让**注视点**跟着母球走（原版 `lookAtCtl.follow(ball)`，`1.pretty.js` @3214）。
+   *
+   * ## 为什么需要它（2026-11 主人报「起身抬杆有点生硬」）
+   *
+   * 出杆后我们的注视点是「从瞄准点线性插值回**站立自由注视点**」，
+   * 而那个点默认是**台心 (0,0)** ⇒ 镜头一边上升、一边把视线甩向台子中间
+   * （单机实测摆幅 **1.04 m**），彻底离开刚打的那一杆。
+   * 原版 `_launchShot` 调了 `t.follow(cueBall)`（@4283），所以它起身结束时
+   * 视线仍落在**球**附近（原版实测 2.1 s 时 `look=(-0.671,-0.172)`）。
+   *
+   * ## 与原版逐字对齐的两点
+   *
+   * 1. `follow()` 里是 `_followSpd.pause(0)` ⇒ 增益补间停在**起点**、`gain` 恒为 0.05，
+   *    所以跟随阶段那条弹簧很慢（原版 1.2 s 内只挪约 0.25 m），**不会**变成
+   *    「镜头自己在慢慢转」。
+   * 2. `unfollow()` 里是 `_followSpd.play()` ⇒ 解绑后增益升回 0.26，把剩余误差收干净。
+   *
+   * ⚠️ 只动**注视点**，绝不动相机位置：位置仍然来自
+   *    `Lerp(bodyPosition, headCtl.position, stateRatio)`，起身补间一结束就回到站立轨道。
+   *    所以「出杆后相机不跟着母球跑」这条约束依然成立。
+   */
+  followLookAt(x: number, z: number): void {
+    if (!this.followingCue) {
+      this.followingCue = true;
+      // 原版 `_followSpd.pause(0)`：补间停在起点 ⇒ `gain` = `followSpeedFrom`（0.05）
+      this.lookGainT = 0;
+      this.lookGainRunning = false;
+    }
+    this.lookTarget.x = x;
+    this.lookTarget.z = z;
+    this.lookIdle = false;
+  }
+
+  /** 停止跟随母球（原版 `lookAtCtl.unfollow()`：目标定住 + `_followSpd.play()`） */
+  unfollowLookAt(): void {
+    if (!this.followingCue) return;
+    this.followingCue = false;
+    this.playFollowSpeedTween();
+  }
+
+  /** 是否正在跟随母球（探针/调试用；原版 `isFollowing`） */
+  get isFollowingCue(): boolean {
+    return this.followingCue;
   }
 
   /** STAND ↔ AIM 过渡（原版 `_stateTransitionTween`，1.2 s easeInOut） */

@@ -209,6 +209,16 @@ export interface FpcInputHost {
    * 只放行绕桌 / 瞄准（退出摆位）/ 摆位 / 取消 / 帮助，其余一律无效。
    */
   isPlacing?(): boolean;
+  /**
+   * 现在能不能**开始俯身瞄准**。
+   *
+   * 原版在 `SIMULATING`（球在滚）期间整层输入是关掉的（回合状态机 `ss: READY|…`）。
+   * 本工程由 `GView.canStartAiming()` 回答：球没停 / 还在播服务端录像 / 还在等结果
+   * 就返回 false —— 否则会「蹲下去瞄母球**运动的起点**」（2026-11 主人实测）。
+   */
+  canAim?(): boolean;
+  /** 俯身被拒时的提示（可选） */
+  onAimBlocked?(): void;
 }
 
 export interface FpcInputOptions {
@@ -259,6 +269,21 @@ export function installFpcInput(options: FpcInputOptions): FpcInputHandle {
   /** 方向键按住状态（原版 `ni._orbitDirs`） */
   const held = { left: false, right: false };
 
+  /**
+   * 进入瞄准（两处 `FpcIntent.AIM` 共用）。
+   *
+   * ⚠️ 必须问一句 `host.canAim()`：球还在滚的时候蹲下去，瞄准锚点用的是
+   *    出杆瞬间冻住的母球位置 ⇒ 「瞄的是母球运动的起点」（2026-11 主人实测）。
+   *    原版在 SIMULATING 期间整层输入是关掉的，这里等价地把门关上。
+   */
+  const beginAim = (): void => {
+    if (host.canAim && !host.canAim()) {
+      host.onAimBlocked?.();
+      return;
+    }
+    host.fpc.setLocalState(FpcState.AIM, false, host.cueBall());
+  };
+
   const syncOrbit = (): void => {
     host.fpc.orbit(held.left, held.right);
   };
@@ -301,7 +326,7 @@ export function installFpcInput(options: FpcInputOptions): FpcInputHandle {
         case FpcIntent.AIM:
           // 原版 `"87|38"`：`SWITCH "gaming"` + `gotoState1()`
           host.onCancel?.();
-          if (!host.fpc.isAiming) host.fpc.setLocalState(FpcState.AIM, false, host.cueBall());
+          if (!host.fpc.isAiming) beginAim();
           return;
         default:
           return;
@@ -322,7 +347,7 @@ export function installFpcInput(options: FpcInputOptions): FpcInputHandle {
         return;
       case FpcIntent.AIM:
         // 原版 `87|38`：`t.active && t.gotoState1()`
-        if (!host.fpc.isAiming) host.fpc.setLocalState(FpcState.AIM, false, host.cueBall());
+        if (!host.fpc.isAiming) beginAim();
         return;
       case FpcIntent.STAND:
         if (host.fpc.isAiming) host.fpc.setLocalState(FpcState.STAND, false, host.cueBall());

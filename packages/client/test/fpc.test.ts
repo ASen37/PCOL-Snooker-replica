@@ -377,8 +377,80 @@ describe('相机约束（任务书要求：不穿台面、不穿出房间）', (
   });
 });
 
-describe('拖动转视角 = 平移「注视点」（原版 lookAtCtl.moveLookAt）', () => {
-  it('横向拖 100 px → 注视点沿「侧向」平移 0.25 m（1 px = 0.0025 m）', () => {
+/**
+ * 出杆后「注视点跟随母球」（原版 `lookAtCtl.follow(ball)`，`1.pretty.js` @3214）。
+ *
+ * 🔴 2026-11 主人报「起身抬杆有点生硬」。根因不是相机路径（那条已经逐字对齐：
+ * 1.2 s easeInOut + 反向回退），而是**起身时注视点被插值到台心 (0,0)**
+ * （单机实测摆幅 1.04 m）——镜头一边升一边把视线甩开刚打的那一杆。
+ * 原版靠 `follow(cueBall)` 让视线留在球上（实测 2.1 s 时 `look=(-0.671,-0.172)`）。
+ */
+describe('出杆后注视点跟随母球（方案 A：原版 follow(cueBall)）', () => {
+  it('跟随期间注视点朝母球收敛，**不会**跑回台心', () => {
+    const fpc = makeFpc();
+    fpc.setLocalState(FpcState.AIM, true, CUE);
+    expect(fpc.isFollowingCue).toBe(false);
+
+    // 出杆：母球滚到 +0.5 m 处并停住，跟随 1 s
+    const rolled = { x: CUE.x + 0.5, z: CUE.z };
+    for (let i = 0; i < 60; i++) {
+      fpc.followLookAt(rolled.x, rolled.z);
+      fpc.update(1 / 60, CUE);
+    }
+    expect(fpc.isFollowingCue).toBe(true);
+
+    // 起身：切 STAND（切 STAND 不解绑，只有「进瞄准 / 拖鼠标」才解绑），补间走完 1.2 s
+    fpc.setLocalState(FpcState.STAND, false, CUE);
+    advance(fpc, 1.3);
+    fpc.unfollowLookAt(); // 与 `GView.updateCueFollow()` 在比例归零时做的事一致
+
+    expect(fpc.aimTransition).toBeCloseTo(0, 6);
+    const look = fpc.pose.lookAt;
+    // 离母球停点很近，而离台心很远（原来的 bug 是跑去 (0,0)）
+    expect(Math.hypot(look.x - rolled.x, look.z - rolled.z)).toBeLessThan(0.15);
+    expect(Math.hypot(look.x - 0, look.z - 0)).toBeGreaterThan(0.5);
+  });
+
+  it('解绑后（unfollow）目标定住、`gain` 升回 0.26 继续收敛', () => {
+    const fpc = makeFpc();
+    fpc.setLocalState(FpcState.AIM, true, CUE);
+    for (let i = 0; i < 30; i++) {
+      fpc.followLookAt(CUE.x + 1, CUE.z);
+      fpc.update(1 / 60, CUE);
+    }
+    expect(fpc.isFollowingCue).toBe(true);
+
+    fpc.unfollowLookAt();
+    expect(fpc.isFollowingCue).toBe(false);
+
+    // 解绑之后再「喂」位置也不会自己重新跟（要显式再调 followLookAt）
+    for (let i = 0; i < 10; i++) fpc.update(1 / 60, CUE);
+    expect(fpc.isFollowingCue).toBe(false);
+  });
+
+  it('拖鼠标 / 进瞄准都会解绑（原版 `moveLookAt` 与 `lookTo` 都以 `unfollow()` 开头）', () => {
+    const fpc = makeFpc();
+    fpc.setLocalState(FpcState.AIM, true, CUE);
+    for (let i = 0; i < 10; i++) {
+      fpc.followLookAt(CUE.x + 0.3, CUE.z);
+      fpc.update(1 / 60, CUE);
+    }
+    expect(fpc.isFollowingCue).toBe(true);
+    fpc.moveLook(20, 0);
+    expect(fpc.isFollowingCue).toBe(false);
+
+    for (let i = 0; i < 10; i++) {
+      fpc.followLookAt(CUE.x + 0.3, CUE.z);
+      fpc.update(1 / 60, CUE);
+    }
+    expect(fpc.isFollowingCue).toBe(true);
+    fpc.setLocalState(FpcState.STAND, true, CUE);
+    fpc.setLocalState(FpcState.AIM, true, CUE);
+    expect(fpc.isFollowingCue).toBe(false);
+  });
+});
+
+describe('拖动转视角 = 平移「注视点」（原版 lookAtCtl.moveLookAt）', () => {  it('横向拖 100 px → 注视点沿「侧向」平移 0.25 m（1 px = 0.0025 m）', () => {
     const fpc = makeFpc();
     const before = { ...fpc.lookTargetPoint };
     // ⚠️ 方位角要在**拖动前**取：注视点一动，「人 → 注视点」的方向也跟着变

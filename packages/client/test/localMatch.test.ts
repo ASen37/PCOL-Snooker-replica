@@ -27,6 +27,7 @@ import meshJson from '../../../assets/config/tiger-club-sno-rgb.json';
 import {
   InHandLevel,
   LocalMatch,
+  AUTO_STAND_DELAY_SECONDS,
   MatchPhase,
   rotationVectorToQuaternion,
   type BallActor,
@@ -213,24 +214,31 @@ describe('打一杆：出杆 → 逐帧 step → 球停 → 判罚 → 推进局
     ).toBe(false);
   });
 
-  it('出杆后 0.5 s 报一次「自动起身」，且只报一次（原版 _strokToStandUpDelay）', () => {
+  it('出杆后按 `AUTO_STAND_DELAY_SECONDS` 报一次「自动起身」，且只报一次', () => {
+    /*
+     * 延迟常量本身与原版的取值差异（原版 0.5 s，本工程 0.25 s）写在
+     * `AUTO_STAND_DELAY_SECONDS` 的注释里，这里只钉住**行为**：
+     * 到点触发一次、且是「越过零」的边沿判定。
+     */
     const actors = makeActors(BALL_COUNT);
     const match = new LocalMatch({ mesh: MESH, actors });
     match.shoot({ aimYaw: 0, aimPitch: 0, power: 0.3, sideSpin: 0, verticalSpin: 0 });
+    const before = Math.floor((AUTO_STAND_DELAY_SECONDS - 0.08) * 60);
+    const after = Math.ceil((AUTO_STAND_DELAY_SECONDS + 0.08) * 60);
 
     let fired = 0;
     let frames = 0;
-    // 只推进 0.4 s：还不该起身
-    while (frames < Math.round(0.4 * 60)) {
+    // 到点之前：还不该起身
+    while (frames < before) {
       match.update(1 / 60);
       if (match.consumeAutoStand()) fired++;
       frames++;
     }
     expect(fired).toBe(0);
 
-    // 再推进 0.2 s：应当恰好触发一次（这条断言盯的是「越过零的边沿判定」——
+    // 越过延迟之后：应当恰好触发一次（这条断言盯的是「越过零的边沿判定」——
     // 写成「恰好等于 0 才触发」的话，浮点递减几乎永远命不中，就会永远不自动起身）
-    while (frames < Math.round(0.6 * 60)) {
+    while (frames < after) {
       match.update(1 / 60);
       if (match.consumeAutoStand()) fired++;
       frames++;
