@@ -144,9 +144,12 @@ export class Room {
   /**
    * 权威局面（`GAME_STATE` 的载荷）。
    *
-   * ⚠️ `inHand` 直接取规则状态 `requiresInHand`：开球与母球落袋都是 `2`（仅 D 区）。
-   *    本期 `PLACE_BALL` 还没接（T7），所以服务端会**自动**把母球放回 D 区开球点，
-   *    玩家只是暂时不能自己选位置——不会卡死。
+   * ⚠️ `inHand` 直接取规则状态 `requiresInHand`：开球、母球落袋、以及**摆好之后到出杆之前**
+   *    都是 `2`（仅 D 区）。T7 起这条语义要连起来读：
+   *    - 服务端先把母球放回 D 区开球点（兜底，保证没有「无母球」局面）；
+   *    - 玩家随后可以用 `PLACE_BALL` 在 D 区内自选位置，服务端校验通过就广播新的 `GAME_STATE`；
+   *    - 出杆时 `advanceFrame()` 重新算 `requiresInHand`。
+   *    为什么不降成 `1`（台面任意位置）：`TableAuthority.placeCueBall()` 的注释里有完整理由。
    */
   gameStatePayload(): GameStatePayload {
     const frame = this.table.frame;
@@ -182,6 +185,75 @@ export class Room {
 
     return this.table.applyShot(parseShotPayload(shot));
   }
+
+  /**
+   * 处理一次**手中球摆放**（`PLACE_BALL`，T7）。
+   *
+   * ## 三道校验（顺序即优先级，任一不过就回一条明确的中文 ERROR）
+   *
+   * 1. **轮次**：只有轮到的那一方能摆（否则对手就能趁你等着时把母球搬到袋口）；
+   * 2. **是否处于手中球状态**：`frame.requiresInHand` 为假时**任何时刻都不能摆**——
+   *    这一条是关键，少了它 `PLACE_BALL` 就成了「随时瞬移母球」的外挂；
+   * 3. **落点是否合法**：委托 `table.placeCueBall()`，它调的是 `@pcol/sim-core` 的
+   *    `validatePlacement()`（台面内 / 不重叠 / 手中球时在 D 区内），**与客户端预览同一个函数**。
+   *
+   * ## 与「自动放回 D 区」兜底的关系
+   *
+   * 兜底（`TableAuthority.prepareCueBallInHand`）在**一杆刚结束时**就把母球放到 D 区开球点，
+   * 所以本方法进来时母球通常已经在台面上了——这里做的是「把它挪到玩家选的点」。
+   * 两条路不冲突：兜底保证局面不会卡死，本方法保证玩家的选择被权威确认。
+   *
+   * ## 为什么只广播 `GAME_STATE`（没有 `SHOT_RESULT`）
+   *
+   * 摆球不是一杆：没有关键帧、没有判罚、不推进轮次。客户端需要知道的全部事实
+   * （新球位 + `inHand`）都在 `GAME_STATE` 里，多造一条消息只会增加两端不一致的机会。
+   *
+   * @throws {ServerError} 未入座 / 没轮到该玩家 / 不是手中球 / 载荷非法 / 落点不合法
+   */
+  handlePlaceBall(playerId: string, payload: unknown): PlaceBallResult {
+    const seat = this.seatOf(playerId);
+    if (!seat) {
+      throw new ServerError(ErrorCode.NOT_JOINED, '先 JOIN 入座才能摆放母球');
+    }
+    if (this.table.playerIndex !== seat.index) {
+      throw new ServerError(
+        ErrorCode.NOT_YOUR_TURN,
+        `现在轮到座位 ${this.table.playerIndex}，你是座位 ${seat.index}，不能摆球`,
+      );
+    }
+    if (!this.table.frame.requiresInHand) {
+      throw new ServerError(
+        ErrorCode.NOT_IN_HAND,
+        '母球不在手中：只有开球或母球落袋后（手中球）才能摆放',
+      );
+    }
+
+    const { x, z } = parsePlaceBallPayload(payload);
+    const outcome = this.table.placeCueBall(x, z);
+    const position = outcome.position;
+    if (!outcome.verdict.ok || !position) {
+      throw new ServerError(
+        ErrorCode.PLACE_REJECTED,
+        `落点不合法（x=${x.toFixed(3)}, z=${z.toFixed(3)}）：${outcome.verdict.reason}`,
+      );
+    }
+
+    return {
+      playerIndex: seat.index,
+      position,
+      note: `座位 ${seat.index} 把母球摆到 (${position.x.toFixed(3)}, ${position.z.toFixed(3)})`,
+    };
+  }
+}
+
+/** `PLACE_BALL` 处理成功后的产出（`Session` 用它写日志并广播 `GAME_STATE`） */
+export interface PlaceBallResult {
+  /** 摆放方的座位号 */
+  playerIndex: number;
+  /** 权威球心坐标（服务端算的 y，客户端给的不作数） */
+  position: { x: number; y: number; z: number };
+  /** 中文说明（进日志） */
+  note: string;
 }
 
 /** 力度/塞/角度的合法范围（协议边界不可信，docs/10 §5.2） */
@@ -203,6 +275,24 @@ function readRanged(value: unknown, field: string, [min, max]: readonly [number,
     throw new ServerError(ErrorCode.BAD_PAYLOAD, `${field} 必须在 ${min}..${max} 之间（收到 ${n}）`);
   }
   return n;
+}
+
+/**
+ * `PLACE_BALL` 载荷 → `{x, z}`。
+ *
+ * ⚠️ 只有 x/z 被采信，`y` **一律忽略**：球心高度 = 台面 + 球半径，由服务端算。
+ *    接受客户端给的 y 等于允许「把球放到台面以下」，那是给改包留后门
+ *    （`World.placeBall()` 本身不校验高度，见协议 `PlaceBallPayload` 的注释）。
+ */
+function parsePlaceBallPayload(data: unknown): { x: number; z: number } {
+  if (typeof data !== 'object' || data === null) {
+    throw new ServerError(
+      ErrorCode.BAD_PAYLOAD,
+      'PLACE_BALL 缺少载荷（应形如 {"x":-1.1,"z":0.02}）',
+    );
+  }
+  const o = data as Record<string, unknown>;
+  return { x: readNumber(o.x, 'x'), z: readNumber(o.z, 'z') };
 }
 
 /**

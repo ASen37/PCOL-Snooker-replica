@@ -45,6 +45,22 @@
  * `placeSelectedBall()`，作者 `1034701377-web`）用「复用 inHand 子控制组 + 选中一颗球 +
  * 点台面放下」实现了自由摆球——本编辑器沿用它的思路，但**不动原版内部字段**：
  * 选中 = 射线打中的最近一颗球，放下 = 写回 `LocalMatch`。
+ *
+ * ## 🔴 T7：联机模式走**服务端权威**（本文件唯一的行为分叉点）
+ *
+ * 单机与联机在这里必须分开，因为「谁说了算」不一样：
+ *
+ * | 模式 | 判据 | 左键放下时发生什么 |
+ * |---|---|---|
+ * | 单机（本地权威） | `match.authorityEnabled === true` 且没有注入通道 | **照旧**写回本地物理（`match.placeBallAtIndex`） |
+ * | 联机（服务端权威） | `authorityEnabled === false`（`GView.enterOnline()` 关掉本地权威）或注入了通道 | **只发 `PLACE_BALL` 意图**，然后等服务端的 `GAME_STATE` 把母球挪过去 |
+ *
+ * 为什么联机**绝不**写本地：本地写一份、服务端写一份，两边位置一旦不同
+ * （哪怕差 1 mm）就会在下一杆的瞄准/预测里放大，而画面看上去「球莫名跳了一下」。
+ * 这与 `docs/10 §5.2` 的权威模型、以及 T6 把出杆改成发 `SHOT` 是同一条理由。
+ *
+ * ⚠️ 通道由 `main.ts` 注入（`NetClient.placeBall(x, y, z)` 早就有了），本文件**不 import
+ *    任何网络模块**：摆位层是渲染侧的交互壳，不该知道 WebSocket 长什么样。
  */
 import { BABYLON, color3, vec3, type BabylonNS } from '../engine/babylon.js';
 import { FpcState, type FirstPersonController, type CueBallState } from './fpc.js';
@@ -62,6 +78,32 @@ import {
   type BallLike,
   type PlacementVerdict,
 } from './placeBall.js';
+
+/**
+ * 联机模式的摆放发送通道（T7）。
+ *
+ * 实现方是 `main.ts` 里的一行适配：
+ * ```ts
+ * setOnlinePlaceBallSender((x, z) => net.placeBall(x, 0, z)); // y 由服务端算，传什么都会被忽略
+ * ```
+ * 单机不注入 ⇒ `commit()` 走原来的本地写回，行为一字未变。
+ */
+export type PlaceBallSubmit = (x: number, z: number) => void;
+
+/**
+ * 全局通道（`main.ts` 在入座之后注入，断线时注入 `null`）。
+ *
+ * 为什么用「模块级 + 可选构造参数」两套入口而不是只加构造参数：
+ * `main.ts` 里 `createPlaceBallView()` 比 `new NetClient()` **早**执行
+ * （摆位层在场景装配阶段就建好，而联机是后面的第三步），构造期还拿不到连接对象，
+ * 只能等入座后回头注入。构造参数则是给单元测试/探针用的（不污染全局）。
+ */
+let remoteSender: PlaceBallSubmit | null = null;
+
+/** 注入/清除联机摆放通道（`null` = 回到单机行为） */
+export function setOnlinePlaceBallSender(sender: PlaceBallSubmit | null): void {
+  remoteSender = sender;
+}
 
 /** 摆位态（`NONE` = 正常游戏） */
 export const PlaceBallMode = {
@@ -93,6 +135,13 @@ export interface PlaceBallViewOptions {
   readonly onMessage?: (text: string, kind: 'info' | 'warn' | 'error') => void;
   /** 当前是否 FPC 相机（观察相机下不做自动转头） */
   readonly isFpcCamera?: () => boolean;
+  /**
+   * 联机摆放通道（T7，可选）。
+   *
+   * 给了它 = 「本地不是权威，放下只发意图」；不给则看全局通道
+   * （`setOnlinePlaceBallSender`），两者都没有时退回单机的本地写回。
+   */
+  readonly submitPlaceBall?: PlaceBallSubmit;
 }
 
 /** 调试/探针快照（`main.ts` 的 `__pcol.api.placeBallState()` 读它） */
@@ -111,6 +160,8 @@ export interface PlaceBallSnapshot {
   readonly previewVisible: boolean;
   readonly previewColour: { r: number; g: number; b: number } | null;
   readonly cueBall: { x: number; y: number; z: number } | null;
+  /** 是否走「发意图给服务端」那条路（T7；单机为 false） */
+  readonly online: boolean;
 }
 
 export interface PlaceBallHandle {
@@ -152,6 +203,8 @@ class PlaceBallView implements PlaceBallHandle {
   private readonly fpc: FirstPersonController;
   private readonly onMessage: PlaceBallViewOptions['onMessage'];
   private readonly isFpcCamera: () => boolean;
+  /** 构造期注入的联机通道（T7；`undefined` = 用全局通道） */
+  private readonly submitPlaceBall: PlaceBallSubmit | undefined;
 
   /** 预览球（常驻；`isVisible` 控制显隐） */
   private readonly preview: BabylonNS.Mesh;
@@ -184,6 +237,7 @@ class PlaceBallView implements PlaceBallHandle {
     this.fpc = options.fpc;
     this.onMessage = options.onMessage;
     this.isFpcCamera = options.isFpcCamera ?? ((): boolean => true);
+    this.submitPlaceBall = options.submitPlaceBall;
 
     // 半径取物理世界里的真值（母球优先；它不在台面上时退回参数里的半径）
     const radius =
@@ -224,6 +278,26 @@ class PlaceBallView implements PlaceBallHandle {
 
   get mode(): PlaceBallModeValue {
     return this._mode;
+  }
+
+  /** 联机摆放通道（构造参数优先；否则读模块级注入） */
+  private get submitter(): PlaceBallSubmit | null {
+    return this.submitPlaceBall ?? remoteSender;
+  }
+
+  /**
+   * 当前是否「本地不是权威」（T7）。
+   *
+   * 两个信号任一成立即算联机：
+   * 1. 注入了摆放通道 —— 调用方明确说了「请发消息」；
+   * 2. `match.authorityEnabled === false` —— `GView.enterOnline()` 关掉了本地权威。
+   *
+   * ⚠️ 第 2 条不能省：入座之后、`main.ts` 还没注入通道的那一小段时间里，
+   *    如果按「没通道 = 单机」处理，就会在服务端权威的局面下**本地**挪球，
+   *    于是两边的母球位置从这一刻开始分叉。宁可回一句「通道未接线」。
+   */
+  private get remote(): boolean {
+    return this.submitter !== null || !this.match.authorityEnabled;
   }
 
   // ------------------------------------------------------------ 进入 / 退出
@@ -297,7 +371,9 @@ class PlaceBallView implements PlaceBallHandle {
       this.faceValidRegionIfBackTurned();
       const where = this.match.inHandLevel >= 2 ? 'D 区内' : '台面上任意合法位置';
       this.message(
-        `摆位模式：把鼠标移到目标位置（${where}），左键放下母球；Esc / 再按 P 取消`,
+        this.remote
+          ? `摆位模式（联机）：把鼠标移到目标位置（${where}），左键提交给服务端校验；Esc / 再按 P 取消`
+          : `摆位模式：把鼠标移到目标位置（${where}），左键放下母球；Esc / 再按 P 取消`,
         'info',
       );
     } else {
@@ -475,7 +551,20 @@ class PlaceBallView implements PlaceBallHandle {
     this.preview.scaling.set(scale, scale, scale);
   }
 
-  /** 左键放下：合法就写回物理，非法就给反馈（**绝不静默接受**） */
+  /**
+   * 左键放下：合法才继续，非法就给反馈（**绝不静默接受**）。
+   *
+   * ## 两条路（T7）
+   *
+   * - **联机**：把 `(x, z)` 发给服务端，然后立刻退出摆位态。服务端会再校验一遍
+   *   （同一个 `validatePlacement()`），通过就广播 `GAME_STATE`——母球由那份快照挪过去，
+   *   本地**一个字节都不写**。被拒的话服务端回 `ERROR`（`main.ts` 会把它显示在 HUD 上）。
+   * - **单机**：保持原行为，写回本地物理（`match.placeBallAtIndex`）。
+   *
+   * ⚠️ 联机这条路上我们**仍然先跑一遍本地校验**（`this.verdict`，来自每帧 `refresh()`）：
+   *    它只是为了让玩家在点击之前就看到红/绿预览，不是权威。
+   *    两边用的是同一个函数，所以正常情况下结论一致；不一致时以服务端为准。
+   */
   private commit(): void {
     const verdict = this.verdict;
     const spot = this.spot;
@@ -485,6 +574,24 @@ class PlaceBallView implements PlaceBallHandle {
     }
     if (!verdict.ok) {
       this.reject(this.describeReject(verdict));
+      return;
+    }
+
+    // ---- 联机：只发意图，写完等 GAME_STATE ----
+    if (this.remote) {
+      const submit = this.submitter;
+      if (!submit) {
+        // 入座了但通道没接线：**不要**退回本地写回（那会让两边分叉）
+        this.reject('联机模式的摆放通道还没接线（main.ts 尚未注入）');
+        return;
+      }
+      submit(spot.x, spot.z);
+      this.rejectFlash = 0;
+      this.lastReject = null;
+      const where = `(${spot.x.toFixed(3)}, ${spot.z.toFixed(3)})`;
+      this.message(`已提交摆放 ${where}，等待服务端确认…`, 'info');
+      // 提交完就退出摆位态：位置由服务端的 GAME_STATE 决定，本地预览已经没有意义了
+      this.exit('');
       return;
     }
 
@@ -655,6 +762,7 @@ class PlaceBallView implements PlaceBallHandle {
       cueBall: cue
         ? { x: cue.position.x, y: cue.position.y, z: cue.position.z }
         : null,
+      online: this.remote,
     };
   }
 

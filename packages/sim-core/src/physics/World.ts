@@ -291,6 +291,21 @@ export class World {
       }
     }
     let uid = maxPolyUid + 1;
+    /*
+     * 🔴 2026-11 修（确定性）：休眠阈值必须在**给球定初始能量之前**同步好。
+     *
+     * `Body.energy` 的字段初始化器读的是模块级 `SLEEP_ENERGY.minEnergy`
+     * （见 `body/Body.ts`），而 `SLEEP_ENERGY` 是「活参数的函数」。
+     * 旧实现把 `updateSleepEnergies()` 放在这个循环**之后**，于是球的初始能量
+     * 取决于「模块被求值的那一刻 `SLEEP_ENERGY` 是什么」——
+     * 进程里第一个世界拿到 0、后续世界拿到 0.003，**同一初始状态跑出两种结果**
+     * （完整根因链与量化数据见 `physics/sleep.ts` 的 `SLEEP_ENERGY` 说明）。
+     *
+     * 现在这里显式把每颗球的初始能量对齐到「由当前活参数算出的阈值」，
+     * 使初始状态成为**活参数的纯函数**，与世界被创建/重置的先后顺序无关。
+     * 数值上等于原版 `RigidBody` 构造时给 `minEnergy` 的口径（`Body` 的注释）。
+     */
+    updateSleepEnergies();
     for (const ball of this.balls) {
       ball.uid = uid++;
       ball.collisionMask = BALL_COLLISION_MASK_ALL;
@@ -299,10 +314,11 @@ export class World {
       ball.updateDerived();
       ball.updateVProps();
       ball.updateVState();
+      // 初始能量 = 当前阈值（不是 0，否则「第一步 motion 低于 minEnergy」就当场判睡）
+      ball.energy = SLEEP_ENERGY.minEnergy;
     }
     this.cueBall = this.balls[0] ?? null;
 
-    updateSleepEnergies();
     this.accumulator = 0;
     this.clearResult();
 

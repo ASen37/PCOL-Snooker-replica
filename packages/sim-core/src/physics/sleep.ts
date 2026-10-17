@@ -35,7 +35,7 @@
  * （例如刚被求解器分离、仍在接触中微振）不会立刻被判休眠，
  * 从而避免「球在接触中被冻住」导致的穿透残留。
  */
-import { getParams } from '../params.js';
+import { DEFAULT_PARAMS, getParams } from '../params.js';
 
 export interface SleepEnergies {
   /** 低于它就允许休眠（需同时 `canSleep`） */
@@ -73,12 +73,46 @@ export function computeSleepEnergies(
  * ⚠️ 模块级可变状态——**与原版一致**（原版把这几个值挂在常量模块的静态属性上）。
  *    这是有意的：三个阈值由步长派生，而步长来自活参数 `getParams()`，
  *    每次 `World.internalStep` 都会用 `updateSleepEnergies()` 同步。
+ *
+ * ## 🔴 2026-11 修（确定性债务「开/关击球日志时球位不一致」的**真正根因**）
+ *
+ * **旧实现把这三个值初始化成 `0`，等第一次 `World.reset()` 才填上真实值。**
+ * 而 `Body` 的字段初始化器是
+ * ```ts
+ * energy = SLEEP_ENERGY.minEnergy;   // body/Body.ts:72
+ * ```
+ * 于是「**进程里第一个世界**」的 22 颗球拿到 `energy = 0`，之后创建的每个世界
+ * 拿到 `energy = 0.003`。同一份参数、同一套球位，**初始状态就不一样**。
+ *
+ * 量化后果（满台开局、同一杆 `power = 0.02`，母球 v₀ = 0.2172 m/s）：
+ *
+ * | | 首步 EMA `i = e·energy + (1−e)·motion`（`e = 0.3^0.0167 = 0.9801`） | 结果 |
+ * |---|---|---|
+ * | 第 1 个世界（energy = 0） | `0.9801·0 + 0.0199·0.0472 = 0.00094 < minEnergy` | **当场判睡、v 归零** |
+ * | 第 2 个世界（energy = 0.003） | `0.9801·0.003 + 0.00094 = 0.00388 > minEnergy` | 正常继续滚 |
+ *
+ * 差 1.7e-1 m/s，不是「1e-9 浮点噪声」——`test/physics/shotLog.test.ts` 里那条
+ * 「开日志 / 关日志球位逐位一致」之所以看到 `1e-9` 量级的差，是因为它恰好是
+ * **进程里最早创建的两个世界**（`withLog` 先建、`withoutLog` 后建），
+ * 被误当成「日志开关影响物理」。日志本身是纯观察者（`ShotLogRecorder` 的
+ * 所有钩子只读球位/速度、写日志数组），6 组击球参数的逐位横扫盯着这件事
+ * （`test/physics/determinism.test.ts`）。
+ * 归因的直接证据：`#1(开日志)` 与 `#3(开日志)` 差 9.6e-2 m，
+ * 而 `#2(关日志)` 与 `#3(开日志)` **逐位相同** —— 差异跟着「创建顺序」走，不跟「日志开关」走。
+ *
+ * 修法：**模块加载时就用 `DEFAULT_PARAMS` 把阈值算好**——这正是原版的做法
+ * （原版常量模块在加载时按硬编码默认步长算一次，`stepSize` setter 再增量更新），
+ * 于是「谁先被创建」不再影响任何球的初始能量。
+ * `World.reset()` 另外把每颗球的 `energy` 对齐到当前阈值（见那里的说明），
+ * 让「初始状态」成为**活参数的纯函数**，而不是「模块被求值时机的函数」。
  */
-export const SLEEP_ENERGY: SleepEnergies = {
-  minEnergy: 0,
-  maxEnergy: 0,
-  wakeUpEnergy: 0,
-};
+export const SLEEP_ENERGY: SleepEnergies = computeSleepEnergies(
+  Math.sqrt(
+    DEFAULT_PARAMS.gravity.x ** 2 + DEFAULT_PARAMS.gravity.y ** 2 + DEFAULT_PARAMS.gravity.z ** 2,
+  ),
+  DEFAULT_PARAMS.solver.stepSize,
+  DEFAULT_PARAMS.sleep.baseSleepBias,
+);
 
 /** 上次计算的输入，用于跳过重复计算 */
 let lastKey = '';

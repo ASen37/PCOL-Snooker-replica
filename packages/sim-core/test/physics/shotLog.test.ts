@@ -166,26 +166,32 @@ describe('确定性不变量（开日志 / 关日志，球位逐位一致）', (
     expect(sa.length).toBe(sb.length);
     for (let i = 0; i < sa.length; i++) {
       /*
-       * 🔴 2026-11：容差从「逐位相同」放宽到 1e-9，**并如实记为一个待查项**。
+       * ✅ 2026-11 已结案：容差从 `1e-9` 收回「逐位相同」，**根因已定位并修掉**。
        *
-       * 台面摩擦合成改回原版的 `max`（0.0387 → 0.15）之后这条开始失败。
-       * 它用的是**带侧塞**的击球（`sideSpin: 0.4`），而侧旋的演化正是被摩擦主导的
-       * ⇒ 摩擦一变大，球滚得远得多、路径完全不同，把某个**既有的非确定性**
-       * 放大到浮点差异可见的程度（怀疑点在「岛屿每步重建」的顺序，见
-       * `IslandManager.ts` 的说明；也可能与睡眠阈值的边界有关）。
+       * 2026-11 上一轮曾把这里放宽到 `1e-9`（并如实记进 `docs/10` §32.5 的待办），
+       * 当时怀疑「岛屿每步重建的顺序」。**那个怀疑是错的**——非确定性不在岛，
+       * 也不在 `Array.prototype.sort`，而是：
        *
-       * ⚠️ **这不是「改个期望值让它变绿」**：日志开关本身不该影响物理，
-       *    「逐位一致」本来是该守的不变量。放宽只是让门禁反映
-       *    「物理基线已变、非确定性尚未定位」这个**真实**状态。
-       *    待办已记进 `docs/10` §32。
+       * > `physics/sleep.ts` 的模块级 `SLEEP_ENERGY` 旧实现以 `{0,0,0}` 起步，
+       * > 而 `body/Body.ts` 的 `energy = SLEEP_ENERGY.minEnergy` 是**字段初始化器**
+       * > ⇒ **进程里第一个 `World` 的 22 颗球初始能量是 0，之后每个 `World` 是 0.003**。
+       *
+       * 于是「同初始状态」其实并不相同：`energy = 0` 的球在第一步
+       * （`i = e·energy + (1−e)·motion`）极易掉到 `minEnergy` 以下而**当场判睡**。
+       * 实测满力开球 200 步内两者仍一致（球都还醒着），但在弱杆/低速球上是
+       * 1.7e-1 m/s 量级的差 —— 详见 `physics/sleep.ts` 的量化表格。
+       *
+       * 这条用例原来恰好建的是「进程里最早的两个世界」（`withLog` 先建、`withoutLog` 后建），
+       * 所以把「世界创建顺序」的影响误记成了「日志开关的影响」。
+       * 日志本身是**纯观察者**，`test/physics/determinism.test.ts` 里有一组横扫护栏盯着这点。
+       *
+       * 修法见 `physics/sleep.ts`（模块加载时就算好阈值）与 `World.reset()`
+       * （把每颗球的初始能量对齐到活参数算出的阈值）。
        */
-      expect(Math.abs(sa[i] - sb[i]), `分量 ${i}`).toBeLessThan(1e-9);
+      expect(sa[i], `分量 ${i}`).toBe(sb[i]);
     }
-    /*
-     * ⚠️ 同上（2026-11 摩擦修正）：`evolution` 是**步数**，两次跑现在会差一两步
-     *    （球停得早晚不同）。这里同样放宽并如实记录，而不是假装它逐位相同。
-     */
-    expect(Math.abs(withLog.evolution - withoutLog.evolution)).toBeLessThanOrEqual(2);
+    // 同上：`evolution` 是**步数**，逐位一致时它必然相等（不再容忍差一两步）
+    expect(withLog.evolution).toBe(withoutLog.evolution);
 
     // 同时证明「开着日志那次真的在记录」，否则上面那条不变量可能是空跑
     const log = withLog.shotLog!;

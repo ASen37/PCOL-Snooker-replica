@@ -26,7 +26,11 @@ import { GView } from './view/gview.js';
 import { GameHud, type HudState } from './view/hud.js';
 import { createDebugHud, type DebugCamera, type DebugHudHandle } from './view/debugHud.js';
 import { installFpcInput, type FpcInputHandle } from './view/fpcInput.js';
-import { createPlaceBallView, type PlaceBallHandle } from './view/placeBallView.js';
+import {
+  createPlaceBallView,
+  setOnlinePlaceBallSender,
+  type PlaceBallHandle,
+} from './view/placeBallView.js';
 import { NetClient } from './net/connection.js';
 import { decodeTrace } from '@pcol/sim-core';
 import type {
@@ -197,13 +201,28 @@ async function main(): Promise<void> {
           onHelp: () => hud.toggleHelp(),
           // `P` = 手中球摆位（原版）；`Shift+P` = 摆球编辑器（本工程新增的调试入口）
           onPlaceBall: (shift) => {
-            if (view.onlineMode) {
-              // 摆放的合法区域校验在服务端（T7 才接）；本地摆只会和服务端打架
-              view.setMessage('联机模式暂不支持摆球：服务端会把母球放回 D 区开球点', 'warn');
+            if (shift) {
+              /*
+               * 摆球编辑器（`Shift+P`）**联机时不给用**：它能把任意球摆到任意位置，
+               * 而服务端权威只认自己的局面 —— 本地摆完既不广播、也会在下一帧
+               * `GAME_STATE`/关键帧到达时被覆盖，等于「摆了白摆」。单机随便用。
+               */
+              if (view.onlineMode) {
+                view.setMessage('联机模式不支持摆球编辑器（会被服务端局面覆盖）', 'warn');
+                return;
+              }
+              placeHandle.toggleEditor();
               return;
             }
-            if (shift) placeHandle.toggleEditor();
-            else placeHandle.toggleInHand();
+            /*
+             * 手中球摆放：**联机也放开**（T7 已把校验与落地放到服务端权威）。
+             *
+             * 这里不再做本地前置判断 —— 因为「轮到你 / 是不是手中球 / 落点合法」
+             * 三件事现在只有服务端说了算（`Room.handlePlaceBall` 的三道闸）。
+             * 客户端只负责进摆位态、点台面、把 `(x, z)` 发出去；
+             * 服务端拒绝时会回一条带中文原因的 `ERROR`，由下面的 `ERROR` 处理器显示。
+             */
+            placeHandle.toggleInHand();
           },
           onCancel: () => placeHandle.cancel(),
           isPlacing: () => placeHandle.active,
@@ -280,7 +299,8 @@ async function main(): Promise<void> {
     net.on<RoomStatePayload>('ROOM_STATE', (data) => {
       console.info('[pcol] 房间状态:', data);
       const other = data?.seats?.find((s) => s.playerId !== net.myPlayerId);
-      if (other) view.setMessage(`对手已就位：${other.displayName}（座位 ${other.index + 1}）`, 'info');
+      if (other)
+        view.setMessage(`对手已就位：${other.displayName}（座位 ${other.index + 1}）`, 'info');
     });
 
     net.on<{ code: string; message: string }>('ERROR', (data) => {
@@ -336,6 +356,17 @@ async function main(): Promise<void> {
         },
       });
       view.setMessage(`已加入房间，座位 ${net.mySeat + 1}`, 'info');
+
+      /*
+       * 手中球摆放（T7）：联机时把「点台面选好的落点」交给服务端裁决。
+       *
+       * 校验（轮次 / 是否手中球 / 落点在不在合法区）全在服务端，客户端只发意图；
+       * 落地的母球位置由服务端 `World.placeBall` 决定，然后随 `GAME_STATE` 回来。
+       *
+       * ⚠️ 传 `y = 0`：协议里的 `y` 服务端**一律忽略**（只有 `x/z` 参与校验），
+       *    否则改包就能把母球放到台面以下（见 `handover/_report-T7.md`）。
+       */
+      setOnlinePlaceBallSender((x, z) => net.placeBall(x, 0, z));
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
       console.warn('[pcol] 连接服务端失败:', detail);

@@ -56,11 +56,23 @@ export interface ShotPayload {
   clientShotId: number;
 }
 
-/** 母球放置指令（`inHand` 为 1 或 2 时有效，见 sim-core 的 InHandState） */
+/**
+ * 母球放置指令（`GAME_STATE.inHand > 0` 时有效；T7 起由**服务端**校验）。
+ *
+ * ## 只有 x/z 是服务端认的
+ *
+ * - `x` / `z`：球心在台面上的投影（米）。服务端用 `@pcol/sim-core` 的
+ *   `validatePlacement()` 校验（台面内 / 不重叠 / `inHand === 2` 时在 D 区内）；
+ * - `y`：**可选，且服务端一律忽略**——球心高度恒为「台面 + 球半径」，
+ *   由服务端自己算。允许客户端带上它是为了兼容早期版本（那时客户端自己摆球），
+ *   但**绝不能**把它当成权威高度：否则一个改过包的客户端就能把球放到台面以下
+ *   （物理世界的 `placeBall` 接受任意 y）。
+ */
 export interface PlaceBallPayload {
   x: number;
-  y: number;
   z: number;
+  /** 兼容字段，服务端忽略（见上） */
+  y?: number;
 }
 
 export interface PingPayload {

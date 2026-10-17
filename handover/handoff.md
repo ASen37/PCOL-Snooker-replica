@@ -1641,3 +1641,60 @@ pnpm dev:server   # 打印本机 + 局域网地址，HTTP 与 WS 共用 7777
 绕桌场景（主人实际报的那个）已经吻合到 **<5 px**。差的这部分在 `stick.ts` 的
 **站立位姿常量**（`standSideOffset = 0.2` / `standHeight = 1.86` 或其混合缓动），
 主人本轮明确要求「不要动 `stick.ts`」，故**留着**。将来要收敛就改那里，别改 `fpc.ts`。
+
+---
+
+## 46. 2026-11 第十四轮：T7 手中球摆放 + 确定性旧账（两条线并行，详见 `docs/19` §9 与 `docs/10` §34）
+
+### 46.1 一句话
+
+**两件事都落地了**：① 手中球摆放走服务端权威（`PLACE_BALL` 不再是 `NOT_IMPLEMENTED`）；
+② `docs/10` §32.5 那条「开/关日志球位不一致」结案 —— 真根因是**休眠阈值的模块加载时序**，
+不是日志、不是岛、不是排序。测试 **959 → 995**，`tsc`/`lint`/`smoke_render` 全绿。
+
+### 46.2 T7（`docs/19` §9）
+
+- 校验逻辑下沉到 `sim-core/src/rules/placeBall.ts`，客户端 `view/placeBall.ts` 变薄 re-export
+  ⇒ **服务端与客户端跑同一份判据**（`placeBallView.ts` 与既有 28 条测试一行没动）。
+- `Session → Room.handlePlaceBall` 三道闸（轮次 / 是否手中球 / 落点，错误码 `NOT_YOUR_TURN` /
+  `NOT_IN_HAND` / `PLACE_REJECTED`，都带中文原因）→ `TableAuthority.placeCueBall` → `World.placeBall`
+  → 广播 `GAME_STATE`（不新增消息：摆球没有关键帧、不动轮次、`shotSeq` 不变，已断言）。
+- 协议 `PlaceBallPayload` 收 `{x, z, y?}`，**服务端忽略 `y`**（否则改包可把球放到台面以下）。
+- 🔴 **有意不对齐原版的一处**：摆完不把 `inHand` 从 2 降成 1（原版会降）。因为
+  `FrameState.requiresInHand` 是布尔、客户端 `setTurnInfo` 把 `>0` 一律读成 D 区 ⇒ 降档会造成
+  「服务端按全台接受、客户端按 D 区判非法」。代价：**HUD 一直显示手中球直到出杆 + 可在 D 区内反复微调落点**。
+- `main.ts` 两处接线由父代理补：删掉联机挡 `P` 的守卫、入座后 `setOnlinePlaceBallSender(...)`；
+  `Shift+P` 摆球编辑器**联机仍禁用**。
+- ⚠️ **没做浏览器端到端**：「点台面 → 母球出现在那里 → 画面不跳」目前只有服务端载荷断言 + 客户端单测证据。
+
+### 46.3 确定性（`docs/10` §34）
+
+- 根因：`SLEEP_ENERGY` 旧代码在模块级初始化为 `{0,0,0}`，要等**第一次 `World.reset()`** 才填真值；
+  而 `Body.ts:72` 的 `energy = SLEEP_ENERGY.minEnergy` 是**字段初始化器** ⇒
+  **进程里第一个 `World`** 的 22 颗球初始能量是 `0`、之后每个 `World` 是 `0.003`。
+  ⇒ 「同一初始状态」这个前提根本没成立：`power=0.02` 那杆**第 1 步当场判睡**，
+  差 `1.684e-1 m/s`、300 步后球位差 `9.645e-2 m`。
+- 「开/关日志」是**误判归因**：`#1(开)` vs `#3(开)` 差 9.645e-2，而 `#2(关)` vs `#3(开)` **逐位相同**
+  ⇒ 差异跟**创建顺序**走，不跟日志开关走。
+- 修法：`sleep.ts` 模块加载时用 `DEFAULT_PARAMS` 算好；`World.reset()` 把 `updateSleepEnergies()`
+  提到球循环之前并显式对齐 `ball.energy`。**没动岛/排序**（`sort((a,b)=>a.id-b.id)` 本就是全序）。
+- 手感：**`power ≥ 0.10` 逐位不变（偏差恰为 0）**；只有极轻杆不再「1 步冻住」
+  （0.02/0.05 的 0.5 s 位移 0.0028/0.0048 → 0.0623/0.1031）。
+- 新增护栏 `determinism.test.ts` 10 条（**回退修复后 10/10 变红**），`shotLog.test.ts` 容差从
+  `1e-9` 恢复成 `toBe` 逐位。
+
+### 46.4 三条留给下一任的候选任务（都没做）
+
+1. **`World.save()/restore()` 不还原休眠状态**：`Body.serialize()` 只存 `tag/active/pos/v/w`，
+   没有 `energy/asleep/canSleep/penetration/peneOffset/motionBefore`；而 `predict()` 用 `restore()` 收尾
+   ⇒ **在权威世界上跑 `predict()` 可能留下预测期休眠状态**（`asleep` 甚至可能与 `v ≠ 0` 矛盾）。
+   5 组时刻实测**没测出变化**，是结构性隐患；修它要动序列化**字节布局**（牵 `protocol/codec`）。
+2. **T7 的 `inHand` 降档**：要让 HUD 正确、并禁掉「反复微调落点」，需改 `sim-core/src/rules/state.ts`
+   （布尔 → 两档）+ `client/src/view/localMatch.ts` 的 `setTurnInfo`。
+3. **联机摆位的浏览器端到端**：点台面 → `GAME_STATE` → 母球真的出现在那里且镜头不跳。
+
+### 46.5 一条方法论
+
+**「两次跑结果不同」的第一步不是怀疑业务代码，而是先证明「两次的初始状态真的相同」。**
+本轮的真凶是一个**只影响进程里第一个世界**的模块级可变状态。判据：
+**任何依赖模块级可变状态的字段，都要在模块加载时定型，而不是等第一次运行时填。**

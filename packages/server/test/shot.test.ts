@@ -132,13 +132,19 @@ describe('TableAuthority：一杆的完整链路', () => {
     expect(cue).toBeDefined();
     table.world.inactivateBall(cue!);
 
+    /*
+     * T7 之后这条**理论上到不了**：手中球时 `prepareCueBallInHand()` 一定会先把母球
+     * 放回台面（至少是 D 区开球点），所以「球台上没有母球」只剩「世界没建好」这一种可能。
+     * 这条用例因此改成守护那个**硬护栏**：真到了这里，必须是看得懂的 `BAD_STATE`，
+     * 而不是跑出一个没有母球的怪物理（原来的 `NOT_IMPLEMENTED` 是「T7 还没接」的临时口径）。
+     */
     try {
       table.applyShot(BREAK);
       expect.unreachable('母球不在台面时出杆应当抛错');
     } catch (err) {
       expect(err).toBeInstanceOf(ServerError);
-      expect((err as ServerError).code).toBe(ErrorCode.NOT_IMPLEMENTED);
-      expect((err as ServerError).message).toMatch(/PLACE_BALL/);
+      expect((err as ServerError).code).toBe(ErrorCode.BAD_STATE);
+      expect((err as ServerError).message).toMatch(/母球不在台面上/);
     }
     expect(table.shotSeq).toBe(0);
   });

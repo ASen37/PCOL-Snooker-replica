@@ -70,5 +70,14 @@ export * from './rules/jump.js';
 export * from './rules/adjudicate.js';
 export * from './rules/state.js';
 
+// ---- T7 新增（手中球摆位：服务端与客户端共用**同一份**校验）----
+//
+// 为什么在这一层导出（而不是先挂进 `rules/index.ts`）：`rules/index.ts` 不在 T7 的
+// 允许改动清单里；包里已有先例（见上面 M3-1 那段注释），包入口一样能取到。
+//
+// ⚠️ 别把这一行删掉当成「整理 import」：`client/src/view/placeBall.ts` 是**薄 re-export**，
+//    删了它 = 客户端摆位的全部逻辑消失（服务端的 PLACE_BALL 校验也一起没了）。
+export * from './rules/placeBall.js';
+
 /** 内核版本标识，随协议协商一起上报 */
 export const SIM_CORE_VERSION = '0.0.0';

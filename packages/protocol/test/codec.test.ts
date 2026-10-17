@@ -88,6 +88,38 @@ describe('encode / decode', () => {
   });
 });
 
+/**
+ * `PLACE_BALL` 的载荷形状（T7 起由服务端校验，客户端只发意图）。
+ *
+ * 这里钉的是**形状而不是判定**：判定在 `@pcol/sim-core` 的 `validatePlacement()`。
+ * 两条约束值得单独测：
+ * 1. `PLACE_BALL` 是**客户端 → 服务端**（方向表已经管住，这里再钉一次意图）；
+ * 2. `y` 是**可选**且服务端忽略——只有 x/z 参与校验（把 y 当权威就等于允许把球放到台面以下）。
+ */
+describe('PLACE_BALL 载荷', () => {
+  it('只带 x/z 也是合法载荷，往返不丢字段', () => {
+    const raw = encode(Op.PLACE_BALL, { x: -1.15, z: 0.05 });
+    const env = decode(raw);
+    expect(env?.op).toBe(Op.PLACE_BALL);
+    expect(env?.data).toEqual({ x: -1.15, z: 0.05 });
+  });
+
+  it('带 y 也照样编码（兼容字段），但方向仍然是客户端 → 服务端', () => {
+    const env = decode(encode(Op.PLACE_BALL, { x: 0, z: 0, y: 0.90625 }));
+    expect(env?.data).toEqual({ x: 0, z: 0, y: 0.90625 });
+    expect(isClientToServerOp(Op.PLACE_BALL)).toBe(true);
+    expect(isServerToClientOp(Op.PLACE_BALL)).toBe(false);
+    expect(isReservedOp(Op.PLACE_BALL)).toBe(false);
+  });
+
+  it('信封不校验载荷内容（NaN 之类由服务端业务层挡）', () => {
+    // `JSON.stringify(NaN)` = null：协议层只保证「能解析出信封」，语义校验在服务端
+    const env = decode(encode(Op.PLACE_BALL, { x: NaN, z: 0 }));
+    expect(env?.op).toBe(Op.PLACE_BALL);
+    expect((env?.data as { x: unknown }).x).toBeNull();
+  });
+});
+
 describe('版本协商', () => {
   it('只接受完全相等的版本（docs/10 §7.1：不匹配直接拒绝）', () => {
     expect(isVersionCompatible(PROTOCOL_VERSION)).toBe(true);

@@ -172,12 +172,25 @@ export class Session {
         return;
       }
 
-      case Op.PLACE_BALL:
-        // 手中球的合法区域校验要搬进 sim-core（T7）；本阶段明确拒绝而不是忽略
-        throw new ServerError(
-          ErrorCode.NOT_IMPLEMENTED,
-          'PLACE_BALL 尚未接入服务端权威（T7）：母球会自动放回 D 区开球点',
-        );
+      case Op.PLACE_BALL: {
+        /*
+         * 手中球摆放（T7）：**服务端权威**。
+         *
+         * 客户端只发「我想把母球放在 (x, z)」这个**意图**；轮次 / 是否手中球 /
+         * 落点是否合法（台面内、不重叠、D 区内）全部由 `Room.handlePlaceBall()` 校验，
+         * 而它调的 `validatePlacement()` 与客户端预览是 `@pcol/sim-core` 里的**同一个函数**
+         * （`docs/16 §6.6`：两边各写一份判定必然漂移）。
+         *
+         * 校验失败一律抛 `ServerError` → 上面统一回 `ERROR`（带中文原因），
+         * **不广播、不改局面**；成功则只广播 `GAME_STATE`——
+         * 摆球不是一杆，没有关键帧也没有判罚（理由见 `Room.handlePlaceBall` 的注释）。
+         */
+        const room = this.requireRoom();
+        const result = room.handlePlaceBall(this.playerId, env.data);
+        this.hub.broadcast(room.id, Op.GAME_STATE, room.gameStatePayload());
+        console.info(`[pcol] ${result.note}（房间 ${room.id}）`);
+        return;
+      }
 
       default:
         // 预留 opcode（CHAT/SPECTATE/A1/A3/A4）在本期一律明确拒绝
