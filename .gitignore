@@ -6,6 +6,8 @@
 
 # ---------- Node / 前端构建产物 ----------
 node_modules/
+# npx 在仓库根建的缓存（本项目只用 pnpm；跑一次 npx 就会冒出来）
+.npm-cache/
 dist/
 build/
 out/
@@ -93,6 +95,11 @@ temp/
 # ---------- 逆向提取的中间产物 ----------
 # 临时脚本与从 bundle 里切出来的 GLSL 片段（最终会整理进 docs/1x-*.md）
 docs/_*
+
+# 会话交接的**临时笔记**（handover/_session-note-*.md）：写完就并入 handoff.md / docs，
+# 本身不入库。约定与 	ools/_* / docs/_* 同源；漏掉这条会让 git status 永远挂着一个
+# 未跟踪文件，而它每次会话都会被下一份临时笔记顶掉。
+handover/_*
 
 # ---------- 会话遗留的探针文件 ----------
 .write-probe

@@ -36,6 +36,12 @@ export default tseslint.config(
       // ⚠️ 教训（第三次同类）：`assets/**` / `reverse/**` / `reference/**` / 这一条
       //    都属于「新增一个不在 tsconfig 工程里的目录」时必须同步的地方。
       'tools/.smoke-out*/**',
+      // 原版**本地镜像**（`tools/_orig_mirror.py` 生成）：里面的 `index.js` / chunk 文件 /
+      // 资产全是**原版作者的代码与资源**，既不属于任何 tsconfig 工程、也不该被我们的规则约束。
+      // ⚠️ 教训（第四次同类，见下面几条）：`tools/_*` 只忽略**单文件**探针，
+      //    忽略不了**目录** ⇒ 新建一个装原版 JS 的目录时必须同步加这一条，
+      //    否则 `pnpm lint` 会因「文件不在任何 project 内」整体报错。
+      'tools/.reference/**',
       // 一次性取证/逆向探针（约定 `_` 前缀，语言不限：`_*.py` / `_*.mjs` …）。
       // 它们是**会话遗留物**，不进版本库、也没有检查价值；但 `tools/**/*.mjs` 有专门的
       // 配置块，所以 `.mjs` 探针会被当成受检文件 ⇒ 全仓 lint 报一百多个 `no-unsafe-*`。

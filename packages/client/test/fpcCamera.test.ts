@@ -99,12 +99,30 @@ describe('问题 A：进场相机的俯仰角不许被「z 相同」这个退化
 
   it('任意位形下 `lookAtRotation` 与「注视点 − 眼睛」互为逆运算（含 z 相同的退化情形）', () => {
     const cases: Array<[Point3, Point3]> = [
-      [{ x: -3.1775, y: 1.7, z: 0 }, { x: 0, y: 0.93625, z: 0 }],
-      [{ x: 3.1775, y: 1.7, z: 0 }, { x: 0, y: 0.93625, z: 0 }],
-      [{ x: 0, y: 1.7, z: 2.05 }, { x: 0, y: 0.93625, z: 0 }],
-      [{ x: 0, y: 1.7, z: -2.05 }, { x: 0, y: 0.93625, z: 0 }],
-      [{ x: -1.4, y: 1.03, z: -0.15 }, { x: -1.04, y: 0.93625, z: -0.145 }],
-      [{ x: 2, y: 3, z: -4 }, { x: -1, y: 0.5, z: 6 }],
+      [
+        { x: -3.1775, y: 1.7, z: 0 },
+        { x: 0, y: 0.93625, z: 0 },
+      ],
+      [
+        { x: 3.1775, y: 1.7, z: 0 },
+        { x: 0, y: 0.93625, z: 0 },
+      ],
+      [
+        { x: 0, y: 1.7, z: 2.05 },
+        { x: 0, y: 0.93625, z: 0 },
+      ],
+      [
+        { x: 0, y: 1.7, z: -2.05 },
+        { x: 0, y: 0.93625, z: 0 },
+      ],
+      [
+        { x: -1.4, y: 1.03, z: -0.15 },
+        { x: -1.04, y: 0.93625, z: -0.145 },
+      ],
+      [
+        { x: 2, y: 3, z: -4 },
+        { x: -1, y: 0.5, z: 6 },
+      ],
     ];
     for (const [eye, look] of cases) {
       const rot = lookAtRotation(eye, look);
@@ -207,7 +225,8 @@ describe('问题 B：注视点必须「每帧积分」，不能「逐事件赋�
     //    （旧的一阶指数是 `4·u`）。这正是原版的形状（起步缓、跟随松）。
     //    这里按**解析值**卡上界，而不是拍一个数字。
     const u = maxTgt / 3; // 每帧的目标位移（拖动是每 3 帧 0.075 m）
-    const zeLag = (u * (1 - FPC_TUNING.lookZeDamping)) /
+    const zeLag =
+      (u * (1 - FPC_TUNING.lookZeDamping)) /
       (FPC_TUNING.lookZeDamping * (1 - FPC_TUNING.lookZeBias) * FPC_TUNING.lookZeGain);
     for (const r of rows) expect(dist2D(r.cur, r.tgt)).toBeLessThan(zeLag * 1.05);
   });
@@ -324,9 +343,7 @@ describe('问题 B：注视点必须「每帧积分」，不能「逐事件赋�
 
     // 顺便钉住线上实测的**首 5 帧绝对步长**（原版 200 px 阶跃实测值，8 位小数）
     const firstSteps = actual.map((c, i) => c - (i === 0 ? 0 : actual[i - 1]));
-    const measuredOnLine = [
-      0.0325, 0.0466375, 0.05067481, 0.04939961, 0.04555103,
-    ];
+    const measuredOnLine = [0.0325, 0.0466375, 0.05067481, 0.04939961, 0.04555103];
     for (let i = 0; i < measuredOnLine.length; i++) {
       expect(firstSteps[i]).toBeCloseTo(measuredOnLine[i], 8);
     }
@@ -494,7 +511,10 @@ describe('问题 1：两条轨道各有自己的角度，W→S 往返严格幂�
     //     真正的差别只在它把 `stateRatio` 的过渡中间值当成了站位。
     const eye = { x: fpc.pose.eye.x, z: fpc.pose.eye.z };
     const fromEye = Math.atan2(CUE.z - eye.z, CUE.x - eye.x);
-    expect(Math.atan2(Math.sin(fromEye - expected), Math.cos(fromEye - expected))).toBeCloseTo(0, 9);
+    expect(Math.atan2(Math.sin(fromEye - expected), Math.cos(fromEye - expected))).toBeCloseTo(
+      0,
+      9,
+    );
 
     // (3) 姿态补间进行到一半时也走同一条路径（投影基准仍是站位，不是当时的眼睛）
     fpc.setLocalState(FpcState.STAND, false, CUE);
@@ -602,9 +622,7 @@ describe('问题 1：两条轨道各有自己的角度，W→S 往返严格幂�
     // ⚠️ 注意：这里在切态**之前**取，故用 `lastCueBall` 兜底（与 `aimAnchor` 同源）
     const r = out(CUE);
     expect(Math.abs(Math.atan2(Math.sin(r.near - t0), Math.cos(r.near - t0)))).toBeLessThan(1e-9);
-    expect(
-      Math.abs(Math.atan2(Math.sin(r.far - t0), Math.cos(r.far - t0))),
-    ).toBeGreaterThan(2.9);
+    expect(Math.abs(Math.atan2(Math.sin(r.far - t0), Math.cos(r.far - t0)))).toBeGreaterThan(2.9);
 
     // 控制点恒在「母球 + 0.38 × aimTrackAngle 方向」，且它相对母球的方位角 = aimTrackAngle
     for (const orbitFrames of [0, 20, 45, 70]) {
@@ -786,7 +804,7 @@ describe('`_followSpd` 增益补间（gain 0.05 → 0.26 / 0.35 s，线性）', 
     for (let n = 1; n <= 21; n++) {
       expect(gains[n - 1]).toBeCloseTo(
         FPC_TUNING.followSpeedFrom +
-          (STEADY - FPC_TUNING.followSpeedFrom) * ((n / 60) / FPC_TUNING.followSpeedSeconds),
+          (STEADY - FPC_TUNING.followSpeedFrom) * (n / 60 / FPC_TUNING.followSpeedSeconds),
         12,
       );
     }
@@ -1097,5 +1115,122 @@ describe('瞄准态侧向转头弹簧（Ze(.4,.25,.5,.001) + `_lookAtSpd` 补间
     const c = run(144);
     expect(b).toBeCloseTo(a, 9);
     expect(c).toBeCloseTo(b, 9);
+  });
+});
+
+// ---------------------------------------------------------------------------
+
+/**
+ * 2026-11 第十三轮：**「球杆跑到屏幕左半侧」= 相机朝向与球杆 yaw 分叉**。
+ *
+ * 主人原话：「持续转动视角时俯身/起身，球杆跑到屏幕左半侧；如果此时起身，
+ * 视角会要求和球杆对齐，我认为这就是为什么视角会微微转动。」
+ *
+ * ## 根因（`tools/_cue_lat_probe.py` 逐帧实测，原版本地镜像 vs 本工程）
+ *
+ * 相机的**真实朝向**是 `lookAtRotation(pose.eye, pose.lookAt)`，不是 `aimBasis()` 的 yaw；
+ * 球杆的 yaw 恒为 `aimYaw`。两者只有在「眼 / 注视点 / 球杆锚点」共线时才一致。
+ * 改前 `aimYaw` 在按下 W 时算一次就冻住，而站位一直在动（过渡期被 A/D 与切轨推动）
+ * ⇒ 眼离开射线 ⇒ 实测错位角：俯身 **+12.9°**、起身 **−42°**（并随时间继续恶化），
+ * 球杆轴在 0.15 m 深度处的屏幕 x 从 **+147 px（右）** 翻到 **−662 px（左）**。
+ *
+ * 原版镜像同一操作全程错位 **0.00°**、屏幕 x 恒为正（右）：因为它的 `_angleH` 是
+ * **每帧**由 `setCtlPoint(bodyPosition)` 重算的，相机头与球杆用的是同一个 `_angleH`
+ * （见 `fpc.ts` 的 `stanceAzimuth()` / `syncTransitionStance()`）。
+ *
+ * ⚠️ **只钉「错位角」是不够的**：第一版实现把过渡期的瞄准角钉在站位上，
+ * 错位角全绿、`lat` 也全对，但**俯身期按住 D 完全转不动**（原版 21.8°/s）。
+ * 所以本 describe 里另有一条专门钉「俯身期必须还在转」。
+ */
+describe('问题：过渡期「相机朝向 == 球杆 yaw」（球杆不许跑到屏幕左半侧）', () => {
+  /** 相机朝向（水平）与 `aimYaw` 的带符号夹角（弧度） */
+  function yawErr(fpc: FirstPersonController): number {
+    const e = fpc.pose.eye;
+    const l = fpc.pose.lookAt;
+    const camYaw = Math.atan2(l.z - e.z, l.x - e.x);
+    const d = fpc.currentAimYaw - camYaw;
+    return Math.atan2(Math.sin(d), Math.cos(d));
+  }
+
+  it('俯身全程（持续按住 D 绕桌）：错位角 ≤ 0.5°，且不随时间增长', () => {
+    const fpc = makeFpc();
+    fpc.orbit(false, true);
+    for (let i = 0; i < 60; i++) fpc.update(1 / 60, CUE); // 先绕起来
+    fpc.setLocalState(FpcState.AIM, false, CUE);
+    let worst = 0;
+    for (let i = 0; i < 100; i++) {
+      fpc.update(1 / 60, CUE);
+      // 前 30 帧注视点弹簧还在从台心飞向母球（原版同款），那段的偏差属正常过渡
+      if (i > 30) worst = Math.max(worst, Math.abs(yawErr(fpc)));
+    }
+    expect(worst).toBeLessThan((0.5 * Math.PI) / 180);
+  });
+
+  it('起身全程（持续按住 D 绕桌）：错位角 ≤ 0.5°（改前会一路涨到 40° 以上）', () => {
+    const fpc = makeFpc();
+    fpc.orbit(false, true);
+    for (let i = 0; i < 60; i++) fpc.update(1 / 60, CUE);
+    fpc.setLocalState(FpcState.AIM, false, CUE);
+    for (let i = 0; i < 120; i++) fpc.update(1 / 60, CUE); // 俯身稳下来
+    fpc.setLocalState(FpcState.STAND, false, CUE);
+    let worst = 0;
+    for (let i = 0; i < 120; i++) {
+      fpc.update(1 / 60, CUE);
+      worst = Math.max(worst, Math.abs(yawErr(fpc)));
+    }
+    expect(worst).toBeLessThan((0.5 * Math.PI) / 180);
+  });
+
+  it('来回 W→S 时错位角始终有界（站位一直在转，不许累积）', () => {
+    const fpc = makeFpc();
+    fpc.orbit(false, true);
+    let worst = 0;
+    for (let cycle = 0; cycle < 3; cycle++) {
+      fpc.setLocalState(FpcState.AIM, false, CUE);
+      for (let i = 0; i < 80; i++) {
+        fpc.update(1 / 60, CUE);
+        if (i > 30) worst = Math.max(worst, Math.abs(yawErr(fpc)));
+      }
+      fpc.setLocalState(FpcState.STAND, false, CUE);
+      for (let i = 0; i < 80; i++) {
+        fpc.update(1 / 60, CUE);
+        worst = Math.max(worst, Math.abs(yawErr(fpc)));
+      }
+    }
+    expect(worst).toBeLessThan((0.5 * Math.PI) / 180);
+  });
+
+  it('俯身期绕桌**必须还在转**（改前「只做 ii」时这里会锁死成 0°/s）', () => {
+    /*
+     * 原版 `ni.update` 的分岔是 `0 === state ? ii(...) : si(...)`：
+     * - 俯身期（AIM）走 `si` ⇒ 站位 = 射线(母球 → 瞄准轨点) ∩ 站立椭圆 ⇒ **站位跟着瞄准转**；
+     * - 起身期（STAND）走 `ii` ⇒ 瞄准跟着站位转。
+     *
+     * 若把俯身期也写成「瞄准跟着站位」，指向会钉在**冻结**的 `trackAngle` 上
+     * ⇒ 这 1.2 s 里 A/D 完全失效。实测（`tools/_xa_lean_rotate.py`，原版镜像）：
+     * 俯身期按住 D 的球杆 yaw 角速度 **+21.8°/s**、相机 +23.2°/s（同步）；
+     * 而「只做 ii」的版本是 **0.0°/s**（`lat/yawErr` 却照样全绿 —— 所以必须单独钉这一条）。
+     */
+    const fpc = makeFpc();
+    fpc.orbit(false, true);
+    for (let i = 0; i < 30; i++) fpc.update(1 / 60, CUE); // 站着先把轨道角速度建起来
+    const yaw0 = fpc.currentAimYaw;
+    fpc.setLocalState(FpcState.AIM, false, CUE); // ← 俯身补间开始（72 帧 ≈ 1.2 s）
+    const FRAMES = 80; // 72 帧补间 + 余量，保证跑完
+    let worst = 0;
+    for (let i = 0; i < FRAMES; i++) {
+      fpc.update(1 / 60, CUE);
+      // 前 30 帧注视点弹簧还在从台心飞向母球（原版同款，实测原版这段约 +1.5°），
+      // 那段的偏差属正常过渡 —— 与本 describe 其它三条护栏同口径。
+      if (i > 30) worst = Math.max(worst, Math.abs(yawErr(fpc)));
+    }
+    expect(fpc.aimTransition).toBeCloseTo(1, 9);
+    const turned = Math.abs(
+      Math.atan2(Math.sin(fpc.currentAimYaw - yaw0), Math.cos(fpc.currentAimYaw - yaw0)),
+    );
+    const rateDegPerSec = (turned * 180) / Math.PI / (FRAMES / 60);
+    expect(rateDegPerSec).toBeGreaterThan(10); // 原版 21.8°/s；锁死时是 0
+    // 而且转的同时必须始终对齐（这才是 `si` 比「钉住」高明的地方）
+    expect(worst).toBeLessThan((0.5 * Math.PI) / 180);
   });
 });

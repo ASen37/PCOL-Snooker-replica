@@ -761,11 +761,7 @@ function clamp(v: number, lo: number, hi: number): number {
  * @param y   局部纵向偏移（米，`+` = 上 / 高杆）
  * @param max 打点上限（米）= `maxTipOffset`；`<= 0` 时返回零
  */
-export function spinOffsetFromLocal(
-  z: number,
-  y: number,
-  max: number,
-): { x: number; y: number } {
+export function spinOffsetFromLocal(z: number, y: number, max: number): { x: number; y: number } {
   if (!(max > 0)) return { x: 0, y: 0 };
   // ⚠️ `-0` 归一：`-z / max` 在 `z === 0` 时得到 `-0`，它会一路传到
   //    `ShotParams` 与 HUD（显示成 "-0.0"）。这里统一成 `0`。
@@ -1378,7 +1374,8 @@ export class FirstPersonController {
       this.resetSideLook(false);
       return;
     }
-    const changed = this.lookTarget.x !== this.lookOrigin.x && this.lookTarget.z !== this.lookOrigin.z;
+    const changed =
+      this.lookTarget.x !== this.lookOrigin.x && this.lookTarget.z !== this.lookOrigin.z;
     this.setLookTarget(this.lookOrigin.x, this.lookOrigin.z);
     // 原版 `lookAtCtl.resetLookAt()` = `lookTo(origin.x, origin.z, !1)`
     // ⇒ **同样**要走 `_followSpd.play(0)`（`s.x.tgt !== t && s.z.tgt !== e` 那个条件，逐字）
@@ -1451,6 +1448,14 @@ export class FirstPersonController {
     this.updateStateTween(frames);
     this.updateSquatTween(frames);
     this.updateOrbit(frames);
+    /*
+     * 🔴 过渡期把「人位 / 瞄准角」重新对齐 —— 原版 `ni.update` 的 `si` / `ii` 分岔
+     * （俯身期站位跟着瞄准转、起身期瞄准跟着站位转，见 `syncTransitionStance`）。
+     *
+     * 必须排在 `updateOrbit()` **之后**：那一帧站位/瞄准角已经转过去了，
+     * 这里才用新值算另一半；否则会晚一帧、在惯性尾巴上留下一个小台阶。
+     */
+    this.syncTransitionStance(cueBall);
     // ⚠️ 顺序与原版 `ai.update()` 一致：补间先推进，再让 `Ze` 用**本帧的新 gain** 走一步
     this.updateLookGainTween(dt);
     this.updateLookSpring(dt);
@@ -2170,7 +2175,10 @@ export class FirstPersonController {
     const n = Math.cos(this.sideLook) * this.lookDist + FPC_TUNING.aimEyeBack;
     const r = Math.sin(this.sideLook) * this.lookDist;
     const ratio = this.aimElevationRatio();
-    const y = ratio > AIM_HEAD.lookAtYKnee ? AIM_HEAD.lookAtYPerElevation * (ratio - AIM_HEAD.lookAtYKnee) : 0;
+    const y =
+      ratio > AIM_HEAD.lookAtYKnee
+        ? AIM_HEAD.lookAtYPerElevation * (ratio - AIM_HEAD.lookAtYKnee)
+        : 0;
     return { x: n * b.forward.x + r * b.side.x, y, z: n * b.forward.z + r * b.side.z };
   }
 
@@ -2402,13 +2410,111 @@ export class FirstPersonController {
    */
   alignAimWithStance(cueBall: CueBallState | null): void {
     if (!cueBall) return;
-    const body = this.standEye();
-    const dx = cueBall.x - body.x;
-    const dz = cueBall.z - body.z;
-    if (dx * dx + dz * dz < 1e-6) return;
-    const yaw = Math.atan2(dz, dx);
+    const yaw = this.stanceAzimuth({ x: cueBall.x, y: cueBall.y, z: cueBall.z });
+    if (yaw === null) return;
     this.aimTrackAngle = yaw;
     this.aimYaw = yaw;
+  }
+
+  /**
+   * 「当前站位 → 目标点」的方位角（`null` = 两点重合，无定义）。
+   *
+   * 这就是原版 `_angleH` 的**全部内容**：
+   * ```js
+   * // `Ci._updateKissProps`（1.pretty.js @3484）
+   * let r = n.x - s.x, a = n.z - s.z;           // n = _worCtlPoint(人位)、s = _worTargetPoint(母球)
+   * this._angleH = Math.atan2(-a, r) + Math.PI;  // ≡ atan2(a, r)（差 2π 的整周）
+   * ```
+   * 而 `_worCtlPoint` 是 `setCtlPoint(t.bodyPosition.x, t.bodyPosition.z)` ——
+   * **每帧由 `Ei.syncPersonCtl` 从人物的 `bodyPosition` 灌进来**。
+   *
+   * ⇒ 原版的瞄准方向**不是**一个「按下 W 时算一次就冻住」的量，
+   *    而是**每帧**由「人站在哪」重新算出来的。相机头（`Ui.setAngles(angleH1, …)`）
+   *    与球杆（`Ei.render` 的 `composedRotation.y`）用的是**同一个** `_angleH`
+   *    ⇒ 两者在数学上**不可能分叉**。这就是原版 `verify_fpc.py` 量到 0.000° 的机制。
+   */
+  private stanceAzimuth(target: Point3): number | null {
+    const body = this.standEye();
+    const dx = target.x - body.x;
+    const dz = target.z - body.z;
+    if (dx * dx + dz * dz < 1e-6) return null;
+    return Math.atan2(dz, dx);
+  }
+
+  /**
+   * 🔴 2026-11 第十三轮修（主人：「持续转动视角时俯身/起身，球杆会跑到屏幕左半侧，
+   * 而且起身时视角会要求和球杆对齐 ⇒ 视角微微转动」）。
+   *
+   * **过渡期每帧把「人位 / 瞄准角」这一对重新对齐**，但**两个阶段的方向相反** ——
+   * 这是原版 `ni.update` 末尾那个三元表达式的逐字对应（`1.pretty.js` @3165）：
+   *
+   * ```js
+   * if (this._ctlPointsDirty) { this._ctlPointsDirty = !1;
+   *   0 === t ? ii(this._tracks[0], this._tracks[1], s, n)     // t = 0 → 起身期
+   *           : si(this._tracks[0], this._tracks[1], s, n) }   // t = 1 → 俯身期
+   * i.x = s.x + n.x * e.renderedRatio, i.z = s.y + n.y * e.renderedRatio
+   * ```
+   *
+   * | 阶段 | 原版 | 谁钉谁 | 我们这里 |
+   * |---|---|---|---|
+   * | **俯身**（state=AIM） | `si` | **站位跟着瞄准转**：`ctlPoint = 射线(母球 → 瞄准轨点) ∩ 站立椭圆` | `trackAngle = originalEiStandAngle(cue, 'near')` |
+   * | **起身**（state=STAND） | `ii` | **瞄准跟着站位转**：`ctlPoint = 站立轨点`，`_angleH = atan2(ctl − 母球)` | `aimYaw = aimTrackAngle = stanceAzimuth(anchor)` |
+   *
+   * ## 为什么必须是这个方向（本轮踩过一次坑，写下来免得再来一次）
+   *
+   * 相机的**朝向**不是 `aimBasis()` 的 yaw，而是 `lookAtRotation(eye, look)`；
+   * 球杆的 yaw 恒为 `aimYaw`。两者一致 ⇔ **眼 / 注视点 / 瞄准射线共线**。
+   *
+   * 第一版实现把**两个阶段都**写成了「瞄准跟着站位」（只做了 `ii`）。当时
+   * `tools/_cue_lat_probe.py` 的 `lat / yawErr` 全部对上原版了 —— 但那是**假通过**：
+   * 俯身期 `trackAngle` 在 AIM 态本来就不推进，把 `aimYaw` 钉到站位上等于把瞄准角**冻住**，
+   * 于是「按住 D 俯身」这 1.2 s 里 A/D 完全失效。实测（`tools/_xa_lean_rotate.py`，
+   * 量球杆世界矩阵 +X 的方位角 = 原版 `_angleH`）：
+   *
+   * | 场景 | 原版镜像 | 第一版（只做 ii） | 本版（si + ii） |
+   * |---|---|---|---|
+   * | 俯身中按住 D | **+21.8°/s**（相机 +23.2°/s，同步） | **0.0°/s ← 锁死** | 见测试护栏 |
+   * | 起身中按住 D | **+40.0°/s**（相机 +39.7°/s） | +44.8°/s ✓ | ✓ |
+   * | 先按住 D 再按 W | **+24.4°/s** | **0.0°/s ← 锁死** | ✓ |
+   *
+   * ⇒ **「对齐」这个不变量两种钉法都满足，光量 `yawErr` 分辨不出来**；必须同时钉住
+   *   「俯身期间按住 D 的角速度」。护栏见 `test/fpcCamera.test.ts` 的「第十三轮」describe。
+   *
+   * ## 为什么 `si` 那一半用 `originalEiStandAngle()`
+   *
+   * 它就是原版 `$e.getLineCrossedPoint` 的逐字复算（过两点直线 ∩ 椭圆，取近交点），
+   * 而且这个工程里**已经靠它做 `alignStanceWithAim()`**（出瞄准时把新朝向投回椭圆）。
+   * 两条路径共用同一个投影 ⇒ 过渡期结束时的 `trackAngle` 与 `alignStanceWithAim`
+   * 将要写入的值**逐位相同**，所以「边绕桌边起身」不会在换态那一刻跳一下。
+   *
+   * ## 为什么用 `aimAnchor()` 而不是活母球
+   *
+   * `aimEye()` / `originalEiStandAngle()` 用的都是 `aimAnchor()`。出杆后锚点被
+   * `holdAimAt()` 冻结、母球已在滚动，若在这里读活母球，视线就会被滚走的球拽着转 ——
+   * 正是上一轮主人报的「出杆后镜头跟着母球跑」。原版同理：`_worTargetPoint` 只在
+   * `reset()` 里 `resetAimPoint(cueBall.position)`。
+   *
+   * ## 为什么只在 `stateRatio < 1` 生效
+   *
+   * 完全俯下（`stateRatio === 1`）时站位换成了「绕母球的 0.38 m 内轨」，
+   * 站位与瞄准角是**两个独立的自由度**（`aimTrackAngle` 由 A/D 直接驱动）；
+   * 站着（`stateRatio === 0`）时站位就是站立椭圆本身，也不该被瞄准角反推。
+   * 只有中间这 1.2 s 里两者必须合成同一条射线。
+   */
+  private syncTransitionStance(cueBall: CueBallState | null): void {
+    if (this.stateRatio >= 1) return;
+    // ---- 俯身期：原版 `si()`（站位跟着瞄准转）----
+    if (this.state === FpcState.AIM) {
+      // ⚠️ 不判 `aimOrbited`：原版 `si` 是**每帧**都算的，不转的时候它的结果与
+      //    `trackAngle` 逐位相同（近交点是幂等的），所以省掉这个判据不改变任何行为。
+      this.trackAngle = this.originalEiStandAngle(cueBall, 'near');
+      return;
+    }
+    // ---- 起身期：原版 `ii()`（瞄准跟着站位转）----
+    const yaw = this.stanceAzimuth(this.aimAnchor(cueBall));
+    if (yaw === null) return;
+    this.aimYaw = yaw;
+    this.aimTrackAngle = yaw;
   }
 
   /**
