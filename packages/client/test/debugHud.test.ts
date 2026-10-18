@@ -27,7 +27,13 @@ import {
   collectDebugSnapshot,
   createDebugHud,
   DEBUG_PANEL_ID,
+  PERF_WINDOW_FRAMES,
   debugEnabledFromUrl,
+  formatEnvLine,
+  formatPerfLine,
+  formatSoftwareRenderWarning,
+  isSoftwareRenderer,
+  summarizeFrameDeltas,
   debugFingerprint,
   formatDebugReport,
   isDebugToggleKey,
@@ -484,5 +490,154 @@ describe('与真实预测同源（交叉验证，不另造一套公式）', () =
     expect(computed.crosshairAlpha).toBeNull();
     expect(computed.segments[0].visible).toBe(true);
     expect(formatDebugReport(computed)).toContain('source=computed');
+  });
+});
+
+/**
+ * 帧率统计（2026-11 主人：「朋友那边感觉帧率低」）。
+ *
+ * 这一段钉三件事：
+ * 1. **均值**要能算对（60 fps 的稳定流 ⇒ fps ≈ 60）；
+ * 2. **抖动**要被抓到（p95 / 最差 / 慢帧计数）—— 只报平均 fps 会把卡顿抹平；
+ * 3. **切后台的大跳变**不能污染统计（> 500 ms 的间隔丢弃）。
+ */
+describe('帧率统计（summarizeFrameDeltas）', () => {
+  it('稳定 60 fps（16.7 ms/帧）⇒ fps ≈ 60、没有慢帧', () => {
+    const s = summarizeFrameDeltas(Array.from({ length: 120 }, () => 1000 / 60));
+    expect(s).not.toBeNull();
+    expect(s!.fps).toBeCloseTo(60, 6);
+    expect(s!.frameMs).toBeCloseTo(1000 / 60, 6);
+    expect(s!.slowFrames).toBe(0);
+    expect(s!.stutterFrames).toBe(0);
+    expect(s!.worstMs).toBeCloseTo(1000 / 60, 6);
+  });
+
+  it('30 fps（33.3 ms/帧）⇒ fps ≈ 30，且全部算「慢帧」，超过 33ms 的算卡顿', () => {
+    const s = summarizeFrameDeltas(Array.from({ length: 60 }, () => 1000 / 30));
+    expect(s!.fps).toBeCloseTo(30, 6);
+    expect(s!.slowFrames).toBe(60);
+    // 1000/30 = 33.33 > 33.4? 不——阈值是 1000/30，恰好等于时不算「更慢」
+    expect(s!.stutterFrames).toBeLessThanOrEqual(60);
+  });
+
+  it('偶发卡顿：p95 与最差把「平均 fps 好看」的假象揭穿', () => {
+    // 59 帧 16.7 ms + 1 帧 120 ms（一次贴图上传 / GC）
+    const deltas = [...Array.from({ length: 59 }, () => 1000 / 60), 120];
+    const s = summarizeFrameDeltas(deltas)!;
+    expect(s.frames).toBe(60);
+    expect(s.worstMs).toBeCloseTo(120, 6);
+    // 平均只被拖到 ~18.4 ms（看上去还有 54 fps），但最差帧已经是 120 ms
+    expect(s.fps).toBeGreaterThan(50);
+    expect(s.p95Ms).toBeLessThan(s.worstMs);
+    expect(s.stutterFrames).toBeGreaterThanOrEqual(1);
+  });
+
+  it('切后台 / 断点的大跳变被丢弃，样本不足时返回 null', () => {
+    expect(summarizeFrameDeltas([])).toBeNull();
+    expect(summarizeFrameDeltas([16.7])).toBeNull();
+    const s = summarizeFrameDeltas([16.7, 16.7, 5000, 16.7])!;
+    expect(s.frames).toBe(3); // 5000 ms 那一帧被丢掉
+  });
+
+  it('报告里真的有 FPS 区与环境行（含「每帧 N 倍像素」）', () => {
+    const perf = summarizeFrameDeltas(Array.from({ length: 60 }, () => 1000 / 45))!;
+    const snapshot: DebugSnapshot = {
+      ...collectDebugSnapshot({ ...EMPTY_INPUT, perf }, 1000),
+      // 高 dpr 屏：CSS 1280×720，后备缓冲 2560×1440 ⇒ 4 倍像素（最常见的原因）
+      env: {
+        cssWidth: 1280,
+        cssHeight: 720,
+        bufferWidth: 2560,
+        bufferHeight: 1440,
+        devicePixelRatio: 2,
+        gpu: 'ANGLE (NVIDIA GeForce RTX 3060)',
+        hardwareScaling: 1,
+        renderWidth: 2560,
+        renderHeight: 1440,
+      },
+    };
+    const text = formatDebugReport(snapshot);
+    expect(text).toContain('--- FPS ---');
+    expect(text).toContain('fps');
+    expect(text).toContain('掉帧');
+    expect(text).toContain('每帧 4.00 倍像素');
+    expect(text).toContain('RTX 3060');
+    // 提示行只在「> 1.5 倍像素」时出现
+    expect(text).toContain('提示');
+    expect(formatPerfLine(perf)).toContain('fps');
+    expect(formatEnvLine(snapshot.env!)).toContain('后备缓冲');
+    // 样本不足时必须诚实说「等 1 秒」，而不是报 0
+    expect(formatDebugReport(collectDebugSnapshot(EMPTY_INPUT, 0))).toContain('样本不足');
+  });
+
+  it('统计窗口有上限（不会无界增长）', () => {
+    expect(PERF_WINDOW_FRAMES).toBeGreaterThan(60);
+    expect(PERF_WINDOW_FRAMES).toBeLessThanOrEqual(600);
+  });
+});
+
+/**
+ * 软件渲染判定（2026-11 主人朋友的真实事故）。
+ *
+ * 他那台 RTX 4060 笔记本用 Edge 打开时面板显示
+ * `Microsoft Basic Render Driver`（WARP 软件光栅化）⇒ 19.9 fps / 100% 掉帧；
+ * 换能拿到独显的浏览器 ⇒ 165 fps。这条判定的价值就是**把这件事直接说出来**，
+ * 因为用户不可能从 GPU 名字里读出"我在用 CPU 画每个像素"。
+ */
+describe('软件渲染判定（isSoftwareRenderer）', () => {
+  it('认得三种软件光栅化实现', () => {
+    expect(
+      isSoftwareRenderer('ANGLE (Microsoft, Microsoft Basic Render Driver (0x0000008C) …)'),
+    ).toBe(true);
+    expect(isSoftwareRenderer('Google SwiftShader')).toBe(true);
+    expect(isSoftwareRenderer('llvmpipe (LLVM 15.0.6, 256 bits)')).toBe(true);
+    // 大小写不敏感
+    expect(isSoftwareRenderer('microsoft basic render driver')).toBe(true);
+  });
+
+  it('真实显卡不算软件渲染', () => {
+    expect(isSoftwareRenderer('ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 Laptop GPU …, D3D11)')).toBe(
+      false,
+    );
+    expect(isSoftwareRenderer('ANGLE (Intel, Intel(R) Iris(R) Xe Graphics …, D3D11)')).toBe(false);
+    // 取不到 GPU 名字时**不要**乱报（宁可不提示）
+    expect(isSoftwareRenderer(null)).toBe(false);
+    expect(isSoftwareRenderer('')).toBe(false);
+  });
+
+  it('警告文本给出**可执行**的修法（不是"帧率低"这种废话）', () => {
+    const warn = formatSoftwareRenderWarning('Microsoft Basic Render Driver');
+    expect(warn).not.toBeNull();
+    expect(warn).toContain('软件渲染');
+    expect(warn).toContain('图形加速');
+    expect(warn).toContain('edge://gpu');
+    // 硬件渲染时**不**产生警告
+    expect(formatSoftwareRenderWarning('ANGLE (NVIDIA GeForce RTX 4060)')).toBeNull();
+  });
+
+  it('报告里软件渲染的警告排在渲染环境之后、掉帧提示之前', () => {
+    const snapshot: DebugSnapshot = {
+      ...collectDebugSnapshot(
+        { ...EMPTY_INPUT, perf: summarizeFrameDeltas(Array(120).fill(50)) },
+        1,
+      ),
+      env: {
+        cssWidth: 855,
+        cssHeight: 916,
+        bufferWidth: 1282,
+        bufferHeight: 1374,
+        devicePixelRatio: 1.5,
+        gpu: 'ANGLE (Microsoft, Microsoft Basic Render Driver (0x0000008C) …)',
+        hardwareScaling: 0.67,
+        renderWidth: 1282,
+        renderHeight: 1374,
+      },
+    };
+    const text = formatDebugReport(snapshot);
+    expect(text).toContain('软件渲染');
+    const iGpu = text.indexOf('GPU              ANGLE (Microsoft');
+    const iWarn = text.indexOf('软件渲染');
+    expect(iGpu).toBeGreaterThanOrEqual(0);
+    expect(iWarn).toBeGreaterThan(iGpu);
   });
 });

@@ -32,6 +32,8 @@ import {
   type PlaceBallHandle,
 } from './view/placeBallView.js';
 import { strokeLeadInSeconds } from './view/stickStroke.js';
+import { createSettingsStore } from './view/settings.js';
+import { createSettingsPanel, type SettingsPanelHandle } from './view/settingsPanel.js';
 import { NetClient } from './net/connection.js';
 import { decodeTrace } from '@pcol/sim-core';
 import type {
@@ -141,6 +143,16 @@ async function main(): Promise<void> {
    *    开关：URL `?debug=1` / `#debug`，或热键 `` ` `` / `F9`。
    */
   let debugHud: DebugHudHandle | null = null;
+  /** ⚙ 设置（O 打开；见 view/settings.ts 与 settingsPanel.ts） */
+  let settingsPanel: SettingsPanelHandle | null = null;
+  /**
+   * 设置仓库。
+   *
+   * ⚠️ 必须在**这个作用域**（场景 `try {}` 之外）：场景装配里要用它订阅并应用设置，
+   * 而下面的 `if (import.meta.env.DEV)` 调试口也要读它 —— 声明在 `try` 里的话
+   * 调试口直接编译不过（TS: Cannot find name 'settings'）。
+   */
+  const settings = createSettingsStore();
   /** 最近一帧的 HUD 状态（调试面板采样时要读；只在采样点用，不是每帧重算） */
   let latestHudState: HudState | null = null;
   try {
@@ -275,6 +287,32 @@ async function main(): Promise<void> {
     };
 
     debugHud = createDebugHud({
+      /*
+       * 渲染环境：**为什么要报这个**——
+       *
+       * 「同一份代码，他的机器卡」最常见的原因是**每帧要着色的像素数**不同：
+       * 高 dpr 屏（笔记本 200% 缩放 / 4K 外接）下 `canvas.width` 可能是 CSS 尺寸的 2×，
+       * 像素数是 **4 倍**。这个数从 DOM 就能读到，不必问 Babylon 要。
+       */
+      envSource: () => {
+        const canvas = document.getElementById('render-canvas');
+        if (!(canvas instanceof HTMLCanvasElement)) return null;
+        // GPU 名称与硬件缩放只能问创建上下文的那个引擎（见 `GView.renderInfo()`）
+        const info = view.renderInfo();
+        return {
+          cssWidth: canvas.clientWidth,
+          cssHeight: canvas.clientHeight,
+          bufferWidth: canvas.width,
+          bufferHeight: canvas.height,
+          devicePixelRatio: window.devicePixelRatio || 1,
+          gpu: info?.renderer ?? null,
+          hardwareScaling: info?.hardwareScaling ?? null,
+          renderWidth: info?.renderWidth ?? null,
+          renderHeight: info?.renderHeight ?? null,
+          fpsCap: view.fpsCap,
+          skippedFrames: view.skippedFrames,
+        };
+      },
       sources: () => {
         const aim = view.aimDebug;
         return {
@@ -291,8 +329,32 @@ async function main(): Promise<void> {
       },
     });
 
+    /*
+     * ---- 第四步：⚙ 设置（`O` 打开；`?settings=1` 直接打开）----
+     *
+     * 职责划分（`docs/21` 有完整说明）：
+     *   `view/settings.ts`      纯逻辑：schema + 校验 + localStorage + 订阅
+     *   `view/settingsPanel.ts` 只画 DOM、把点击变成 `store.set()`
+     *   **这里**               订阅 → 把值**应用**到渲染
+     *
+     * 以后加一项设置：schema 加一条 + 下面 apply 加一个分支，面板自己不用动。
+     */
+    const applySettings = (state: ReturnType<typeof settings.get>): void => {
+      view.setFpsCap(state.fpsCap);
+      view.setRenderScale(state.renderScale);
+    };
+    applySettings(settings.get());
+    settings.subscribe(applySettings);
+    settingsPanel = createSettingsPanel({ store: settings });
+    console.info(
+      `[pcol] 设置：帧率上限 ${settings.get().fpsCap || '不限'} · 渲染倍率 ${settings.get().renderScale || '跟随屏幕'}`,
+    );
+
     // ---- 一杆结束：把判罚结果写到 HUD ----
-    view.setMessage('按 W 蹲下瞄准，滚轮调力度，空格出杆；P 摆母球（Shift+P 摆任意球）', 'info');
+    view.setMessage(
+      '按 W 蹲下瞄准，滚轮调力度，空格出杆；P 摆母球（Shift+P 摆任意球）；O 设置',
+      'info',
+    );
   } catch (err) {
     const detail = err instanceof Error ? (err.stack ?? err.message) : String(err);
     showError('球桌场景加载失败', detail);
@@ -547,6 +609,21 @@ async function main(): Promise<void> {
           };
         },
         /** 母球摆位态的完整快照（预览位置 / 合法性 / 被拒原因） */
+        /** ⚙ 设置面板：读状态 / 开关（探针用） */
+        settings: () => ({
+          stored: settings.get(),
+          fpsCap: view.fpsCap,
+          renderScale: view.renderScale,
+          skipped: view.skippedFrames,
+          open: settingsPanel?.open ?? false,
+          rendered: settingsPanel?.renderedValues() ?? null,
+        }),
+        openSettings: (on?: boolean) => {
+          if (!settingsPanel) return false;
+          if (on === undefined) settingsPanel.toggle();
+          else settingsPanel.setOpen(on);
+          return settingsPanel.open;
+        },
         placeBallState: () => placeBall?.state() ?? null,
         /** D 区与台面几何（探针算目标点用；就是 placeBall.ts 推导出来的那一份） */
         placeBallRegion: () => placeBall?.validRegion ?? null,

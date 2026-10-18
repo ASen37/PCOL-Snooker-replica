@@ -177,6 +177,10 @@ export type DebugSegmentSource =
 /** 一帧的完整量化快照（纯数据；`formatDebugReport()` 的输入） */
 export interface DebugSnapshot {
   readonly timeMs: number;
+  /** 帧率统计（面板自己按「每帧 dt」算；关闭/刚开时可能还没有样本） */
+  readonly perf: DebugFrameStats | null;
+  /** 渲染环境（canvas 尺寸 / 后备缓冲 / dpr；诊断「为什么他那台机器低」用） */
+  readonly env: DebugRenderEnv | null;
   readonly stateText: string;
   readonly phase: number;
   readonly turnText: string;
@@ -219,6 +223,10 @@ export interface DebugSnapshotInput {
   readonly aimSegments: readonly AimSegmentFrame[] | null;
   /** `gview.aimDebug.globalAlpha` */
   readonly crosshairAlpha: number;
+  /** 帧率统计（面板自己攒的样本；`main.ts` 不传就显示「样本不足」） */
+  readonly perf?: DebugFrameStats | null;
+  /** 渲染环境（`main.ts` 从 canvas 读；不传就显示 `—`） */
+  readonly env?: DebugRenderEnv | null;
 }
 
 // ---------------------------------------------------------------- 纯函数
@@ -325,6 +333,8 @@ export function collectDebugSnapshot(input: DebugSnapshotInput, nowMs: number): 
 
   return {
     timeMs: nowMs,
+    perf: input.perf ?? null,
+    env: input.env ?? null,
     stateText: describeState(hud),
     phase: hud?.phase ?? MatchPhase.READY,
     turnText: describeTurn(hud),
@@ -370,6 +380,178 @@ function bool(v: boolean): string {
   return v ? 'true' : 'false';
 }
 
+// ---------------------------------------------------------------- 帧率统计
+
+/**
+ * 一帧的耗时统计（**面板自己按「每帧 dt」算**，不依赖 Babylon 的 `engine.fps`）。
+ *
+ * ## 为什么不用 `engine.getFps()`
+ *
+ * 1. Babylon 的 `fps` 是**500 ms 平滑**后的值 —— 正好会把「偶发卡顿」抹平，
+ *    而「感觉帧率低」在大半情况下就是**单帧抖动**而不是平均值低；
+ * 2. 面板要能独立回答「是不是**渲染**慢」，所以量的是**两次 `frame()` 之间的墙钟间隔**
+ *    （= 一帧的端到端耗时，含 JS + GPU 提交 + 浏览器合成）。
+ */
+export interface DebugFrameStats {
+  /** 统计窗口内的帧数 */
+  readonly frames: number;
+  /** 窗口时长（秒） */
+  readonly seconds: number;
+  /** 平均帧（ms） */
+  readonly frameMs: number;
+  /** 平均 fps（= 1000 / `frameMs`） */
+  readonly fps: number;
+  /** 窗口内**最差**一帧（ms） */
+  readonly worstMs: number;
+  /** 窗口内 p95 帧（ms）—— 比最差值更能代表「常态抖动」 */
+  readonly p95Ms: number;
+  /** 慢于 55 fps（> 18.2 ms）的帧数 */
+  readonly slowFrames: number;
+  /** 长于 2 个 60fps 帧（> 33.4 ms）的帧数 —— 肉眼可见的「卡一下」 */
+  readonly stutterFrames: number;
+}
+
+/** 渲染环境（诊断「为什么他那台机器低」；纯数据，`main.ts` 从 DOM 读） */
+export interface DebugRenderEnv {
+  /** canvas 的 CSS 尺寸 */
+  readonly cssWidth: number;
+  readonly cssHeight: number;
+  /** 后备缓冲（真正要着色的像素数；`canvas.width/height`） */
+  readonly bufferWidth: number;
+  readonly bufferHeight: number;
+  readonly devicePixelRatio: number;
+  /** GPU 名称（WebGL `WEBGL_debug_renderer_info`；取不到就是 null） */
+  readonly gpu?: string | null;
+  /** Babylon 的硬件缩放级别（1 = 满分辨率；2 = 每边减半 ⇒ 像素 1/4） */
+  readonly hardwareScaling?: number | null;
+  /** Babylon 实际渲染分辨率（含硬件缩放的影响） */
+  readonly renderWidth?: number | null;
+  readonly renderHeight?: number | null;
+  /** 设置里的帧率上限（`0` = 不限）；null/缺省 = 没接 */
+  readonly fpsCap?: number | null;
+  /** 因限帧而跳过的累计帧数（诊断用） */
+  readonly skippedFrames?: number | null;
+}
+
+/** 帧率统计窗口的帧数上限（60 fps 下约 4 s） */
+export const PERF_WINDOW_FRAMES = 240;
+
+/** 「慢帧」阈值：55 fps */
+const SLOW_FRAME_MS = 1000 / 55;
+/** 「卡顿」阈值：低于 30 fps 的单帧 */
+const STUTTER_FRAME_MS = 1000 / 30;
+/** 超过这个间隔的 dt 一律丢弃（切标签页 / 断点 / 首帧） */
+const MAX_PLAUSIBLE_FRAME_MS = 500;
+
+/**
+ * 把一串「每帧间隔（ms）」汇总成统计（**纯函数**，可单测）。
+ *
+ * 返回 `null` 表示样本太少（少于 2 帧），这时候报数字只会误导。
+ */
+export function summarizeFrameDeltas(deltas: readonly number[]): DebugFrameStats | null {
+  const samples = deltas.filter((d) => Number.isFinite(d) && d > 0 && d <= MAX_PLAUSIBLE_FRAME_MS);
+  if (samples.length < 2) return null;
+
+  let sum = 0;
+  let worst = 0;
+  let slow = 0;
+  let stutter = 0;
+  for (const d of samples) {
+    sum += d;
+    if (d > worst) worst = d;
+    if (d > SLOW_FRAME_MS) slow += 1;
+    if (d > STUTTER_FRAME_MS) stutter += 1;
+  }
+  const frameMs = sum / samples.length;
+
+  // p95：排序取 95% 分位（样本最多几百个，这点开销可以忽略；只在 10 Hz 采样时算）
+  const sorted = [...samples].sort((a, b) => a - b);
+  const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil(sorted.length * 0.95) - 1));
+  const p95Ms = sorted[idx] ?? frameMs;
+
+  return {
+    frames: samples.length,
+    seconds: sum / 1000,
+    frameMs,
+    fps: frameMs > 0 ? 1000 / frameMs : 0,
+    worstMs: worst,
+    p95Ms,
+    slowFrames: slow,
+    stutterFrames: stutter,
+  };
+}
+
+/**
+ * GPU 是不是**软件渲染**（= 没用到显卡）。
+ *
+ * 2026-11 实测到的真实案例：朋友用 Edge 打开，面板显示
+ * `Microsoft Basic Render Driver`（WARP，软件光栅化）⇒ **19.9 fps / 100% 掉帧**；
+ * 同一台机器换夸克就变成 `NVIDIA RTX 4060` ⇒ **165 fps**。
+ *
+ * 这个判定值钱的地方在于：**用户不可能自己看懂那串 GPU 名字**，
+ * 而"开着硬件加速 / 关着硬件加速"在帧率上差一个数量级。
+ */
+export function isSoftwareRenderer(gpu: string | null | undefined): boolean {
+  if (!gpu) return false;
+  return /swiftshader|basic render driver|llvmpipe|softpipe|microsoft basic|software rasterizer/i.test(
+    gpu,
+  );
+}
+
+/** 软件渲染时给出**可执行**的一句话（不是"帧率低"这种废话） */
+export function formatSoftwareRenderWarning(gpu: string | null | undefined): string | null {
+  if (!isSoftwareRenderer(gpu)) return null;
+  return (
+    '⚠️ 软件渲染       当前 GPU 是「' +
+    (gpu ?? '') +
+    '」= **完全没用到显卡**（软件光栅化，CPU 在画每个像素）。\n' +
+    '                  修法：浏览器设置里打开「使用图形加速/硬件加速」并**重启浏览器**；\n' +
+    '                  Edge 再看 edge://gpu 的 Problems Detected（驱动被拉黑时要更新显卡驱动）。'
+  );
+}
+
+/** 帧率一行（报告与面板共用同一套文字，避免两处口径不一致） */
+export function formatPerfLine(perf: DebugFrameStats): string {
+  return (
+    `fps              ${perf.fps.toFixed(1)}` +
+    `（${perf.frames} 帧 / ${perf.seconds.toFixed(2)} s；` +
+    `平均帧 ${perf.frameMs.toFixed(2)} ms，p95 ${perf.p95Ms.toFixed(2)} ms，最差 ${perf.worstMs.toFixed(2)} ms）`
+  );
+}
+
+/** 渲染环境一行（像素倍数最能解释「同款机器差别巨大」） */
+export function formatEnvLine(env: DebugRenderEnv): string {
+  const pixels = env.cssWidth * env.cssHeight;
+  const bufferPixels = env.bufferWidth * env.bufferHeight;
+  const ratio = pixels > 0 ? bufferPixels / pixels : 1;
+  const lines = [
+    `渲染环境         canvas ${env.cssWidth}×${env.cssHeight} CSS` +
+      ` · 后备缓冲 ${env.bufferWidth}×${env.bufferHeight}` +
+      ` · dpr ${env.devicePixelRatio.toFixed(2)} · **每帧 ${ratio.toFixed(2)} 倍像素**`,
+  ];
+  if (env.renderWidth != null && env.renderHeight != null) {
+    const scaling = env.hardwareScaling ?? 1;
+    /*
+     * Babylon 的 `hardwareScalingLevel` 语义容易读反：**越小 = 分辨率越高**。
+     * `adaptToDeviceRatio` 会把它设成 `1 / dpr`（dpr 1.5 ⇒ 0.67），
+     * 所以这里换算成「每边 ×N」再说一遍，免得看报告的人以为被缩到了 67%。
+     */
+    const perAxis = scaling > 0 ? 1 / scaling : 1;
+    const note =
+      Math.abs(scaling - 1) < 1e-6
+        ? '满分辨率'
+        : perAxis > 1
+          ? `每边 ×${perAxis.toFixed(2)}（按 dpr 超采样）`
+          : `每边缩到 1/${(1 / perAxis).toFixed(2)}（省填充率）`;
+    lines.push(
+      `渲染分辨率       ${env.renderWidth}×${env.renderHeight}` +
+        `（hardwareScaling ${scaling.toFixed(2)} ⇒ ${note}）`,
+    );
+  }
+  if (env.gpu) lines.push(`GPU              ${env.gpu}`);
+  return lines.join('\n');
+}
+
 /**
  * 一帧 → **可整段复制**的报告文本（纯函数）。
  *
@@ -386,6 +568,61 @@ export function formatDebugReport(s: DebugSnapshot): string {
   lines.push('==== PCOL DEBUG SNAPSHOT ====');
   lines.push(`fp               #${debugFingerprint(s)}`);
   lines.push(`t                ${(s.timeMs / 1000).toFixed(3)} s`);
+  /*
+   * 帧率放在**最前面**：主人报「卡」时第一眼要的就是这三个数。
+   * 判据（写给下一次看报告的人）：
+   *   - `fps` 低 + `p95` 贴近 `平均帧`  ⇒ 整条流水线都慢（分辨率 / GPU 太弱 / 填充率）
+   *   - `fps` 还行 + `最差` 很高       ⇒ **偶发卡顿**（GC、着色器编译、贴图上传、物理尖峰）
+   *   - `每帧 N 倍像素` > 1            ⇒ 高 dpr 屏在渲 2×~4× 像素，最常见的原因
+   */
+  lines.push('--- FPS ---');
+  if (s.perf) {
+    lines.push(formatPerfLine(s.perf));
+    const pct = s.perf.frames > 0 ? (s.perf.slowFrames / s.perf.frames) * 100 : 0;
+    lines.push(
+      `掉帧             慢于 55fps：${s.perf.slowFrames} 帧（${pct.toFixed(1)}%）` +
+        ` · 长于 33ms（肉眼卡顿）：${s.perf.stutterFrames} 帧`,
+    );
+  } else {
+    lines.push('fps              —（样本不足：面板刚打开，等 1 秒再看）');
+  }
+  if (s.env && s.env.fpsCap != null) {
+    const cap = s.env.fpsCap;
+    const skipped = s.env.skippedFrames ?? 0;
+    lines.push(
+      cap > 0
+        ? `帧率上限         ${cap}（设置面板 O；到目前为止跳过 ${skipped} 帧）`
+        : `帧率上限         不限（设置面板 O 可限到 60/120/240）`,
+    );
+  }
+  if (s.env) {
+    lines.push(formatEnvLine(s.env));
+    /*
+     * 🔴 软件渲染的警告放在**最前面**：它是「帧率低一个数量级」的唯一决定性原因，
+     * 而用户从 GPU 名字里读不出这件事
+     * （2026-11 实测：Edge 走的是 `Microsoft Basic Render Driver` ⇒ 19.9 fps / 100% 掉帧；
+     *  同一台机器换用能拿到独显的浏览器 ⇒ 165 fps）。
+     */
+    const softwareWarning = formatSoftwareRenderWarning(s.env.gpu);
+    if (softwareWarning) lines.push(softwareWarning);
+    const ratio =
+      s.env.cssWidth * s.env.cssHeight > 0
+        ? (s.env.bufferWidth * s.env.bufferHeight) / (s.env.cssWidth * s.env.cssHeight)
+        : 1;
+    /*
+     * 只在**真的低帧**时才提示：165 Hz 的机器按 2.25 倍像素渲染完全没问题，
+     * 那种情况下弹「先把缩放调回 100%」纯属噪音（2026-11 主人朋友的截图就是如此）。
+     */
+    const fpsLow = s.perf !== null && s.perf.fps < 50;
+    if (ratio > 1.5 && fpsLow) {
+      lines.push(
+        `提示             每帧要画 ${ratio.toFixed(1)} 倍像素，且当前 fps < 50：` +
+          `先把浏览器缩放调回 100% / 换低 dpr 的窗口，再谈其它优化`,
+      );
+    }
+  } else {
+    lines.push('渲染环境         —');
+  }
   lines.push('--- STATE ---');
   lines.push(`STATE            ${s.stateText}`);
   lines.push(
@@ -594,6 +831,13 @@ export interface DebugHudOptions {
   readonly hotkeys?: boolean;
   /** 采样周期毫秒（默认 100 = 10 Hz） */
   readonly sampleIntervalMs?: number;
+  /**
+   * 读渲染环境（canvas 的 CSS 尺寸 / 后备缓冲 / dpr）。
+   *
+   * 由 `main.ts` 提供而不是面板自己去 `document.getElementById`：
+   * 面板要保持「不认识任何渲染实现」（它现在只吃纯数字）。
+   */
+  readonly envSource?: () => DebugRenderEnv | null;
 }
 
 export interface DebugHudHandle {
@@ -650,6 +894,30 @@ export function createDebugHud(options: DebugHudOptions): DebugHudHandle {
   let lastWritten = '';
   let lastText = '';
   let lastSnapshot: DebugSnapshot | null = null;
+
+  /**
+   * 最近若干帧的**间隔**（ms）。这是帧率统计的唯一数据源。
+   *
+   * ⚠️ 必须在 `frame()` 的**节流之前**攒：10 Hz 的采样点只够看「平均值」，
+   *    而「偶尔卡一下」正是单帧抖动 —— 采样点看不到它。
+   */
+  const frameDeltas: number[] = [];
+  /** 上一帧的时刻（`NaN` = 还没量过 / 刚重置） */
+  let lastFrameMs = Number.NaN;
+
+  /** 把这一帧的间隔记进窗口（超过 500 ms 的跳变视为切后台，丢弃并重新起算） */
+  const pushFrameDelta = (nowMs: number): void => {
+    if (Number.isFinite(lastFrameMs)) {
+      const dt = nowMs - lastFrameMs;
+      if (dt > 0 && dt <= 500) {
+        frameDeltas.push(dt);
+        if (frameDeltas.length > PERF_WINDOW_FRAMES) frameDeltas.shift();
+      } else if (dt > 500) {
+        frameDeltas.length = 0; // 切标签页 / 断点 / 长时间挂起：旧样本没意义
+      }
+    }
+    lastFrameMs = nowMs;
+  };
 
   const setStatus = (text: string): void => {
     if (statusEl) statusEl.textContent = text;
@@ -734,6 +1002,9 @@ export function createDebugHud(options: DebugHudOptions): DebugHudHandle {
     if (on) {
       lastSampleMs = Number.NEGATIVE_INFINITY;
       lastWritten = '';
+      // 刚打开时旧样本（含关闭期间的巨大跳变）必须丢掉，否则第一屏 fps 是假的
+      frameDeltas.length = 0;
+      lastFrameMs = Number.NaN;
       mount();
     } else {
       unmount();
@@ -780,10 +1051,21 @@ export function createDebugHud(options: DebugHudOptions): DebugHudHandle {
     frame(nowMs: number): void {
       // 🔴 关闭时**在这里就返回**：不取数、不格式化、不碰 DOM（见文件头 §二）
       if (!enabled || !bodyEl) return;
+
+      // 帧率统计**每帧**都攒（10 Hz 的采样看不到单帧抖动）；其余取数仍按 10 Hz 节流
+      pushFrameDelta(nowMs);
+
       if (nowMs - lastSampleMs < interval) return;
       lastSampleMs = nowMs;
 
-      lastSnapshot = collectDebugSnapshot(sources(), nowMs);
+      lastSnapshot = collectDebugSnapshot(
+        {
+          ...sources(),
+          perf: summarizeFrameDeltas(frameDeltas),
+          env: options.envSource ? options.envSource() : null,
+        },
+        nowMs,
+      );
       lastText = formatDebugReport(lastSnapshot);
       if (lastText === lastWritten) return;
       lastWritten = lastText;

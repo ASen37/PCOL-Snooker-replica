@@ -281,7 +281,6 @@ export const PREDICT_MAX_DISTANCE = 1.6;
 /** 图集边长（原版 `Q.w = Q.h = 512`） */
 export const GUNSIGHT_ATLAS_SIZE = 512;
 
-
 /**
  * 原版 `planebatch` 的 `mask` 裁剪切线（台面矩形，米）。
  *
@@ -343,7 +342,6 @@ export function maskUv(x: number, z: number): { u: number; v: number } {
     v: (z - PLAY_AREA.position.z) / PLAY_AREA.height + 0.5,
   };
 }
-
 
 /**
  * 第 [4] 段扇形张开的魔数（原版 `setSegmentOpen` 里的 `* 2.8`）。
@@ -611,7 +609,15 @@ export function aimSegmentMetrics(radius: number): SegmentMetric[] {
       headLen: headLenOf(radius),
       withEndCap: true,
     },
-    { index: 1, frame: 'gs1', kind: 'plane', width: 2 * radius, spacing: 0, headLen: 0, withEndCap: false },
+    {
+      index: 1,
+      frame: 'gs1',
+      kind: 'plane',
+      width: 2 * radius,
+      spacing: 0,
+      headLen: 0,
+      withEndCap: false,
+    },
     {
       index: 2,
       frame: 'gs2',
@@ -621,7 +627,15 @@ export function aimSegmentMetrics(radius: number): SegmentMetric[] {
       headLen: headLenOf(radius),
       withEndCap: false,
     },
-    { index: 3, frame: 'gs1', kind: 'plane', width: 2 * radius, spacing: 0, headLen: 0, withEndCap: false },
+    {
+      index: 3,
+      frame: 'gs1',
+      kind: 'plane',
+      width: 2 * radius,
+      spacing: 0,
+      headLen: 0,
+      withEndCap: false,
+    },
     {
       index: 4,
       frame: 'gs3',
@@ -1001,7 +1015,25 @@ export function computeAimSegments(
     seg4.dirX = prediction.target.x - prediction.p2.x;
     seg4.dirZ = prediction.target.z - prediction.p2.z;
     seg4.distance = trail - m4.spacing;
-    seg4.open = segmentOpen(seg0.dirX, seg0.dirZ, seg4.dirX, seg4.dirZ);
+    /*
+     * 🔴 张开系数的「母球方向」在退化位形（贴球起手）必须用 **`impactV1`**，
+     *    不能用第 [0] 段的朝向。原版 @1202 就是这么做的：
+     *
+     * ```js
+     * a <= 2*spacing ? ( setSegAlpha(0, 0), l.setOrientation2D(t.impactV1.x, t.impactV1.z) ) : …
+     * // @1206: setSegmentOpen(u, 1 - Dot(seg0.getOrientation2D(), seg4.getOrientation2D()))
+     * ```
+     * 也就是那个方向**只**用来算张开系数，不拿去画线。
+     *
+     * 我们上一版在退化分支里把第 [0] 段的朝向设成了「母球**净行程** p0 → cue」，
+     * 而贴球发力时母球可能定杆/缩杆，净行程指向**斜后方** ⇒
+     * `1 − cos` 冲到 1.32（真实碰撞的切角不可能 >90°，所以上限本来只有 1）
+     * ⇒ 黄色扇形爆炸；力度一变（停 → 跟进）方向翻号 ⇒ **扇形跳变**。
+     * 2026-11 主人实测现象与调试快照（`open=1.321836`、`|p1−p0|=49.5 mm ≤ 2·spacing`）都对上。
+     */
+    const openDirX = degenerateImpact ? prediction.impactV1.x : seg0.dirX;
+    const openDirZ = degenerateImpact ? prediction.impactV1.z : seg0.dirZ;
+    seg4.open = segmentOpen(openDirX, openDirZ, seg4.dirX, seg4.dirZ);
   }
 
   return out;
@@ -1154,7 +1186,18 @@ export function createAimOverlay(scene: BabylonNS.Scene, ballRadius: number): Ai
       // 顶点序与 UV 序都照 `createPlane`：(-h,-h) (+h,-h) (+h,+h) (-h,+h)
       const half = metric.width / 2;
       const positions = new Float32Array([
-        -half, 0, -half, half, 0, -half, half, 0, half, -half, 0, half,
+        -half,
+        0,
+        -half,
+        half,
+        0,
+        -half,
+        half,
+        0,
+        half,
+        -half,
+        0,
+        half,
       ]);
       const normals = new Float32Array([0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0]);
       const uvs = new Float32Array(frameUvs(metric.frame));

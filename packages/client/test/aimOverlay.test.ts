@@ -138,9 +138,7 @@ describe('图集帧表（原版 Q.frames，@18473 逐字）', () => {
 
   it('三角形索引就是原版那两组（6 顶点 2 个四边形 / 8 顶点多一个尾帽）', () => {
     expect(stripIndices(false)).toEqual([0, 1, 3, 0, 3, 2, 2, 3, 5, 2, 5, 4]);
-    expect(stripIndices(true)).toEqual([
-      0, 1, 3, 0, 3, 2, 2, 3, 5, 2, 5, 4, 4, 5, 7, 4, 7, 6,
-    ]);
+    expect(stripIndices(true)).toEqual([0, 1, 3, 0, 3, 2, 2, 3, 5, 2, 5, 4, 4, 5, 7, 4, 7, 6]);
   });
 });
 
@@ -207,7 +205,14 @@ describe('strip 的顶点 z（原版 setSegmentSize + setSegmentDistance）', ()
 
   it('距离过短时中间量夹到 0（原版 `i < 0 && (i = 0)`，如实照抄）', () => {
     const m6 = METRICS[2];
-    expect(stripVertexZ(m6, 0)).toEqual([R, R, R + m6.headLen, R + m6.headLen, R + m6.headLen, R + m6.headLen]);
+    expect(stripVertexZ(m6, 0)).toEqual([
+      R,
+      R,
+      R + m6.headLen,
+      R + m6.headLen,
+      R + m6.headLen,
+      R + m6.headLen,
+    ]);
     const m8 = METRICS[0];
     const z = stripVertexZ(m8, 0);
     // 8 顶点：body = max(0 - 2*headLen, 0) = 0 ⇒ v4 在 spacing+headLen，v6 再往后一个 headLen
@@ -248,7 +253,7 @@ describe('第 [4] 段的「轨迹范围」（原版 setSegmentOpen，@30062）',
 
   it('open = 0（正半球）时完全不张开', () => {
     const halves = stripHalfWidths(METRICS[4], 0.4, 0);
-    for (const h of halves) expect(h).toBeCloseTo(0.5 * R / 2, 12);
+    for (const h of halves) expect(h).toBeCloseTo((0.5 * R) / 2, 12);
   });
 });
 
@@ -576,5 +581,97 @@ describe('准星 alpha 的补间门控（原版 `_onStickRendered`，@157612）'
     expect(firstVisible).toBe(7);
     expect(aimLineRamp(6 * step)).toBe(0);
     expect(aimLineRamp(7 * step)).toBeGreaterThan(0);
+  });
+});
+
+/**
+ * 🔴 贴球发力时「黄色扇形爆炸 + 跳变」的回归护栏（2026-11 主人实测）。
+ *
+ * ## 现象
+ *
+ * 母球与目标球贴近时，目标球后面的黄色轨迹范围会突然变极大，而且随力度/视角改变而跳变。
+ * 调试快照逮到的证据：`open = 1.321836`（对应两段夹角 108.8°）——
+ * 真实球-球碰撞的切角**不可能 > 90°**，所以 `1 − cos` 的上限本来是 1。
+ *
+ * ## 根因（与原版 @1202 对照）
+ *
+ * 原版在 `|p1−p0| ≤ 2·spacing` 的退化分支里：
+ * ```js
+ * setSegAlpha(0, 0), l.setOrientation2D(t.impactV1.x, t.impactV1.z)
+ * ```
+ * —— 第 [0] 段**隐藏**，而它的朝向被设成 **`impactV1`（出杆方向）**，
+ * 那个朝向**只**被第 [4] 段的 `setSegmentOpen` 读去算张开系数。
+ *
+ * 我们上一版把这个朝向改成了「母球**净行程** p0 → cue」，而贴球发力时母球可能定杆/缩杆，
+ * 净行程指向**斜后方** ⇒ `open` 冲到 1.32 ⇒ 扇形爆炸；力度一变（停 → 跟进）方向翻号 ⇒ 跳变。
+ */
+describe('贴球（退化位形）的扇形张开系数', () => {
+  /** 贴死起手：`|p1−p0| = 0`（≤ 2·spacing），但母球被打得往回缩 */
+  const stuck = (): AimPrediction =>
+    prediction({
+      p0: { x: 0, y: R, z: 0 },
+      p1: { x: 0, y: R, z: 0 }, // 退化
+      p2: { x: 0.5, y: R, z: 0 },
+      cue: { x: -0.4, y: R, z: -0.3 }, // ← 定杆/缩杆：母球往**斜后方**走
+      target: { x: 0.9, y: R, z: 0.2 }, // 目标球往前飞
+      impactV1: { x: 1, y: 0, z: 0 }, // 出杆方向（永远朝前）
+      targetVSq: 1,
+    });
+
+  it('open 不许超过 1（净行程指向后方时也不能爆）', () => {
+    const seg4 = computeAimSegments(stuck(), true, METRICS)[4];
+    expect(seg4.visible).toBe(true);
+    expect(seg4.open).toBeGreaterThanOrEqual(0);
+    expect(seg4.open).toBeLessThanOrEqual(1);
+  });
+
+  it('退化时用 impactV1 定方向：open = 1 − cos(出杆方向, 目标球方向)', () => {
+    const p = stuck();
+    const seg4 = computeAimSegments(p, true, METRICS)[4];
+    const tx = p.target.x - p.p2.x;
+    const tz = p.target.z - p.p2.z;
+    const tn = Math.hypot(tx, tz);
+    // impactV1 = (1, 0)，cos = tx / |t|
+    const expected = 1 - tx / tn;
+    expect(seg4.open).toBeCloseTo(expected, 12);
+  });
+
+  it('正碰（目标球与出杆方向同向）⇒ 扇形几乎不张开；薄球 ⇒ 张开接近 1', () => {
+    const full = computeAimSegments(
+      prediction({
+        p1: { x: 0, y: R, z: 0 },
+        p2: { x: 0.05, y: R, z: 0 },
+        cue: { x: -0.2, y: R, z: 0 },
+        target: { x: 1.2, y: R, z: 0 },
+        impactV1: { x: 1, y: 0, z: 0 },
+      }),
+      true,
+      METRICS,
+    )[4];
+    expect(full.open).toBeLessThan(0.05);
+
+    const thin = computeAimSegments(
+      prediction({
+        p1: { x: 0, y: R, z: 0 },
+        p2: { x: 0.05, y: R, z: 0 },
+        cue: { x: -0.2, y: R, z: 0 },
+        target: { x: 0.1, y: R, z: 1.2 }, // 几乎垂直飞出去（极薄球）
+        impactV1: { x: 1, y: 0, z: 0 },
+      }),
+      true,
+      METRICS,
+    )[4];
+    expect(thin.open).toBeGreaterThan(0.9);
+  });
+
+  it('非退化时仍用 p1−p0 的方向（与原版正常分支一致）', () => {
+    const p = prediction(); // |p1−p0| = 1 > 2·spacing
+    const segs = computeAimSegments(p, true, METRICS);
+    const seg0 = segs[0];
+    const seg4 = segs[4];
+    const dot =
+      (seg0.dirX * seg4.dirX + seg0.dirZ * seg4.dirZ) /
+      (Math.hypot(seg0.dirX, seg0.dirZ) * Math.hypot(seg4.dirX, seg4.dirZ));
+    expect(seg4.open).toBeCloseTo(1 - dot, 12);
   });
 });

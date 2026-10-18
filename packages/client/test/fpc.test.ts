@@ -450,7 +450,8 @@ describe('出杆后注视点跟随母球（方案 A：原版 follow(cueBall)）'
   });
 });
 
-describe('拖动转视角 = 平移「注视点」（原版 lookAtCtl.moveLookAt）', () => {  it('横向拖 100 px → 注视点沿「侧向」平移 0.25 m（1 px = 0.0025 m）', () => {
+describe('拖动转视角 = 平移「注视点」（原版 lookAtCtl.moveLookAt）', () => {
+  it('横向拖 100 px → 注视点沿「侧向」平移 0.25 m（1 px = 0.0025 m）', () => {
     const fpc = makeFpc();
     const before = { ...fpc.lookTargetPoint };
     // ⚠️ 方位角要在**拖动前**取：注视点一动，「人 → 注视点」的方向也跟着变
@@ -578,7 +579,8 @@ describe('aimBasis()：相机与球杆共用的朝向基（原版 Ei.render == U
     fpc.setElevation(0.03503);
     fpc.update(0, CUE);
     const b = fpc.aimBasis();
-    const locX = FPC_TUNING.aimEyeBack + AIM_HEAD.locXPerElevation * (0.03503 / AIM_HEAD.elevationToLocRatio);
+    const locX =
+      FPC_TUNING.aimEyeBack + AIM_HEAD.locXPerElevation * (0.03503 / AIM_HEAD.elevationToLocRatio);
     const d = {
       x: b.forward.x * locX + b.up.x * 0.12,
       y: b.forward.y * locX + b.up.y * 0.12,
@@ -757,5 +759,51 @@ describe('塞位图②：HUD 圆点与画面杆头同源同向（`view/hud.ts` �
       expect(now.top - base.top).toBeLessThan(0);
       expect(Math.sign(base.top - now.top)).toBe(Math.sign(tipUp));
     }
+  });
+});
+
+/**
+ * 🔴 「一俯身抬杆就是 45°」的回归护栏（2026-11 主人实测）。
+ *
+ * 原版 `activate()`（`1.pretty.js` @3864）在**每次轮到某人、控制组激活**时复位：
+ * ```js
+ * … this._stickCtl.setAngleV(0), this._headCtl.resetAimPoint(t), this.strokePower = .5, …
+ * ```
+ * 本工程的 `elevation` 只有 `Alt+滚轮` 一个入口、**从不复位** ⇒ 上一杆为库边球把杆抬到
+ * 45°（`elevationMax = 0.25π`）之后，每一杆一俯身都还是 45°，得自己拧回来。
+ */
+describe('resetAimInputs：回合开始时复位一次性瞄准输入（原版 activate()）', () => {
+  it('仰角归零、力度回 50%', () => {
+    const fpc = makeFpc();
+    fpc.setElevation(0.25 * Math.PI); // 拧到最大（就是主人看到的 45°）
+    fpc.setPower(0.92);
+    expect(fpc.currentElevation).toBeCloseTo(0.25 * Math.PI, 9);
+    expect(fpc.currentPower).toBeCloseTo(0.92, 9);
+
+    fpc.resetAimInputs();
+    expect(fpc.currentElevation).toBe(0);
+    expect(fpc.currentPower).toBeCloseTo(0.5, 9);
+  });
+
+  it('只复位仰角/力度：瞄准角、塞、俯身状态都不动', () => {
+    const fpc = makeFpc();
+    fpc.update(0, CUE);
+    fpc.setLocalState(FpcState.AIM, false, CUE);
+    for (let i = 0; i < 90; i++) fpc.update(1 / 60, CUE);
+    const yaw0 = fpc.currentAimYaw;
+    const ratio0 = fpc.aimTransition;
+    fpc.setSpinNormalized(0.4, -0.3);
+    fpc.setElevation(0.4);
+    fpc.setPower(0.8);
+
+    fpc.resetAimInputs();
+
+    expect(fpc.currentAimYaw).toBeCloseTo(yaw0, 12);
+    expect(fpc.aimTransition).toBeCloseTo(ratio0, 12);
+    expect(fpc.currentElevation).toBe(0);
+    // 塞保持不动（原版 activate() 也不清塞）
+    const params = fpc.shotParams();
+    expect(params.sideSpin).toBeCloseTo(0.4, 9);
+    expect(params.verticalSpin).toBeCloseTo(-0.3, 9);
   });
 });

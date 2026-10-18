@@ -1417,6 +1417,37 @@ export class FirstPersonController {
   }
 
   /**
+   * 复位「一次性」的瞄准输入：**仰角归零 + 力度回 50%**。
+   *
+   * ## 原版依据（`1.pretty.js` @3864 `activate()`）
+   *
+   * ```js
+   * activate() {
+   *   super.activate();
+   *   const t = this._simulator.getCueBallPosition();
+   *   return this._horizonCtl.resetInnerCenter(t.x, t.z), this._stickCtl.resetAimPoint(t),
+   *     this._stickCtl.clearTip(!1), this._stickCtl.setAngleV(0),      // ← 仰角归零
+   *     this._headCtl.resetAimPoint(t), this.strokePower = .5, …       // ← 力度回 50%
+   * }
+   * ```
+   *
+   * 即**每次轮到某人、控制组被激活**时，仰角与力度都回到初值。
+   *
+   * ## 本工程为什么必须有这一步（2026-11 主人实测）
+   *
+   * 我们的 `elevation` 只有 `Alt+滚轮` 一个入口、**从来不复位** ⇒
+   * 上一杆为了打库边球把杆抬到 45°（正好是 `elevationMax = 0.25π`），
+   * 之后每一杆一俯身就还是 45°，得自己再拧回来。
+   *
+   * ⚠️ 只复位**输入**（仰角 / 力度）：出杆方向、塞、瞄准角都不动 ——
+   *    原版同一处也只复位这两项。
+   */
+  resetAimInputs(): void {
+    this.elevation = 0;
+    this.power = FPC_TUNING.defaultPower;
+  }
+
+  /**
    * 直接设置塞杆（归一化 −1..1，与 `ShotParams` 同向：`side` 正 = 右塞、`vertical` 正 = 高杆）。
    *
    * 符号换算见 `normalizedSpin()` 的推导（`side` 与局部 `+Z` 反号）。

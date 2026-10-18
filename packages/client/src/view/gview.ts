@@ -51,6 +51,7 @@ import {
 } from './aimOverlay.js';
 import { createBalls, type BallMeshSet } from './balls.js';
 import { createRespotIcons, type RespotIcons } from './respotIcons.js';
+import { createFrameLimiter, wallClockDt } from './frameLimiter.js';
 import { createBallShadows, type BallShadowSet } from './ballShadows.js';
 import {
   FirstPersonController,
@@ -232,6 +233,91 @@ export class GView {
   setAutoPlaceInHand(handler: (() => void) | null): void {
     this.onAutoPlaceInHand = handler;
   }
+  /**
+   * 设置面板 → 帧率上限（`0` = 不限）。运行时立即生效。
+   *
+   * 顺便把「跳帧率」记进诊断快照（见 `renderInfo()` 的说明）：
+   * 上限设得比显示器低很多时，跳过的帧会占大头，这是**预期**行为。
+   */
+  setFpsCap(cap: number): void {
+    this.frameLimiter.setCap(cap);
+  }
+
+  /** 当前帧率上限（`0` = 不限；探针与面板用） */
+  get fpsCap(): number {
+    return this.frameLimiter.cap;
+  }
+
+  /** 因为限帧而跳过的帧数（诊断用） */
+  get skippedFrames(): number {
+    return this.frameLimiter.skipped;
+  }
+
+  /**
+   * 设置面板 → 渲染倍率（**每边像素倍数**；`0` = 跟随屏幕 dpr）。
+   *
+   * 换算成 Babylon 的 `hardwareScalingLevel`（它的语义是**越小分辨率越高**）：
+   * ```
+   * 跟随屏幕 ⇒ 1 / min(dpr, 2)      // 与构造时 `adaptToDeviceRatio` 完全一致
+   * 指定倍数 ⇒ 1 / 倍数
+   * ```
+   * 真正的写入在渲染循环里每次纠偏（见 `applyRenderScale`）。
+   */
+  setRenderScale(scale: number): void {
+    const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+    const perAxis = Number.isFinite(scale) && scale > 0 ? scale : Math.min(dpr, 2);
+    this.renderScaleLevel = 1 / Math.max(0.1, perAxis);
+    this.applyRenderScale();
+  }
+
+  /** 当前目标渲染倍率（每边像素倍数；探针用） */
+  get renderScale(): number {
+    return Number.isFinite(this.renderScaleLevel) ? 1 / this.renderScaleLevel : 1;
+  }
+
+  /** 把目标缩放级别写进引擎（变了才写；`NaN` = 不干预，保持 Babylon 自己算的） */
+  private applyRenderScale(): void {
+    const engine = this.engine;
+    if (!engine || !Number.isFinite(this.renderScaleLevel)) return;
+    const current = engine.getHardwareScalingLevel();
+    if (Math.abs(current - this.renderScaleLevel) < 1e-6) return;
+    engine.setHardwareScalingLevel(this.renderScaleLevel);
+  }
+
+  /**
+   * 渲染环境（**诊断「为什么他那台机器卡」用**）：GPU 名称、WebGL 版本、
+   * 硬件缩放级别与实际渲染分辨率。
+   *
+   * 为什么不放 `main.ts` 自己问：引擎是 `GView` 私有的，而 `getGlInfo()` 必须由
+   * **创建上下文的那个 engine** 回答（另开一个 WebGL 上下文去查 GPU 名称既浪费
+   * 又可能影响性能）。
+   *
+   * 上下文丢失（`webglcontextlost`）时返回 `null`，不让面板跟着崩。
+   */
+  renderInfo(): {
+    vendor: string;
+    renderer: string;
+    version: string;
+    hardwareScaling: number;
+    renderWidth: number;
+    renderHeight: number;
+  } | null {
+    const engine = this.engine;
+    if (!engine) return null;
+    try {
+      const info = engine.getGlInfo();
+      return {
+        vendor: info.vendor,
+        renderer: info.renderer,
+        version: info.version,
+        hardwareScaling: engine.getHardwareScalingLevel(),
+        renderWidth: engine.getRenderWidth(),
+        renderHeight: engine.getRenderHeight(),
+      };
+    } catch {
+      return null;
+    }
+  }
   /** 当前相机模式 */
   private camMode: CameraModeValue = CameraMode.FPC;
 
@@ -245,6 +331,34 @@ export class GView {
 
   /** 关键帧播放器（只在联机模式用；单机时永远空闲） */
   private readonly player = new TracePlayer();
+
+  /**
+   * 帧率上限（`0` = 不限）。见 `view/frameLimiter.ts` 与设置面板的「帧率上限」。
+   *
+   * 为什么放在 `GView`：渲染循环在这里（`engine.runRenderLoop`），
+   * 限帧必须在**渲染之前**做决定，否则这一帧的 GPU 成本已经付出去了。
+   */
+  private readonly frameLimiter = createFrameLimiter(0);
+
+  /**
+   * 目标「硬件缩放级别」（Babylon 的语义：**越小 = 分辨率越高**；`NaN` = 不干预）。
+   *
+   * 设置面板的「渲染倍率」会被换算成这个值（`1 / 每边倍数`）。
+   * 为什么每帧纠偏一次：用户可能在两块屏之间拖窗口导致 dpr 变化，
+   * 而 Babylon 的 `resize()` 只按**当前**的 `_hardwareScalingLevel` 除，
+   * 不会替我们重新算 `1/dpr`。一次 `get` + 一次比较的成本可以忽略。
+   */
+  private renderScaleLevel = Number.NaN;
+
+  /** 上一个**真正渲染**的帧的墙钟时刻（毫秒；`0` = 还没跑过）。用来自己算 dt，见渲染循环 */
+  private lastRenderMs = 0;
+  /**
+   * 上一次看到的「轮到谁」（`match.playerIndex`）。`-1` = 还没记录。
+   *
+   * 用途：回合**变化**的那一刻复位一次性瞄准输入（仰角 / 力度），对齐原版 `activate()`。
+   * 见 `FirstPersonController.resetAimInputs()` 的注释。
+   */
+  private lastTurnIndex = -1;
   /** 播放期间到达的 `GAME_STATE`：**等播完再应用**（否则球会先跳一下） */
   private pendingGameState: GameStatePayload | null = null;
   /** 本杆的判罚（播完才提示，避免与画面对不上） */
@@ -505,9 +619,32 @@ export class GView {
 
       // ---- 10. 渲染循环 ----
       this.engine.runRenderLoop(() => {
+        /*
+         * ---- 帧率上限（设置面板里可改）----
+         *
+         * 跳过时**整帧都不做**（tick + render 都省），因为代价本来就在渲染这一侧；
+         * 动力学按 `dt` 归一，所以降到 60/120 不会改变物理结果，只是时刻采样更粗。
+         */
+        const nowMs = performance.now();
+        if (!this.frameLimiter.shouldRender(nowMs)) return;
+        this.applyRenderScale();
+        /*
+         * 🔴 dt **必须自己按墙钟算**，不能用 `engine.getDeltaTime()`。
+         *
+         * Babylon 的 `_renderLoop` 每个 rAF 都会 `beginFrame()/endFrame()`，
+         * 所以 `getDeltaTime()` 是「上一个 rAF → 这一个」的间隔；我们一旦跳帧，
+         * 它仍然是 16.7 ms，而真实过去的是 66.7 ms（cap=15）⇒ **游戏慢放 4 倍**。
+         * 2026-11 实测：cap=15 时俯身 72 帧本该 1198 ms，实际 **4684 ms**。
+         *
+         * 自己算就没这个问题：跳过的是「整帧」（逻辑 + 渲染），
+         * 下一个真正跑的帧拿到的是**跨越若干 rAF 的总时长**。
+         * `0.1 s` 上限只为挡住「切标签页回来」那种巨大跳变（与既有防大跳同口径）。
+         */
+        const dt = wallClockDt(this.lastRenderMs, nowMs);
+        this.lastRenderMs = nowMs;
         // ⚠️ 顺序有讲究（对照原版 `ts._defaultUpdateHandler`）：
         //   物理推进 → 球位同步 → 相机 → 瞄准线 → 阴影 → 渲染
-        this.tick(this.engine ? this.engine.getDeltaTime() / 1000 : 1 / 60);
+        this.tick(dt);
 
         // 阴影每帧跟随球（球的位置由物理更新，任何时刻都可能变），
         // 对应原版渲染循环里的 `syncBalls` 那一段（`1.chunk.js` ≈37628）：
@@ -704,6 +841,23 @@ export class GView {
       match.tickStandTimer(dt);
     } else {
       match.update(dt);
+    }
+
+    /*
+     * ---- 回合变化 ⇒ 复位一次性瞄准输入（原版 `activate()` @3864）----
+     *
+     * 原版每次「轮到某人、控制组激活」时都 `setAngleV(0)` + `strokePower = .5`。
+     * 我们原来只改不复位 ⇒ 上一杆为库边球抬到 45° 的仰角会一直黏着
+     * （2026-11 主人实测：「我一俯身就是这个角度」，还得自己拧回来）。
+     *
+     * ⚠️ 只在**回合真的换了**、且**轮到我**时做：不能每帧做（会抹掉玩家刚拧好的力度）。
+     */
+    {
+      const turn = this.match?.playerIndex ?? -1;
+      if (turn !== this.lastTurnIndex) {
+        this.lastTurnIndex = turn;
+        if (this.match?.isMyTurn) this.fpc?.resetAimInputs();
+      }
     }
 
     /*
