@@ -1009,7 +1009,21 @@ export class GView {
         aimYaw: fpc.currentAimYaw,
         elevation: fpc.currentElevation,
         stateRatio: fpc.aimTransition,
-        leadingSpace: stroking ? this.stick.leadingSpace : STROKE_ANIM.restLead,
+        /*
+         * 🔴 2026-11（主人报「出杆后球杆明显回缩一下」）：**不要再按 stroking 门控**。
+         *
+         * 原来这里写的是 stroking ? this.stick.leadingSpace : STROKE_ANIM.restLead：
+         * 杆的动画一结束（stroking 由 true 变 false），渲染立刻改吃**静止位** −0.015，
+         * 于是杆从随挥位（+0.15）**一帧弹回 159 mm**（实测网格 x：−0.9272 → −1.0861）。
+         * 而同一帧 TipMotion 里的 leadingSpace 其实是**正确的 0.15**（轨迹：
+         * −0.015 → 回拉 −0.225 → 送杆 0 → 随挥 +0.15 并保持）⇒ 动画模型没错，是这里喂错了值。
+         *
+         * 原版随挥结束杆就停在那儿，不会回缩，所以直接吃模型值：
+         * 静止时它本来就是 
+estLead，出杆后它是随挥终点，只有 
+esetStroke() 才拉回静止位。
+         */
+        leadingSpace: this.stick.leadingSpace,
         /*
          * ---- 🔴 2026-11 解冻项：这两项接线**恢复** ----
          *
@@ -1250,7 +1264,8 @@ export class GView {
     // ---- 启动球杆的出杆动画，并拿到「物理延迟」----
     const ballRadius = getParams().ball.radius;
     const tipRadius = STICK_SPECS.stickAlpha.tipRadius;
-    const basis = fpc.aimBasis();
+    // 出杆几何必须用**精确**基向量（imBasis() 是给相机/准星的平滑值，见 fpc.ts）
+    const basis = fpc.aimBasisExact();
     const delay =
       this.stick?.beginStroke(
         {

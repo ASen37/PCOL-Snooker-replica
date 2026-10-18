@@ -108,11 +108,42 @@ export const BABYLON: BabylonRoot = requireGlobalBabylon();
  *   `tools/smoke_render.py` 做像素判定）。**这是为调试付的小代价**，
  *   M5 性能打磨时可以按环境关掉。
  */
+/**
+ * 渲染级的 A/B 开关（**只用于排查**，默认保持既有行为）。
+ *
+ * | URL 参数 | 效果 | 为什么要它 |
+ * | --- | --- | --- |
+ * | `?msaa=0` | 关掉 `antialias`（MSAA） | MSAA + `preserveDrawingBuffer` 在部分 Intel/Chromium 组合上会出现画面残留 |
+ * | `?pb=0` | 关掉 `preserveDrawingBuffer` | 它要求浏览器每帧保留并拷贝绘制缓冲；**是"残留/迟滞"类现象的常见嫌疑**，且本来就是为截图付的代价 |
+ *
+ * 2026-11 主人报「母球运动/拧俯仰角时像有残影」。已排除：丢帧（四种场景 avg 16.66 ms、**0 帧 > 33 ms**）、
+ * 双渲染（全库只有一处 `scene.render()`）、覆盖层落后一帧（`tick()` 里 `fpc.update → tickAim → applyFpcPose`
+ * → `stick.render` → `scene.render`，同一帧数据）。
+ * 剩下只能靠 A/B 判定的就是这两个开关 —— 它们是唯一"每个像素都要过一遍"的额外代价。
+ */
+function flag(name: string): boolean | null {
+  if (typeof location === 'undefined') return null;
+  const m = new RegExp(`[?&]${name}=([01])`).exec(location.search);
+  return m ? m[1] === '1' : null;
+}
+
 export function createEngine(canvas: HTMLCanvasElement): BabylonNamespace.Engine {
+  /*
+   * `antialias = true`：台球桌有大量细长库边与球体轮廓，不开抗锯齿会很难看。
+   * `preserveDrawingBuffer = true`：让画布内容可被稳定截图捕获（供 `tools/smoke_render.py` 做像素判定）。
+   *   两者都可以用 `?msaa=0` / `?pb=0` 单独关掉做 A/B（见上面的说明）。
+   */
+  const antialias = flag('msaa') !== false;
+  const preserveDrawingBuffer = flag('pb') !== false;
+  if (!antialias || !preserveDrawingBuffer) {
+    console.info(
+      `[pcol] 渲染 A/B：antialias=${antialias} preserveDrawingBuffer=${preserveDrawingBuffer}（URL 显式指定）`,
+    );
+  }
   return new BABYLON.Engine(
     canvas,
-    true,
-    { limitDeviceRatio: 2, preserveDrawingBuffer: true },
+    antialias,
+    { limitDeviceRatio: 2, preserveDrawingBuffer },
     true,
   );
 }

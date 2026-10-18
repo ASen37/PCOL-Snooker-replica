@@ -554,6 +554,10 @@ export class LocalMatch {
     // ⚠️ 防大跳：切标签页回来时 dt 可能是好几秒，
     //    虽然 World 内部有 maxSteps 兜着，这里再夹一道，避免「一帧追十几秒」
     const clamped = Math.min(Math.max(dt, 0), 0.25);
+    /*
+     * 插值的「上一物理步位置」必须在 `step()` **之前**抓：`step()` 可能跑 0/1/2 步，
+     * 而我们要的就是「上一帧物理状态」与「当前物理状态」之间的插值。
+     */
     this.world.step(clamped);
     this.syncBalls();
 
@@ -726,6 +730,13 @@ export class LocalMatch {
    */
   syncBalls(): void {
     const balls = this.world.balls;
+    /*
+     * 球位直接取**物理位置**（与物理同源，见文件头）。
+     *
+     * ⚠️ 2026-11 主人报的「运动不连续」**不是这里的问题**，而是物理步进与帧率不同步
+     *    （0 步帧/2 步帧的节拍）。修在 `World.step()` 的帧锁步里，见那里的长注释；
+     *    高刷屏要再丝滑需要**帧间插值**，`World.stepRemainder` 就是为它留的入口。
+     */
     for (let i = 0; i < balls.length; i++) {
       const ball = balls[i];
       const actor = this._actors[i];

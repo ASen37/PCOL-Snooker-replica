@@ -88,12 +88,7 @@
  * 线上原版实测：`isVisible` 在 1750 ms 还是 true（杆已经立起来），
  * 到 2145 ms 变成 false。
  */
-import {
-  CUSHION_BOUNDS,
-  CUSHION_Y,
-  getParams,
-  STICK_SPECS,
-} from '@pcol/sim-core';
+import { CUSHION_BOUNDS, CUSHION_Y, getParams, STICK_SPECS } from '@pcol/sim-core';
 import { MANIFEST, STICK_SCENE_URL, textureUrl } from '../assets/manifest.js';
 import { BABYLON, color3, vec3, type BabylonNS } from '../engine/babylon.js';
 import { PcolDyIBLMaterial, type PcolLightProbeManager } from '../engine/index.js';
@@ -371,6 +366,52 @@ export async function loadStick(
    */
   let lockedCue: Vec3Like | null = null;
   const tipMotion = new TipMotion();
+
+  /*
+   * ---- 受限俯仰的**单调/限速**过滤器（2026-11 主人报「贴库时拧滚轮，视野直接跳变、还会反向」）----
+   *
+   * 实测（贴库位形：母球 (1.700319, 0.149738)、yaw 3.277665）：
+   *
+   * | 输入 `elevation` | 解出的 `poseElevation` |
+   * | --- | --- |
+   * | 0.5200 | 0.4566 |
+   * | 0.5400 | 0.5750 |
+   *
+   * 输入只动 **1.15°**，受限俯仰却动了 **6.8°**，而且先低于输入、后高于输入 ⇒
+   * `solveStickConstraint` 在贴库让位时的解**不连续、非单调**（几何分支翻转）。
+   * 相机与球杆都吃这个值 ⇒ 观感就是「一滚就跳一下」，甚至**反向**。
+   *
+   * 这里不改几何求解（`stickStroke.ts` 里那套是经过大量实测的），只加一道**表现层**护栏：
+   * 1. **单调**：玩家在加仰角时输出不许变小（减仰角时不许变大）—— 消掉「反向」；
+   * 2. **限速**：每帧变化不超过 `MAX_CONSTRAINED_PITCH_STEP` —— 消掉「跳一下」；
+   * 3. 输入不再变化时，输出按同一限速**慢慢回到**真实解。
+   *
+   * ⚠️ 只影响「杆的摆姿 + 相机俯仰」；`ShotParams.aimPitch` 仍是玩家原值，
+   *    物理、命中、回放完全不受影响。
+   */
+  const MAX_CONSTRAINED_PITCH_STEP = 0.045; // rad/帧 ≈ 2.6°：6.8° 的跳变会被摊到 3 帧
+  let lastInputElevation = Number.NaN;
+  let lastConstrainedElevation = Number.NaN;
+
+  /** 见上面注释的三条护栏；返回要喂给 `smoother` 的俯仰 */
+  function sanitizeConstrainedElevation(inputElevation: number, solvedElevation: number): number {
+    if (!Number.isFinite(lastConstrainedElevation) || !Number.isFinite(lastInputElevation)) {
+      lastInputElevation = inputElevation;
+      lastConstrainedElevation = solvedElevation;
+      return solvedElevation;
+    }
+    const inputDir = Math.sign(inputElevation - lastInputElevation);
+    let out = solvedElevation;
+    if (inputDir > 0 && out < lastConstrainedElevation) out = lastConstrainedElevation;
+    if (inputDir < 0 && out > lastConstrainedElevation) out = lastConstrainedElevation;
+    const delta = out - lastConstrainedElevation;
+    if (Math.abs(delta) > MAX_CONSTRAINED_PITCH_STEP) {
+      out = lastConstrainedElevation + Math.sign(delta) * MAX_CONSTRAINED_PITCH_STEP;
+    }
+    lastInputElevation = inputElevation;
+    lastConstrainedElevation = out;
+    return out;
+  }
   const standHeight = options.standHeight ?? STROKE_ANIM.standHeight;
   const ballRadius = getParams().ball.radius;
   const tipRadius = STICK_SPECS.stickAlpha.tipRadius;
@@ -460,7 +501,8 @@ export async function loadStick(
       // ---- 自适应平滑（位置 + 朝向一起平滑；见 `PoseSmoother` 的注释）----
       smoother.update(
         solved.poseYaw,
-        solved.poseElevation,
+        // 受限俯仰先过单调/限速护栏（见 `sanitizeConstrainedElevation` 的注释）
+        sanitizeConstrainedElevation(pose.elevation, solved.poseElevation),
         solved.support.y,
         solved.corrected,
         solved.tip,
@@ -485,9 +527,13 @@ export async function loadStick(
       const tip = constraintEnabled
         ? { x: smoother.tipX, y: smoother.tipY, z: smoother.tipZ }
         : base;
-      const dirX = constraintEnabled ? smoother.aimX : Math.cos(pose.elevation) * Math.cos(pose.aimYaw);
+      const dirX = constraintEnabled
+        ? smoother.aimX
+        : Math.cos(pose.elevation) * Math.cos(pose.aimYaw);
       const dirY = constraintEnabled ? smoother.aimY : -Math.sin(pose.elevation);
-      const dirZ = constraintEnabled ? smoother.aimZ : Math.cos(pose.elevation) * Math.sin(pose.aimYaw);
+      const dirZ = constraintEnabled
+        ? smoother.aimZ
+        : Math.cos(pose.elevation) * Math.sin(pose.aimYaw);
 
       // ---- state1（瞄准态）的目标位姿 ----
       /*

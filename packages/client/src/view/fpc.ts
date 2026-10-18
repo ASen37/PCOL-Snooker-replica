@@ -504,6 +504,9 @@ export const FPC_TUNING = {
   powerWheelStep: 5e-4,
   /** Alt+滚轮调仰角的步长：`moveStickAngleV(2e-4 * -deltaY)` */
   elevationWheelStep: 2e-4,
+
+  /** 相机仰角的视觉平滑时间常数（秒）：0.04 ≈ 60fps 下 2~3 帧收敛 */
+  visualElevationTau: 0.04,
   /** 初始力度：`activate()` 里的 `strokePower = .5` */
   defaultPower: 0.5,
   /**
@@ -843,6 +846,14 @@ export class FirstPersonController {
   private aimYaw = 0;
   /** 杆身仰角（弧度），范围 `0 .. 0.25π`（原版 `_angleVRange`） */
   private elevation = 0;
+
+  /**
+   * **相机用的平滑仰角**（只影响「眼睛在哪、往哪看」，不影响物理出杆方向）。
+   *
+   * 一个滚轮刻度 = 0.02 rad = 1.15°（原版口径，不能改），但相机若直接吃这个值，
+   * 每刻度就是一次瞬跳 ⇒ 连续拧会一顿一顿。这里让相机朝目标值滑过去（见 `visualElevationTau`）。
+   */
+  private elevationVisual = 0;
   /**
    * **受限后的**摆姿俯仰（球杆约束解出来的 `poseElevation`；`null` = 不受限）。
    *
@@ -1474,6 +1485,7 @@ export class FirstPersonController {
    * @param cueBall 母球当前状态（`null` = 不在台面上，此时瞄准态退化为「看着桌面中心」）
    */
   update(dt: number, cueBall: CueBallState | null): void {
+    this.updateVisualElevation(dt);
     const frames = clamp(dt * 60, 0, 8); // 归一化到 60fps 的「帧数」，并防大跳
 
     this.updateStateTween(frames);
@@ -2136,17 +2148,59 @@ export class FirstPersonController {
    * 实测球杆 +X = `(0.99938, −0.03502, 0.00413)`，本公式给出
    * `(0.999378, −0.035023, 0.004130)`——逐位吻合。
    */
+  /**
+   * 相机 / 准星用的基向量：仰角取**平滑后**的 `elevationVisual`。
+   *
+   * 为什么要平滑见 `visualElevationTau` —— 滚轮每刻度 1.15° 直接吃会一顿一顿。
+   * ⚠️ 出杆几何必须用 `aimBasisExact()`，否则「刚拧完仰角立刻开杆」的那一杆，
+   *    杆的触球点会落后 2~3 帧（差 1~2 个刻度）。
+   */
   aimBasis(): { forward: Point3; up: Point3; side: Point3 } {
+    return this.basisAt(this.elevationVisual);
+  }
+
+  /**
+   * **精确**基向量（= 受限仰角原值，不含视觉平滑）：出杆几何用这一份。
+   *
+   * `gview.fireShot()` 拿它的 `forward` 当 `kissDir`（决定杆的触球点与随挥方向）。
+   */
+  aimBasisExact(): { forward: Point3; up: Point3; side: Point3 } {
+    return this.basisAt(this.effectiveElevation);
+  }
+
+  private basisAt(elevation: number): { forward: Point3; up: Point3; side: Point3 } {
     const ax = Math.cos(this.aimYaw);
     const az = Math.sin(this.aimYaw);
     // ⚠️ 用 `effectiveElevation`（受限值优先）：原版相机俯仰跟着受限杆轴走
-    const ce = Math.cos(this.effectiveElevation);
-    const se = Math.sin(this.effectiveElevation);
+    const ce = Math.cos(elevation);
+    const se = Math.sin(elevation);
     return {
       forward: { x: ax * ce, y: -se, z: az * ce },
       up: { x: ax * se, y: ce, z: az * se },
       side: { x: -az, y: 0, z: ax },
     };
+  }
+
+  /**
+   * 把**相机用的**仰角朝 `effectiveElevation` 平滑推进（帧率无关：`1−exp(−dt/τ)`）。
+   *
+   * 两种情况直接吸附：`dt <= 0`（测试/瞬时求值）、变化 > 0.15 rad（程序化设置，不是人手滚轮）。
+   */
+  private updateVisualElevation(dt: number): void {
+    const target = this.effectiveElevation;
+    if (dt <= 0 || Math.abs(target - this.elevationVisual) > 0.15) {
+      this.elevationVisual = target;
+      return;
+    }
+    const tau = Math.max(1e-3, FPC_TUNING.visualElevationTau);
+    const k = 1 - Math.exp(-dt / tau);
+    this.elevationVisual += (target - this.elevationVisual) * k;
+    if (Math.abs(target - this.elevationVisual) < 1e-5) this.elevationVisual = target;
+  }
+
+  /** 相机当前实际使用的仰角（平滑值；探针/测试用） */
+  get visualElevation(): number {
+    return this.elevationVisual;
   }
 
   /**
@@ -2185,7 +2239,7 @@ export class FirstPersonController {
   private aimElevationRatio(): number {
     // ⚠️ 同样跟随受限俯仰：原版 `Ui._updateLocs(this._angleV)` 用的是**受限后**的 `_angleV`
     //    （`setAngles` 刚写进去的那个），所以眼睛的前后位置也跟着杆一起让。
-    return clamp(this.effectiveElevation / AIM_HEAD.elevationToLocRatio, 0, 1);
+    return clamp(this.elevationVisual / AIM_HEAD.elevationToLocRatio, 0, 1);
   }
 
   /**

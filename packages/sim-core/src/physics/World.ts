@@ -86,6 +86,18 @@ export interface SimulatorResult {
  * 客户端不跑权威物理，只播放服务端下发的关键帧；
  * 客户端的瞄准预测线走 `predict()`，结果仅用于显示。
  */
+/**
+ * TOI 推进里那个「极小块」的时长（秒）。
+ *
+ * 我们的 `substep()` 是「先求解、后积分位置」，接触检测在位置积分**之后**，
+ * 所以把时间恰好切在接触点可能抓不到接触（浮点上距离恰好等于 2R）。
+ * 留这一点点侵入：3.3 m/s 下约 **0.066 mm**，远小于 0.1 mm 的验收标准。
+ */
+const TOI_EPS = 2e-5;
+
+/** TOI 循环的死循环保护（原版是 100） */
+const MAX_TOI_ITER = 200;
+
 export class World {
   readonly balls: BallBody[] = [];
   /** 碰撞网格（按组聚合的平面多边形） */
@@ -117,6 +129,19 @@ export class World {
   }
 
   private accumulator = 0;
+
+  /**
+   * 累加器里「还没被物理消费掉」的时间（秒）。
+   *
+   * 渲染层用它做**插值**（`LocalMatch.syncBalls`，见那里的说明）：
+   * 固定步长 16.7 ms 与 rAF 帧长（≈17.3 ms）不整除 ⇒ 会周期性出现「0 步帧」
+   * （球冻结一帧）和「2 步帧」（球一次跳两倍），插值正是为了消掉这个观感。
+   *
+   * @returns 秒；已消费完为 0，刚好差一点时为接近 `stepSize` 的值
+   */
+  get stepRemainder(): number {
+    return this.accumulator;
+  }
 
   /** 上一次步进中「球仍醒着」的次数（调参用，见 docs/08 §2.4 的调试面板指标） */
   nAwakened = 0;
@@ -183,6 +208,20 @@ export class World {
   //    专门验收「开日志 / 不开日志，同样的击球球位逐位一致」。
 
   /** 击球事件记录器（跨杆复用；未在击球中时 `data === null`） */
+  /**
+   * **预测期**是否改用 TOI 推进（`internalStepToi`）。
+   *
+   * 只有 `predict()` 期间为 `true`，退出时复位 —— 真实出杆一行都不走这条路，
+   * 所以既有物理基线与逐位对齐的真靶数字保持不变。
+   */
+  private predictToi = false;
+
+  /** 诊断：TOI 路径被进入的次数（阶段 1 调试用，稳定后可留作探针） */
+  toiStepCount = 0;
+
+  /** 诊断：真正切到 TOI 的次数（阶段 1 的探针用） */
+  toiCutCount = 0;
+
   private readonly shotLogRecorder = new ShotLogRecorder();
 
   /**
@@ -340,11 +379,60 @@ export class World {
     const { stepSize, maxSteps } = getParams().solver;
     let nSteps = 0;
 
-    while (this.accumulator >= stepSize && nSteps < maxSteps) {
+    /*
+     * ---- 🔴 帧锁步：用 `round` 而不是 `while (>=)`（2026-11 主人报「母球运动不连续」）----
+     *
+     * ## 症状与实测
+     *
+     * 物理固定步长 `0.0167 s`（16.7 ms），而 rAF 帧长实测 **≈16.4~17.3 ms**。
+     * 两者不整除时，`while (accumulator >= stepSize)` 会周期性地「凑不满一步」：
+     * 那一帧**一步都不跑**（球冻结），下一帧一次补两步（位移翻倍）。
+     *
+     * | 出杆后 150 帧的每帧步数 | 帧数 |
+     * | --- | --- |
+     * | 0 步（球完全不动） | 41 |
+     * | 1 步 | 105 |
+     * | 2 步（一次跳两倍） | 4 |
+     *
+     * 母球每帧位移因此是 `60, 60, 60, **115**, 57, 57, **109**, …`（mm）
+     * —— 肉眼就是「卡一下再跳两格」，**力度越大单步位移越大、越刺眼**；
+     * 球杆/俯仰的物理侧量也跟着停一帧再跳。
+     *
+     * ## 做法
+     *
+     * 每帧按 `round(accumulator / stepSize)` 决定跑几步（并夹到 `[0, maxSteps]`）：
+     * - 帧长 ≈ 一个步长 ⇒ **每帧稳定 1 步**（不再有 0 步帧/2 步帧的节拍）；
+     * - 帧长 ≈ 两/三个步长（30Hz / 165Hz）⇒ 稳定 2/3 步；
+     * - 时间仍然守恒：每跑一步就减一个 `stepSize`，长跑不会漂。
+     *
+     * ## 为什么不改 `stepSize`
+     *
+     * `stepSize = 0.0167` 是**原版口径**（`_stepSize = .0167`，见逆向文档 §4），
+     * 所有真靶数字都是它测出来的 —— 改它会动整个物理基线。
+     * 这里只改「什么时候跑、一次跑几步」，**每一步的长度与内容都没变**。
+     */
+    /*
+     * ⚠️ `round` 只在「帧长 ≈ 一个步长」时用（0.5~1.5 倍）。
+     *
+     * 高刷屏（165Hz ⇒ 帧长 6 ms = 0.36 个步长）时 `round(0.36) = 0` ⇒ 每帧 0 步、
+     * 偶尔 1 步 ⇒ **反而更抖**。所以那里回退到经典的 `floor`（等价于 `while (>=)`）
+     * ——那是原版口径，也不会比改前更差。将来若要在高刷屏上也丝滑，
+     * 需要的是**渲染插值**（帧间插值），而不是改步进策略。
+     */
+    const ratio = this.accumulator / stepSize;
+    const frameLocked = ratio >= 0.5 && ratio <= 1.5;
+    const wanted = frameLocked ? Math.round(ratio) : Math.floor(ratio);
+    while (nSteps < wanted && nSteps < maxSteps) {
       this.accumulator -= stepSize;
       nSteps++;
       this.internalStep();
     }
+    /*
+     * 夹住病态值：一帧塞进太多步（切标签页回来）时把余量清掉，
+     * 否则下一帧又会因为 `round` 很大而连环补步。
+     */
+    if (nSteps >= maxSteps && this.accumulator > stepSize * maxSteps) this.accumulator = 0;
+    if (this.accumulator < 0) this.accumulator = 0;
 
     if (nSteps === 0) this.nAwakened = this.countAwake();
     return nSteps;
@@ -360,6 +448,30 @@ export class World {
     updateSleepEnergies();
 
     const dt = this.stepSize;
+
+    /*
+     * ---- 🔴 预测期：走 TOI 推进（对齐原版 `internalStep` @7792 的时序）----
+     *
+     * 真实出杆**不走这里**（`predictToi` 只在 `predict()` 期间为 true），
+     * 所以既有物理基线与逐位对齐的真靶数字零变化。
+     */
+    /*
+     * ⚠️ `solver.stepDt` 必须在**任何**推进之前写好：它决定
+     * `bounceThreshold = 2.3·stepDt·(g·n)`（见下面 `internalStep` 的注释）。
+     * 2026-11 踩到：TOI 分支早期 return 时漏了这句 ⇒ `stepDt` 停留在旧值
+     * ⇒ 台面/库边接触被误判成「高速撞击」、恢复系数全错
+     * ⇒ 实测 `toiMode='all'` 只切 1 次却让球位差出 527 mm、静置步数 +31%。
+     */
+    this.solver.stepDt = dt;
+
+    const toiMode = getParams().solver.toiMode;
+    if (toiMode !== 'off' && (toiMode === 'all' || this.predictToi)) {
+      this.internalStepToi(dt);
+      this.shotLogRecorder.sampleCueHeight(this.cueBall, this.evolution);
+      this.shotLogRecorder.sampleAirborne(this.balls, this.evolution);
+      return;
+    }
+
     const n = this.ccd.planSubsteps(this.balls, this.meshBody, dt);
 
     /*
@@ -388,6 +500,184 @@ export class World {
     // 击球日志（M3-2b）：同一时刻的**全球快照**。只有「有球腾空」时才会真正落盘，
     // 平时只是在双缓冲里原地改写（零分配），见 `ShotLogRecorder.sampleAirborne()`。
     this.shotLogRecorder.sampleAirborne(this.balls, this.evolution);
+  }
+
+  /**
+   * **预测期**的 TOI 推进（对齐原版 `internalStep` 的 TOI 循环，@7792）。
+   *
+   * ## 为什么需要它（2026-11 主人报「贴球时目标球轨迹范围跳变」）
+   *
+   * 均匀子步细分（`planSubsteps`，单份位移 ≤ `0.5R ≈ 13 mm`）是"保守推进"：
+   * 接触是在子步**末尾**被检测到的，那一刻球已经**侵入**最多约 11 mm
+   * ⇒ 记下来的撞击点 `p1` 被量化到子步边界（实测 `reach` 只有 110.5 / 121.4 / 132.3 mm 三档），
+   * 接触法线误差可达十几度 ⇒ 目标球方向、`targetVSq`、扇形长度全都跳变。
+   *
+   * 原版不是这样：它的 TOI 循环**每轮只推进到最早接触时刻**，在零穿透处求解，再走剩余时间。
+   * 本方法用同样的思路，但只对**球-球**求解析 TOI（球-面留着走原来的细分，见下）：
+   *
+   * ```text
+   * while 还有剩余时间:
+   *   求最早的球-球接触时刻 t*（相对剩余时间）
+   *   没有 ⇒ 把剩余时间整段走完，结束
+   *   有   ⇒ 先推进到 t*（零穿透），再用一个**极小块**触发接触检测（`TOI_EPS`）
+   * ```
+   *
+   * ## 为什么"极小块"是必须的
+   *
+   * 我们的 `substep()` 是「先求解、后积分位置」，接触检测发生在**位置积分之后**。
+   * 若把时间恰好切在接触点，两球距离是**恰好等于** 2R（浮点上未必严格小于）
+   * ⇒ `detectContacts` 可能抓不到。所以留 `TOI_EPS` 的一点点侵入
+   * （`TOI_EPS = 2e-5 s`，3.3 m/s 下约 **0.066 mm**），远小于验收标准 0.1 mm。
+   *
+   * ## 代价与边界
+   *
+   * - 每次接触多一次 `substep()`；角阻尼/滚动阻力只在 `first` 子步施加（见 `integrateVelocity`），
+   *   所以拆细**不会**重复施加；重力按子步施加以保持原口径。
+   * - 只对球-球求 TOI：球-面（网格多面体）的 TOI 需要完整的 poly 求交，留给阶段 2。
+   * - `MAX_TOI_ITER` 是死循环保护（原版是 100）。
+   *
+   * @param dt 本物理步的时长（`stepSize`）
+   */
+  private internalStepToi(dt: number): void {
+    this.toiStepCount++;
+    let remaining = dt;
+    let first = true;
+    let iter = 0;
+    /*
+     * ⚠️ 已回退「本步每对最多切一次」的尝试（2026-11）：
+     *    那个判据太粗暴 —— 第一次切分后有时**还差一点没到接触**
+     *    （`TOI` 用切分前速度算，而这一段里滚动阻力在减速），
+     *    于是必须再切一次才能撞上；禁掉之后预测期直接**漏撞**（量表 ghost 误差 965 mm）。
+     *    正确判据应该是「**这一次切分是否真的产生了接触**」（切完检查两球是否已 ≤ 2R），
+     *    而不是"每对本步只切一次"。留给下一轮。
+     */
+
+    while (remaining > 1e-12) {
+      if (++iter > MAX_TOI_ITER) {
+        // 兜底：剩下的一次走完（宁可损失精度，也不许卡死）
+        this.substep(remaining, first);
+        return;
+      }
+
+      const toi = this.earliestBallToi(remaining);
+      if (toi === null) {
+        /*
+         * 🔴 本步内**没有**球-球接触 ⇒ 必须退回**均匀细分**，不能一整步走完！
+         *
+         * 2026-11 实测踩到：`remaining = 16.7 ms`、母球 3.27 m/s ⇒ 一步走 **54.6 mm**，
+         * 而球对直径只有 52.5 mm ⇒ 母球**直接穿过目标球**（`targetVSq = 0`、
+         * 撞击记到了 1 m 外的库边上）。
+         */
+        this.substepUniform(remaining, first);
+        return;
+      }
+
+      /*
+       * 🔴 **一次 `substep` 走到「接触 + TOI_EPS」**，不要拆成「推进 + 极小块」两步。
+       *
+       * 为什么这一点是关键（2026-11 阶段 2 门禁实测）：
+       *
+       * 我们的 `substep()` 每次都会先 `solveList(force=true)`（**解全部接触**）—— 这是刻意偏离，
+       * 因为重力按子步施加、台面持续接触必须每子步被抵消。但拆成两次 `substep` 就意味着
+       * 球-球接触在「极小块」那一次里被解了**两次**（位置积分前 force 一次 + 积分后
+       * `freshPass` 一次）⇒ 冲量翻倍 ⇒ 能量注入
+       * （实测 `toiMode='all'`：静置步数 222 → 292（+31%）、球位最大差 527 mm）。
+       *
+       * 合成一次后，`force=true` 那一趟发生在**两球尚未接触**时（不会碰这对球），
+       * 球-球接触只在 `freshPass`（`solveList(false, freshPass=true)`，**只解新接触**）
+       * 里结算一次 —— 正是原版 TOI 循环里 `solveList(e, false)` 的语义。
+       *
+       * `TOI_EPS` 保留一点点侵入（3.3 m/s 下约 0.066 mm）：`detectContacts` 的判据是
+       * 严格 `distanceSq >= rSum² ⇒ 跳过`，恰好相切时可能抓不到。
+       */
+      this.toiCutCount++;
+      const adv = Math.min(remaining, toi + TOI_EPS);
+      if (adv <= 1e-12) return;
+      this.substep(adv, first);
+      first = false;
+      remaining -= adv;
+    }
+  }
+
+  /**
+   * 把一段时长按**均匀细分**推进（保守推进，保底路径）。
+   *
+   * 判据与原 `internalStep` 完全一致（`CcdPlanner.planSubsteps`：单份位移 ≤ `0.5R`），
+   * 所以「预测期没有球-球接触」的那一段与改前**逐位相同**。
+   *
+   * @param dt 要推进的时长
+   * @param first 是否为本物理步的第一个子步（角阻尼/滚动阻力只在它为 true 时施加）
+   */
+  private substepUniform(dt: number, first: boolean): void {
+    const n = this.ccd.planSubsteps(this.balls, this.meshBody, dt);
+    if (n <= 1) {
+      this.substep(dt, first);
+      return;
+    }
+    const sub = dt / n;
+    for (let k = 0; k < n; k++) this.substep(sub, first && k === 0);
+  }
+
+  /**
+   * 求「最早会在 `maxDt` 内接触的球-球时刻」（秒）。没有则 `null`。
+   *
+   * 用相对速度解二次方程 `|Δp + Δv·t|² = (r1+r2)²`，取最小的正根；
+   * **已经在接触的一对跳过**（它们由求解器当作持续接触处理，否则会自锁在同一时刻）。
+   */
+  private earliestBallToi(maxDt: number): number | null {
+    let best: number | null = null;
+    const balls = this.balls;
+    const n = balls.length;
+    for (let i = 0; i < n; i++) {
+      const a = balls[i];
+      if (!a.active) continue;
+      for (let j = i + 1; j < n; j++) {
+        const b = balls[j];
+        if (!b.active) continue;
+        /*
+         * 🔴 **不能**因为某颗球在睡就跳过这一对！
+         *
+         * 静置的目标球就是最典型的情况：它睡着、等着被撞醒。
+         * 2026-11 实测踩到：这里原本写 `if (a.asleep) continue` ⇒
+         * 所有「静止目标球」的配对都被跳过 ⇒ `earliestBallToi` 永远返回 null
+         * ⇒ 退化成均匀细分（量表数字与改前**一模一样**，一度以为 TOI 没生效）。
+         * 只有**两颗都在睡**时才是真的什么都不会发生。
+         */
+        if (a.asleep && b.asleep) continue;
+
+        // 碰撞掩码：与原版「跳过表」同义（这里用包含表，见 detectContacts）
+        /*
+         * ⚠️ **球-球不看碰撞掩码**：`detectContacts` 的球-球分支只判 `active` 与距离，
+         *    掩码只在「球 vs 网格组」时生效。2026-11 踩过：这里加了掩码检查 ⇒
+         *    球的 `collisionGroup` 与对方 `collisionMask` 相与为 0 ⇒ 所有配对被跳过
+         *    ⇒ TOI 永远返回 null（`cuts = 0`，一度以为 TOI 结构没生效）。
+         */
+
+        const sum = a.radius + b.radius;
+        const dx = b.position.x - a.position.x;
+        const dy = b.position.y - a.position.y;
+        const dz = b.position.z - a.position.z;
+        const distSq = dx * dx + dy * dy + dz * dz;
+        // 已经重叠/接触：跳过（持续接触交给求解器）
+        if (distSq <= sum * sum * (1 + 1e-9)) continue;
+
+        const vx = b.v.x - a.v.x;
+        const vy = b.v.y - a.v.y;
+        const vz = b.v.z - a.v.z;
+        const vSq = vx * vx + vy * vy + vz * vz;
+        if (vSq < 1e-18) continue; // 不动的一对不会自己撞上
+
+        const bq = dx * vx + dy * vy + dz * vz; // = (Δp·Δv)
+        if (bq >= 0) continue; // 在远离
+        const c = distSq - sum * sum;
+        const disc = bq * bq - vSq * c;
+        if (disc < 0) continue; // 擦不到
+        const t = (-bq - Math.sqrt(disc)) / vSq;
+        if (t <= 1e-12 || t > maxDt) continue;
+        if (best === null || t < best) best = t;
+      }
+    }
+    return best;
   }
 
   /**
@@ -925,6 +1215,13 @@ export class World {
     this.solver.reset(this.makePredictorCallback(cueBall, ctx));
 
     // ---- 3. 启动预测 ----
+    /*
+     * 🔴 预测期改用 TOI 推进（见 `internalStepToi`）。
+     *
+     * 只在这里打开：真实出杆的 `internalStep()` 永远走均匀细分那条路，
+     * 所以既有的物理基线与逐位对齐的真靶数字**零变化**。
+     */
+    this.predictToi = true;
     ctx.onPredictionStart(cueBall);
     this.shoot(cueBall, strokeVars);
     ctx.impactV1.copy(cueBall.v);
@@ -956,6 +1253,7 @@ export class World {
     ctx.stepsRun = steps;
 
     // ---- 5. 恢复回调与物理状态 ----
+    this.predictToi = false;
     this.onTouchPresolve = savedPresolve;
     this.onPotted = savedPotted;
     this.onCushionHit = savedCushion;
@@ -1012,8 +1310,12 @@ export class World {
       // 袋口区域（颚/袋道/袋底）接触照常记为撞击，但打上 `pocketEntry` 标记——
       // `onPredictionEnd` 据此压掉「撞后路线」（本工程网格对称，不压会画出假反射线；
       // 原版靠袋道网格不对称 + 遮罩裁剪隐掉，见 PredictionCtx.pocketEntry 的注释）。
-      if (!contact.isSS &&
-          ((other as Partial<PolyBody>).pocket || (other as Partial<PolyBody>).tunnel || (other as Partial<PolyBody>).end)) {
+      if (
+        !contact.isSS &&
+        ((other as Partial<PolyBody>).pocket ||
+          (other as Partial<PolyBody>).tunnel ||
+          (other as Partial<PolyBody>).end)
+      ) {
         ctx.pocketEntry = true;
       }
 

@@ -101,6 +101,19 @@ export interface SimParams {
     maxIter: number;
     stepSize: number;
     maxSteps: number;
+    /**
+     * TOI 推进（见 `World.internalStepToi`）的适用范围。
+     *
+     * | 值 | 含义 |
+     * | --- | --- |
+     * | `'off'` | 全部走旧的均匀细分（A/B 与紧急回退） |
+     * | `'predict'` | **只有瞄准预测**走 TOI（默认；真实出杆口径零变化） |
+     * | `'all'` | 预测**与真实出杆**都走 TOI（阶段 2） |
+     *
+     * 背景：原版 `predict()` 与真实世界**共用同一个 `internalStep()`，同一个 `stepSize = .0167`**
+     * （逆向见 `docs/22-原版TOI求解器时序逆向.md` §4），所以"预测与物理同源"是原版的既成事实。
+     */
+    toiMode: 'off' | 'predict' | 'all';
   };
 
   /**
@@ -190,6 +203,8 @@ export const DEFAULT_PARAMS: Readonly<SimParams> = deepFreeze({
     /** 固定步长（秒），约 60 FPS */
     stepSize: 0.0167,
     maxSteps: 10,
+    /** 预测期走 TOI（阶段 1）。阶段 2 验证通过后可改成 'all' */
+    toiMode: 'predict',
   },
 
   // ---- CCD（本复刻新增，见 CcdPlanner 说明）----
@@ -225,14 +240,18 @@ export const PARAM_META: Readonly<Record<string, ParamMeta>> = {
     group: 'gravity',
     label: '重力 X 分量',
     hint: '横向重力。原版为 0（球桌水平）；非零会让球整体往一侧偏，一般用于试验。',
-    min: -5, max: 5, step: 0.1,
+    min: -5,
+    max: 5,
+    step: 0.1,
     doc: 'docs/06 §1.1',
   },
   'gravity.y': {
     group: 'gravity',
     label: '重力加速度 Y',
     hint: '刻意取真实值（-9.81）的约 2 倍，让球减速曲线更果断。改回真实值手感会明显变「飘」。',
-    min: -30, max: -5, step: 0.1,
+    min: -30,
+    max: -5,
+    step: 0.1,
     doc: 'docs/06 §1.1 / docs/01 §3.2',
     intentional: true,
   },
@@ -240,35 +259,45 @@ export const PARAM_META: Readonly<Record<string, ParamMeta>> = {
     group: 'gravity',
     label: '重力 Z 分量',
     hint: '纵向重力。原版为 0；同 X 分量，用于试验。',
-    min: -5, max: 5, step: 0.1,
+    min: -5,
+    max: 5,
+    step: 0.1,
     doc: 'docs/06 §1.1',
   },
   tPrecision: {
     group: 'solver',
     label: '时间精度 tPrecision',
     hint: 'CCD 的 TOI 阈值（秒）。调大更省性能但高速球可能穿透。',
-    min: 1e-5, max: 5e-3, step: 1e-4,
+    min: 1e-5,
+    max: 5e-3,
+    step: 1e-4,
     doc: 'docs/06 §1.1',
   },
   islandUpdMinDisSq: {
     group: 'solver',
     label: '岛更新最小距离平方',
     hint: '低于此值不更新岛。调大收敛慢，调小抖动多。',
-    min: 0.001, max: 1, step: 0.001,
+    min: 0.001,
+    max: 1,
+    step: 0.001,
     doc: 'docs/06 §1.1',
   },
   airAngularDamping: {
     group: 'friction',
     label: '空气角阻尼',
     hint: '每步角速度衰减因子。越小旋转停得越快。',
-    min: 0.9, max: 1, step: 0.001,
+    min: 0.9,
+    max: 1,
+    step: 0.001,
     doc: 'docs/06 §1.1',
   },
   frictionS: {
     group: 'friction',
     label: '球体滑动摩擦 frictionS',
     hint: '极低值，追求台球「清脆不粘」的手感。调大球会明显变「黏」。',
-    min: 0, max: 0.2, step: 0.001,
+    min: 0,
+    max: 0.2,
+    step: 0.001,
     doc: 'docs/06 §1.1',
     intentional: true,
   },
@@ -276,14 +305,18 @@ export const PARAM_META: Readonly<Record<string, ParamMeta>> = {
     group: 'friction',
     label: '多面体摩擦 frictionP',
     hint: '库边/台面多面体的摩擦系数。',
-    min: 0, max: 0.5, step: 0.005,
+    min: 0,
+    max: 0.5,
+    step: 0.005,
     doc: 'docs/06 §1.1',
   },
   'restitution.ball': {
     group: 'restitution',
     label: '球-球弹性',
     hint: '⚠️ 刻意接近完全弹性（真实值约 0.97）。这是「清脆」感的主要来源。',
-    min: 0.8, max: 1, step: 0.001,
+    min: 0.8,
+    max: 1,
+    step: 0.001,
     doc: 'docs/06 §1.2 / docs/01 §3.2',
     intentional: true,
   },
@@ -291,77 +324,99 @@ export const PARAM_META: Readonly<Record<string, ParamMeta>> = {
     group: 'restitution',
     label: '球-台面弹性',
     hint: '台面回弹。台球几乎不弹跳，所以值较低。',
-    min: 0, max: 1, step: 0.01,
+    min: 0,
+    max: 1,
+    step: 0.01,
     doc: 'docs/06 §1.2',
   },
   'restitution.sidehard': {
     group: 'restitution',
     label: '球-硬库边弹性',
     hint: '高弹性。这是「撞库后球能跑多远」的决定性参数。',
-    min: 0, max: 1, step: 0.005,
+    min: 0,
+    max: 1,
+    step: 0.005,
     doc: 'docs/06 §1.2',
   },
   'restitution.sidesoft': {
     group: 'restitution',
     label: '球-软库边弹性',
     hint: '缓冲面（袋口附近）。明显低于硬库边。',
-    min: 0, max: 1, step: 0.005,
+    min: 0,
+    max: 1,
+    step: 0.005,
     doc: 'docs/06 §1.2',
   },
   'restitution.tunnel': {
     group: 'restitution',
     label: '球-袋道弹性',
     hint: '0 = 球直接通过，不反弹。',
-    min: 0, max: 1, step: 0.001,
+    min: 0,
+    max: 1,
+    step: 0.001,
     doc: 'docs/06 §1.2',
   },
   'restitution.default': {
     group: 'restitution',
     label: '未匹配面默认弹性',
     hint: '碰撞面特征标记都没命中时用的兜底值。正常情况下不该被触发，可用来排查网格数据问题。',
-    min: 0, max: 1, step: 0.01,
+    min: 0,
+    max: 1,
+    step: 0.01,
     doc: 'docs/06 §1.2',
   },
   'restitution.pocket': {
     group: 'restitution',
     label: '球-袋口弹性',
     hint: '几乎无弹性，球入袋即落。调大会出现「袋口弹出来」。',
-    min: 0, max: 0.2, step: 0.001,
+    min: 0,
+    max: 0.2,
+    step: 0.001,
     doc: 'docs/06 §1.2',
   },
   'ball.radius': {
     group: 'ball',
     label: '球半径（米）',
     hint: '⚠️ 改动会连锁影响球位数据与袋口判定，一般不要动。',
-    min: 0.01, max: 0.05, step: 0.00025,
+    min: 0.01,
+    max: 0.05,
+    step: 0.00025,
     doc: 'docs/06 §1.3',
   },
   'ball.mass': {
     group: 'ball',
     label: '球质量（千克）',
     hint: '只影响受力大小，与逆质量相关。单改它一般看不出差别。',
-    min: 0.5, max: 5, step: 0.05,
+    min: 0.5,
+    max: 5,
+    step: 0.05,
     doc: 'docs/06 §1.3',
   },
   'solver.maxIter': {
     group: 'solver',
     label: '岛式求解最大迭代',
     hint: '次数越多收敛越准、越慢。调小可能出现接触残留（球轻微重叠）。',
-    min: 1, max: 16, step: 1,
+    min: 1,
+    max: 16,
+    step: 1,
     doc: 'docs/06 §1.4',
   },
   'solver.stepSize': {
     group: 'solver',
     label: '物理固定步长（秒）',
     hint: '默认 0.0167 ≈ 60 FPS。调小更精确但更吃性能；调大会出现穿透。',
-    min: 0.004, max: 0.033, step: 0.0001,
+    min: 0.004,
+    max: 0.033,
+    step: 0.0001,
     doc: 'docs/06 §1.4',
   },
   'solver.maxSteps': {
     group: 'solver',
     label: '单帧最大子步数',
     hint: '防止低帧率下物理「追不上」导致卡顿。',
-    min: 1, max: 40, step: 1,
+    min: 1,
+    max: 40,
+    step: 1,
     doc: 'docs/06 §1.4',
   },
   'ccd.maxTravelFraction': {
@@ -370,7 +425,9 @@ export const PARAM_META: Readonly<Record<string, ParamMeta>> = {
     hint:
       '单个子步内球最多移动多远（相对球半径）。0.5 表示「半步半径」。' +
       '调大 → 子步更少、更快，但高速球可能穿过库边；调小 → 更稳但更慢。',
-    min: 0.05, max: 1, step: 0.05,
+    min: 0.05,
+    max: 1,
+    step: 0.05,
     doc: 'docs/06 §7（本复刻的实现参数）',
   },
   'ccd.maxSubsteps': {
@@ -379,7 +436,9 @@ export const PARAM_META: Readonly<Record<string, ParamMeta>> = {
     hint:
       '单帧物理最多把一步切成几份。上限太低会让极端力度下的球穿透库边，' +
       '太高会让单帧物理耗时飙升（表现为掉帧）。',
-    min: 1, max: 64, step: 1,
+    min: 1,
+    max: 64,
+    step: 1,
     doc: 'docs/06 §7（本复刻的实现参数）',
   },
   'shot.spinMaxTangent': {
@@ -389,28 +448,36 @@ export const PARAM_META: Readonly<Record<string, ParamMeta>> = {
       '杆头速度方向相对瞄准线的最大偏离（正切值，0.5 ≈ 26.6°）。' +
       '它是旋转的总开关：调小球会「怎么打都不转」，调大球会「一碰就飞转」。' +
       '⚠️ 本实现里它只影响旋转，不会让母球偏离瞄准线。',
-    min: 0, max: 1.2, step: 0.01,
+    min: 0,
+    max: 1.2,
+    step: 0.01,
     doc: 'docs/10 §7.3（本复刻的击球参数化）',
   },
   'predictor.maxSteps': {
     group: 'predictor',
     label: '预测最大步数',
     hint: '70 步 × 0.0167 ≈ 1.17 秒前瞻。影响瞄准辅助线能看到多远。',
-    min: 10, max: 200, step: 1,
+    min: 10,
+    max: 200,
+    step: 1,
     doc: 'docs/06 §1.5',
   },
   'predictor.maxTime': {
     group: 'predictor',
     label: '预测时长上限（秒）',
     hint: '与原版 FPC 调用 predict 时传的 1.6 对应。',
-    min: 0.2, max: 5, step: 0.1,
+    min: 0.2,
+    max: 5,
+    step: 0.1,
     doc: 'docs/06 §1.5',
   },
   'sleep.baseSleepBias': {
     group: 'sleep',
     label: '休眠基础偏差',
     hint: '影响球多快被判为「已停止」。调小球会「抖很久」，调大球会「突然定住」。',
-    min: 0.01, max: 2, step: 0.01,
+    min: 0.01,
+    max: 2,
+    step: 0.01,
     doc: 'docs/06 §6.2',
   },
 };
@@ -568,9 +635,10 @@ export function flattenParams(p: Readonly<SimParams> = active): Record<string, n
 }
 
 /** 从拍平映射还原（导入 JSON 时用；未知路径会被忽略并报告） */
-export function applyFlatParams(
-  flat: Record<string, unknown>,
-): { applied: number; ignored: string[] } {
+export function applyFlatParams(flat: Record<string, unknown>): {
+  applied: number;
+  ignored: string[];
+} {
   let applied = 0;
   const ignored: string[] = [];
   for (const [path, value] of Object.entries(flat)) {

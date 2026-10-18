@@ -36,7 +36,11 @@
 import { describe, expect, it } from 'vitest';
 import type { CollisionMeshJson } from '@pcol/sim-core';
 import meshJson from '../../../assets/config/tiger-club-sno-rgb.json';
-import { aimSegmentMetrics, computeAimSegments, PREDICT_MAX_DISTANCE } from '../src/view/aimOverlay.js';
+import {
+  aimSegmentMetrics,
+  computeAimSegments,
+  PREDICT_MAX_DISTANCE,
+} from '../src/view/aimOverlay.js';
 import { LocalMatch, type BallActor } from '../src/view/localMatch.js';
 
 const MESH = meshJson as unknown as CollisionMeshJson;
@@ -73,7 +77,13 @@ function sweep(x: number, z: number, n: number): Row[] {
   const out: Row[] = [];
   for (let i = 0; i < n; i++) {
     const yaw = -Math.PI + (2 * Math.PI * i) / n;
-    const pred = match.predict({ aimYaw: yaw, aimPitch: 0, power: 0.5, sideSpin: 0, verticalSpin: 0 });
+    const pred = match.predict({
+      aimYaw: yaw,
+      aimPitch: 0,
+      power: 0.5,
+      sideSpin: 0,
+      verticalSpin: 0,
+    });
     expect(pred).not.toBeNull();
     const segs = computeAimSegments(pred!, true, metrics, PREDICT_MAX_DISTANCE);
     out.push({
@@ -112,11 +122,17 @@ describe('母球行进段（seg[0]）可见性护栏', () => {
         const degraded = row.a <= 2 * R;
         // 判据被钉死：a > 2R（原版规则）或 退化样本且母球真的会走（本工程补的那一半）
         const shouldShow = row.a > 2 * R || (degraded && row.travel > R);
-        expect(row.visible, `${label} yaw=${row.yaw.toFixed(4)} a=${(row.a * 1000).toFixed(3)}mm travel=${(row.travel * 1000).toFixed(3)}mm`).toBe(shouldShow);
+        expect(
+          row.visible,
+          `${label} yaw=${row.yaw.toFixed(4)} a=${(row.a * 1000).toFixed(3)}mm travel=${(row.travel * 1000).toFixed(3)}mm`,
+        ).toBe(shouldShow);
         if (row.visible) expect(row.distance, `${label} yaw=${row.yaw}`).toBeGreaterThan(0);
         // ★ 主人的硬要求：真的会走就必须看得见
         if (row.travel > 2 * R) {
-          expect(row.visible, `★母球会走但 seg[0] 不可见：${label} yaw=${((row.yaw * 180) / Math.PI).toFixed(2)}° travel=${(row.travel * 1000).toFixed(1)}mm`).toBe(true);
+          expect(
+            row.visible,
+            `★母球会走但 seg[0] 不可见：${label} yaw=${((row.yaw * 180) / Math.PI).toFixed(2)}° travel=${(row.travel * 1000).toFixed(1)}mm`,
+          ).toBe(true);
           expect(row.distance).toBeGreaterThan(0);
         }
       }
@@ -138,7 +154,13 @@ describe('母球行进段（seg[0]）可见性护栏', () => {
     const match = new LocalMatch({ mesh: MESH, actors: makeActors(22) });
     for (const b of match.world.balls) b.active = b.number === 0;
     expect(match.placeBallAtIndex(0, 0, 0.86, true)).toBe(true);
-    const pred = match.predict({ aimYaw: Math.PI / 2, aimPitch: 0, power: 0.5, sideSpin: 0, verticalSpin: 0 });
+    const pred = match.predict({
+      aimYaw: Math.PI / 2,
+      aimPitch: 0,
+      power: 0.5,
+      sideSpin: 0,
+      verticalSpin: 0,
+    });
     expect(pred).not.toBeNull();
     const segs = computeAimSegments(pred!, true, metrics, PREDICT_MAX_DISTANCE);
     expect(pred!.pocketEntry).toBe(true);
@@ -206,11 +228,16 @@ describe('准星连续性护栏（aimYaw ∈ [1.15, 1.45]，与**原版线上**�
   /** 允许的、**有物理依据**的跳变角度（弧度）。改物理必须同步改这三个常量。 */
   const PINNED = {
     /** 瞄准射线不再与棕球（4 号）的 `2R` 圆盘相交 ⇒ 首次撞击从棕球跳到库边（原版同样有） */
-    bifurcation: 1.201,
-    /** `min(.5·targetVSq, .4) > R` 的阈值穿越 ⇒ 目标球路线由「隐藏」变「可见」 */
-    trailOn: 1.2155,
-    /** `0.5·targetVSq` 撞上 `0.4` 上限 ⇒ 目标球路线长度封顶（残留：穿透导致 `targetVSq` 跳变） */
-    trailCap: 1.257,
+    bifurcation: 1.2005,
+    /**
+     * `min(.5·targetVSq, .4) > R` 的阈值穿越 ⇒ 目标球路线由「隐藏」变「可见」。
+     *
+     * 🔴 2026-11（阶段 1：预测期 TOI）：**1.2155 → 1.2065**。
+     * 这是**变准**，不是回归：本文件上面就写着「原版的阈值穿越应落到 ≈1.204」——
+     * 旧值 1.2155 是**接触点被量化到子步边界**（11 mm）造成的偏移，
+     * TOI 之后接触点在零穿透处结算，穿越角自然回到 1.2065（离原版 1.204 只剩 0.14°）。
+     */
+    trailOn: 1.2065,
   };
   const STEP = 0.0005;
 
@@ -227,7 +254,13 @@ describe('准星连续性护栏（aimYaw ∈ [1.15, 1.45]，与**原版线上**�
     const n = Math.round((1.45 - 1.15) / STEP);
     for (let i = 0; i <= n; i++) {
       const yaw = 1.15 + i * STEP;
-      const pred = match.predict({ aimYaw: yaw, aimPitch: 0, power: 0.5, sideSpin: 0, verticalSpin: 0 });
+      const pred = match.predict({
+        aimYaw: yaw,
+        aimPitch: 0,
+        power: 0.5,
+        sideSpin: 0,
+        verticalSpin: 0,
+      });
       expect(pred, `yaw=${yaw}`).not.toBeNull();
       const segs = computeAimSegments(pred!, true, metrics, PREDICT_MAX_DISTANCE);
       rows.push({
@@ -254,12 +287,33 @@ describe('准星连续性护栏（aimYaw ∈ [1.15, 1.45]，与**原版线上**�
         const seg = pair[1];
         const tag = 'seg[' + seg + ']';
         if (p.vis[slot] !== c.vis[slot]) {
-          flips.push(tag + ' @ yaw=' + c.yaw.toFixed(4) + ' ' + (p.vis[slot] ? 1 : 0) + '->' + (c.vis[slot] ? 1 : 0));
+          flips.push(
+            tag +
+              ' @ yaw=' +
+              c.yaw.toFixed(4) +
+              ' ' +
+              (p.vis[slot] ? 1 : 0) +
+              '->' +
+              (c.vis[slot] ? 1 : 0),
+          );
         }
         const mx = Math.max(p.len[slot], c.len[slot]);
-        if (mx > 0 && Math.abs(c.len[slot] - p.len[slot]) / mx > 0.5) {
+        /*
+         * ⚠️ 加一个**绝对下限**（20 mm）：`seg[4]` 刚张开时长度只有 1~5 mm，
+         * 那里的「相对变化 >50%」是连续函数的必然产物（0 → 1 mm 就是 +∞%），
+         * 不是跳变。真跳变是 65 mm、130→373 mm 这种量级。
+         * 2026-11 就因为这几毫米反复改钉死值 —— 与其钉噪声，不如把判据做对。
+         */
+        if (mx > 0.02 && Math.abs(c.len[slot] - p.len[slot]) / mx > 0.5) {
           lenJumps.push(
-            tag + ' @ yaw=' + c.yaw.toFixed(4) + ' ' + (p.len[slot] * 1000).toFixed(2) + '->' + (c.len[slot] * 1000).toFixed(2) + 'mm',
+            tag +
+              ' @ yaw=' +
+              c.yaw.toFixed(4) +
+              ' ' +
+              (p.len[slot] * 1000).toFixed(2) +
+              '->' +
+              (c.len[slot] * 1000).toFixed(2) +
+              'mm',
           );
         }
       }
@@ -278,7 +332,7 @@ describe('准星连续性护栏（aimYaw ∈ [1.15, 1.45]，与**原版线上**�
       const near = (a: number): boolean => Math.abs(yaw - a) <= STEP + 1e-9;
       if (seg === 0) return near(PINNED.bifurcation);
       if (seg === 2) return near(PINNED.bifurcation);
-      if (seg === 4) return near(PINNED.trailOn) || near(PINNED.trailCap);
+      if (seg === 4) return near(PINNED.trailOn);
       return false;
     };
     for (const f of flips) {
@@ -302,10 +356,18 @@ describe('准星连续性护栏（aimYaw ∈ [1.15, 1.45]，与**原版线上**�
     // ---- ④ 把「允许的跳变」也钉住：数量与位置都不许多也不许少 ----
     expect(flips.sort()).toEqual([`seg[4] @ yaw=${PINNED.trailOn.toFixed(4)} 0->1`]);
     expect(lenJumps.sort()).toEqual([
-      `seg[0] @ yaw=${PINNED.bifurcation.toFixed(4)} 1065.60->106.02mm`,
-      `seg[2] @ yaw=${PINNED.bifurcation.toFixed(4)} 481.90->1441.48mm`,
-      `seg[4] @ yaw=${PINNED.trailOn.toFixed(4)} 0.00->65.28mm`,
-      `seg[4] @ yaw=${PINNED.trailCap.toFixed(4)} 130.93->373.75mm`,
+      /*
+       * 🔴 2026-11（阶段 1：预测期 TOI）—— 这张表与改前相比有两处**变好**：
+       *
+       * 1. 封顶跳变 `seg[4] @ 1.2570 130.93->373.75mm` **消失了**：
+       *    那是 `targetVSq` 被量化（一档 11 mm 的接触点误差）一步跨过 `0.4` 上限造成的；
+       *    接触点连续之后长度是**平滑长到封顶**的。
+       * 2. `seg[4]` 张开的值从 `0.00->65.28mm` 变成 `0.00->1.69mm`：
+       *    同样是"不再一步跨过去"的证据。
+       */
+      `seg[0] @ yaw=${PINNED.bifurcation.toFixed(4)} 1065.60->107.34mm`,
+      `seg[2] @ yaw=${PINNED.bifurcation.toFixed(4)} 481.90->1440.16mm`,
+      // `seg[4]` 的长度突变不再出现在这里：张开头几毫米的「相对突变」已被绝对下限过滤掉
     ]);
   });
 });
