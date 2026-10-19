@@ -428,6 +428,7 @@ export type { StickCushion } from '@pcol/sim-core';
 export {
   makeStickCushion as makeCushion,
   makeStickCushions as makeCushions,
+  makeStickCushionsFromSegments as makeCushionsFromSegments,
   stickMaxTipOffset as maxTipOffset,
 } from '@pcol/sim-core';
 

@@ -115,7 +115,9 @@ export function makeStickCushions(bounds: readonly number[], topY: number): Stic
   const out: StickCushion[] = [];
   for (let i = 0; i < n; i++) {
     const j = (i + 1) % n;
-    out.push(makeStickCushion(bounds[2 * i], bounds[2 * i + 1], bounds[2 * j], bounds[2 * j + 1], topY));
+    out.push(
+      makeStickCushion(bounds[2 * i], bounds[2 * i + 1], bounds[2 * j], bounds[2 * j + 1], topY),
+    );
   }
   return out;
 }
@@ -126,7 +128,33 @@ export function makeStickCushions(bounds: readonly number[], topY: number): Stic
  * n.maxTipOffset = Math.min(.6 * n.ballRadius, .99 * (n.ballRadius - n.midRadius))
  * ```
  */
-export function stickMaxTipOffset(ballRadius: number, tipRadius: number, buttRadius: number): number {
+/**
+ * 由**鼻面线段表**建库边（方案 A：数据源 = 碰撞网格，而不是 `CUSHION_BOUNDS`）。
+ *
+ * 与 {@link makeStickCushions} 的唯一区别是输入形态：那个吃"闭合点环"，
+ * 这个吃"独立线段表"（网格里的竖直面本来就是一段一段的，含袋口斜切面）。
+ *
+ * @param segments 每 4 个数一段 `[ax, az, bx, bz]`，段方向 a→b 的右侧朝台内
+ * @param topY 库边顶面高度（`CUSHION_Y`）
+ */
+export function makeStickCushionsFromSegments(
+  segments: readonly number[],
+  topY: number,
+): StickCushion[] {
+  const out: StickCushion[] = [];
+  for (let i = 0; i + 3 < segments.length; i += 4) {
+    out.push(
+      makeStickCushion(segments[i], segments[i + 1], segments[i + 2], segments[i + 3], topY),
+    );
+  }
+  return out;
+}
+
+export function stickMaxTipOffset(
+  ballRadius: number,
+  tipRadius: number,
+  buttRadius: number,
+): number {
   const midRadius = 0.5 * (tipRadius + buttRadius);
   return Math.min(0.6 * ballRadius, 0.99 * (ballRadius - midRadius));
 }
@@ -257,7 +285,10 @@ function ballTouches(
     const py = tip.y - b.position.y;
     const pz = tip.z - b.position.z;
     if (px * axis.x + py * axis.y + pz * axis.z > 0) continue;
-    const d = normal.x * (b.position.x - tip.x) + normal.y * (b.position.y - tip.y) + normal.z * (b.position.z - tip.z);
+    const d =
+      normal.x * (b.position.x - tip.x) +
+      normal.y * (b.position.y - tip.y) +
+      normal.z * (b.position.z - tip.z);
     if (Math.abs(d) - reach < -EPSILON) {
       const center = {
         x: b.position.x - d * normal.x,
@@ -266,7 +297,11 @@ function ballTouches(
       };
       const radius = Math.sqrt(Math.max(0, reachSq - d * d));
       out.push({
-        escape: radius + (center.x - tip.x) * side.x + (center.y - tip.y) * side.y + (center.z - tip.z) * side.z,
+        escape:
+          radius +
+          (center.x - tip.x) * side.x +
+          (center.y - tip.y) * side.y +
+          (center.z - tip.z) * side.z,
         center,
         radius,
       });
@@ -288,7 +323,11 @@ function pointOnside(px: number, pz: number, c: StickCushion): number {
  * 杆尾之外的库边段根本不该参与检测。此前客户端实现少了这一层，
  * 只靠 `cushionTouch` 逐段求交——结果等价但没对齐原版的段级口径，这次一并对齐。
  */
-function filterCushions(cue: StickVec3, reach: number, cushions: readonly StickCushion[]): StickCushion[] {
+function filterCushions(
+  cue: StickVec3,
+  reach: number,
+  cushions: readonly StickCushion[],
+): StickCushion[] {
   const actives: StickCushion[] = [];
   const reachSq = reach * reach;
   for (const c of cushions) {
@@ -445,7 +484,11 @@ export function solveStickGeom(input: StickGeomInput): StickGeom {
   const normalLen = Math.hypot(normalRaw.x, normalRaw.y, normalRaw.z);
   // 原版 `c.isZeroNormal()`：杆轴接近竖直时平面退化，整段检测跳过
   if (normalLen > 1e-5) {
-    const normal = { x: normalRaw.x / normalLen, y: normalRaw.y / normalLen, z: normalRaw.z / normalLen };
+    const normal = {
+      x: normalRaw.x / normalLen,
+      y: normalRaw.y / normalLen,
+      z: normalRaw.z / normalLen,
+    };
     const sideRaw = cross(normal.x, normal.y, normal.z, baseAxis.x, baseAxis.y, baseAxis.z);
     const sideLen = Math.hypot(sideRaw.x, sideRaw.y, sideRaw.z) || 1;
     const side = { x: sideRaw.x / sideLen, y: sideRaw.y / sideLen, z: sideRaw.z / sideLen };
@@ -506,7 +549,8 @@ export function solveStickGeom(input: StickGeomInput): StickGeom {
           const e = Math.hypot(ox, oy, oz);
           if (e < 1e-9) continue;
           const s =
-            Math.acos(Math.min(1, Math.max(-1, oy / e))) - Math.asin(Math.min(1, Math.max(-1, t.radius / e)));
+            Math.acos(Math.min(1, Math.max(-1, oy / e))) -
+            Math.asin(Math.min(1, Math.max(-1, t.radius / e)));
           if (s < a) a = s;
         }
         // 🔴 原式：support = tip + rotate(up, quat(normal, −a)) · (−locSupportPoint.x)

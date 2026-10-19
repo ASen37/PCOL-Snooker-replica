@@ -111,14 +111,14 @@ import {
   advanceFrame,
   BALL_SET,
   buildStrokeVars,
-  CUSHION_BOUNDS,
+  CUSHION_NOSE_SEGMENTS,
   CUSHION_Y,
   createFrameState,
   createWorld,
   evaluateJump,
   FRAME_COMPONENTS_PER_BALL,
   getParams,
-  makeStickCushions,
+  makeStickCushionsFromSegments,
   parseBallSet,
   PLAY_AREA,
   readBallFrame,
@@ -315,7 +315,7 @@ export class LocalMatch {
    * 与 `view/stick.ts` 渲染用的是同一份 `CUSHION_BOUNDS` / `CUSHION_Y` ⇒
    * 「画面上的杆」与「物理收到的 strokeVars」同源。
    */
-  private readonly _stickCushions = makeStickCushions(CUSHION_BOUNDS, CUSHION_Y);
+  private readonly _stickCushions = makeStickCushionsFromSegments(CUSHION_NOSE_SEGMENTS, CUSHION_Y);
 
   private readonly _actors: readonly BallActor[];
   private _mySeat: number;

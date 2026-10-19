@@ -88,14 +88,14 @@
  * 线上原版实测：`isVisible` 在 1750 ms 还是 true（杆已经立起来），
  * 到 2145 ms 变成 false。
  */
-import { CUSHION_BOUNDS, CUSHION_Y, getParams, STICK_SPECS } from '@pcol/sim-core';
+import { CUSHION_NOSE_SEGMENTS, CUSHION_Y, getParams, STICK_SPECS } from '@pcol/sim-core';
 import { MANIFEST, STICK_SCENE_URL, textureUrl } from '../assets/manifest.js';
 import { BABYLON, color3, vec3, type BabylonNS } from '../engine/babylon.js';
 import { PcolDyIBLMaterial, type PcolLightProbeManager } from '../engine/index.js';
 import { splitSceneUrl } from '../engine/sceneLoader.js';
 import {
   createConstrainedPitchFilter,
-  makeCushions,
+  makeCushionsFromSegments,
   PoseSmoother,
   power1EaseInOut,
   power1EaseOut,
@@ -114,6 +114,7 @@ export {
   maxTipOffset,
   makeCushion,
   makeCushions,
+  makeCushionsFromSegments,
   slowDownDistance,
   solveStickConstraint,
   STROKE_ANIM,
@@ -386,7 +387,14 @@ export async function loadStick(
    * 由 `tiger-club-sno-rgb.json` 的 `cushionData` 建出来。本工程用
    * `sim-core` 的 `CUSHION_BOUNDS`（同一份 36 个数的点表）+ `CUSHION_Y`（0.92）。
    */
-  const cushions = makeCushions(CUSHION_BOUNDS, CUSHION_Y);
+  /*
+   * 库边用**碰撞网格的鼻面线段表**（方案 A）。
+   *
+   * 以前用 `makeCushions(CUSHION_BOUNDS, CUSHION_Y)`：`CUSHION_BOUNDS` 的 +x 线在 x=1.713，
+   * 而真实鼻面在 x=1.797（差 8.4 cm）。球贴库时杆头已在 1.713 外侧 ⇒ 射线法求交得负 ⇒
+   * 判成"没碰到库边" ⇒ 杆尾穿库 423 mm（2026-11 主人截图，`docs/20` §6.8）。
+   */
+  const cushions = makeCushionsFromSegments(CUSHION_NOSE_SEGMENTS, CUSHION_Y);
 
   /**
    * 最近一次解出的**受限几何**（`render()` 里每帧更新）。
