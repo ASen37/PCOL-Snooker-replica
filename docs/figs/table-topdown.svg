@@ -1,0 +1,108 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 4300 2400" width="1720" height="960">
+<defs>
+  <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+    <path d="M0,0 L10,5 L0,10 z" fill="#444"/>
+  </marker>
+</defs>
+<rect width="100%" height="100%" fill="#ffffff"/>
+<rect x="1035.9" y="693.8" width="2228.2" height="1112.4" fill="#eef7ee"/>
+<line x1="987.56" y1="668.44" x2="996.06" y2="696.84" stroke="#2f7d32" stroke-width="11.0" stroke-linecap="round"/>
+<line x1="987.56" y1="1831.56" x2="1009.88" y2="1853.94" stroke="#2f7d32" stroke-width="11.0" stroke-linecap="round"/>
+<line x1="996.06" y1="696.84" x2="1020.42" y2="722.94" stroke="#2f7d32" stroke-width="11.0" stroke-linecap="round"/>
+<line x1="996.06" y1="1803.16" x2="987.56" y2="1831.56" stroke="#2f7d32" stroke-width="11.0" stroke-linecap="round"/>
+<line x1="1009.88" y1="646.06" x2="987.56" y2="668.44" stroke="#2f7d32" stroke-width="11.0" stroke-linecap="round"/>
+<line x1="1009.88" y1="1853.94" x2="1037.16" y2="1847.18" stroke="#2f7d32" stroke-width="11.0" stroke-linecap="round"/>
+<line x1="1020.42" y1="722.94" x2="1034.87" y2="751.83" stroke="#2f7d32" stroke-width="11.0" stroke-linecap="round"/>
+<line x1="1020.42" y1="1777.06" x2="996.06" y2="1803.16" stroke="#2f7d32" stroke-width="11.0" stroke-linecap="round"/>
+<line x1="1034.87" y1="751.83" x2="1035.86" y2="786.67" stroke="#2f7d32" stroke-width="11.0" stroke-linecap="round"/>
+<line x1="1034.87" y1="1748.17" x2="1020.42" y2="1777.06" stroke="#2f7d32" stroke-width="11.0" stroke-linecap="round"/>
+<line x1="1035.86" y1="786.67" x2="1035.86" y2="1713.33" stroke="#2f7d32" stroke-width="11.0" stroke-linecap="round"/>
+<line x1="1035.86" y1="1713.33" x2="1034.87" y2="1748.17" stroke="#2f7d32" stroke-width="11.0" stroke-linecap="round"/>
+<line x1="1037.16" y1="652.82" x2="1009.88" y2="646.06" stroke="#2f7d32" stroke-width="11.0" stroke-linecap="round"/>
+<line x1="1064.81" y1="1821.58" x2="1092.53" y2="1808.00" stroke="#2f7d32" stroke-width="11.0" stroke-linecap="round"/>
+<line x1="1092.53" y1="692.00" x2="1064.81" y2="678.42" stroke="#2f7d32" stroke-width="11.0" stroke-linecap="round"/>
+<line x1="1092.53" y1="1808.00" x2="1113.73" y2="1805.89" stroke="#2f7d32" stroke-width="11.0" stroke-linecap="round"/>
+<line x1="1113.73" y1="694.11" x2="1092.53" y2="692.00" stroke="#2f7d32" stroke-width="11.0" stroke-linecap="round"/>
+<line x1="1113.73" y1="1805.89" x2="3186.27" y2="1805.89" stroke="#2f7d32" stroke-width="11.0" stroke-linecap="round"/>
+<line x1="2086.39" y1="1805.89" x2="2101.08" y2="1809.36" stroke="#2f7d32" stroke-width="11.0" stroke-linecap="round"/>
+<line x1="2101.08" y1="690.64" x2="2086.39" y2="694.11" stroke="#2f7d32" stroke-width="11.0" stroke-linecap="round"/>
+<line x1="2101.08" y1="1809.36" x2="2115.47" y2="1823.87" stroke="#2f7d32" stroke-width="11.0" stroke-linecap="round"/>
+<line x1="2115.47" y1="676.13" x2="2101.08" y2="690.64" stroke="#2f7d32" stroke-width="11.0" stroke-linecap="round"/>
+<line x1="2115.47" y1="1823.87" x2="2123.53" y2="1861.63" stroke="#2f7d32" stroke-width="11.0" stroke-linecap="round"/>
+<line x1="2123.53" y1="638.37" x2="2115.47" y2="676.13" stroke="#2f7d32" stroke-width="11.0" stroke-linecap="round"/>
+<line x1="2123.53" y1="1861.63" x2="2136.05" y2="1872.91" stroke="#2f7d32" stroke-width="11.0" stroke-linecap="round"/>
+<line x1="2136.05" y1="627.09" x2="2123.53" y2="638.37" stroke="#2f7d32" stroke-width="11.0" stroke-linecap="round"/>
+<line x1="2136.05" y1="1872.91" x2="2163.95" y2="1872.91" stroke="#2f7d32" stroke-width="11.0" stroke-linecap="round"/>
+<line x1="2163.95" y1="627.09" x2="2136.05" y2="627.09" stroke="#2f7d32" stroke-width="11.0" stroke-linecap="round"/>
+<line x1="2163.95" y1="1872.91" x2="2176.47" y2="1861.63" stroke="#2f7d32" stroke-width="11.0" stroke-linecap="round"/>
+<line x1="2176.47" y1="638.37" x2="2163.95" y2="627.09" stroke="#2f7d32" stroke-width="11.0" stroke-linecap="round"/>
+<line x1="2176.47" y1="1861.63" x2="2184.53" y2="1823.87" stroke="#2f7d32" stroke-width="11.0" stroke-linecap="round"/>
+<line x1="2184.53" y1="676.13" x2="2176.47" y2="638.37" stroke="#2f7d32" stroke-width="11.0" stroke-linecap="round"/>
+<line x1="2184.53" y1="1823.87" x2="2198.92" y2="1809.36" stroke="#2f7d32" stroke-width="11.0" stroke-linecap="round"/>
+<line x1="2198.92" y1="690.64" x2="2184.53" y2="676.13" stroke="#2f7d32" stroke-width="11.0" stroke-linecap="round"/>
+<line x1="2198.92" y1="1809.36" x2="2213.61" y2="1805.89" stroke="#2f7d32" stroke-width="11.0" stroke-linecap="round"/>
+<line x1="2213.61" y1="694.11" x2="2198.92" y2="690.64" stroke="#2f7d32" stroke-width="11.0" stroke-linecap="round"/>
+<line x1="3186.27" y1="694.11" x2="1113.73" y2="694.11" stroke="#2f7d32" stroke-width="11.0" stroke-linecap="round"/>
+<line x1="3186.27" y1="1805.89" x2="3207.47" y2="1808.00" stroke="#2f7d32" stroke-width="11.0" stroke-linecap="round"/>
+<line x1="3207.47" y1="692.00" x2="3186.27" y2="694.11" stroke="#2f7d32" stroke-width="11.0" stroke-linecap="round"/>
+<line x1="3207.47" y1="1808.00" x2="3235.19" y2="1821.58" stroke="#2f7d32" stroke-width="11.0" stroke-linecap="round"/>
+<line x1="3235.19" y1="678.42" x2="3207.47" y2="692.00" stroke="#2f7d32" stroke-width="11.0" stroke-linecap="round"/>
+<line x1="3262.84" y1="1847.18" x2="3290.12" y2="1853.94" stroke="#2f7d32" stroke-width="11.0" stroke-linecap="round"/>
+<line x1="3264.14" y1="786.67" x2="3265.13" y2="751.83" stroke="#2f7d32" stroke-width="11.0" stroke-linecap="round"/>
+<line x1="3264.14" y1="1713.33" x2="3264.14" y2="786.67" stroke="#2f7d32" stroke-width="11.0" stroke-linecap="round"/>
+<line x1="3265.13" y1="751.83" x2="3279.58" y2="722.94" stroke="#2f7d32" stroke-width="11.0" stroke-linecap="round"/>
+<line x1="3265.13" y1="1748.17" x2="3264.14" y2="1713.33" stroke="#2f7d32" stroke-width="11.0" stroke-linecap="round"/>
+<line x1="3279.58" y1="722.94" x2="3303.94" y2="696.84" stroke="#2f7d32" stroke-width="11.0" stroke-linecap="round"/>
+<line x1="3279.58" y1="1777.06" x2="3265.13" y2="1748.17" stroke="#2f7d32" stroke-width="11.0" stroke-linecap="round"/>
+<line x1="3290.12" y1="646.06" x2="3262.84" y2="652.82" stroke="#2f7d32" stroke-width="11.0" stroke-linecap="round"/>
+<line x1="3290.12" y1="1853.94" x2="3312.44" y2="1831.56" stroke="#2f7d32" stroke-width="11.0" stroke-linecap="round"/>
+<line x1="3303.94" y1="696.84" x2="3312.44" y2="668.44" stroke="#2f7d32" stroke-width="11.0" stroke-linecap="round"/>
+<line x1="3303.94" y1="1803.16" x2="3279.58" y2="1777.06" stroke="#2f7d32" stroke-width="11.0" stroke-linecap="round"/>
+<line x1="3312.44" y1="668.44" x2="3290.12" y2="646.06" stroke="#2f7d32" stroke-width="11.0" stroke-linecap="round"/>
+<line x1="3312.44" y1="1831.56" x2="3303.94" y2="1803.16" stroke="#2f7d32" stroke-width="11.0" stroke-linecap="round"/>
+<circle cx="3212.1" cy="1806.1" r="136.4" fill="none" stroke="#d98a00" stroke-width="4.0" stroke-dasharray="20 14"/>
+<circle cx="3212.1" cy="1806.1" r="7.0" fill="#d98a00"/>
+<circle cx="1087.9" cy="1806.1" r="136.4" fill="none" stroke="#d98a00" stroke-width="4.0" stroke-dasharray="20 14"/>
+<circle cx="1087.9" cy="1806.1" r="7.0" fill="#d98a00"/>
+<circle cx="3212.1" cy="693.9" r="136.4" fill="none" stroke="#d98a00" stroke-width="4.0" stroke-dasharray="20 14"/>
+<circle cx="3212.1" cy="693.9" r="7.0" fill="#d98a00"/>
+<circle cx="1087.9" cy="693.9" r="136.4" fill="none" stroke="#d98a00" stroke-width="4.0" stroke-dasharray="20 14"/>
+<circle cx="1087.9" cy="693.9" r="7.0" fill="#d98a00"/>
+<circle cx="2150.0" cy="1873.1" r="136.4" fill="none" stroke="#d98a00" stroke-width="4.0" stroke-dasharray="20 14"/>
+<circle cx="2150.0" cy="1873.1" r="7.0" fill="#d98a00"/>
+<circle cx="2150.0" cy="626.9" r="136.4" fill="none" stroke="#d98a00" stroke-width="4.0" stroke-dasharray="20 14"/>
+<circle cx="2150.0" cy="626.9" r="7.0" fill="#d98a00"/>
+<circle cx="1593.0" cy="1016.4" r="16.3" fill="#fbfbf6" stroke="#222" stroke-width="3.3"/>
+<circle cx="1639.5" cy="1016.4" r="16.3" fill="#c62828" stroke="#222" stroke-width="3.3"/>
+<line x1="1035.9" y1="1916.2" x2="3264.1" y2="1916.2" stroke="#444" stroke-width="3" marker-start="url(#a)" marker-end="url(#a)"/>
+<text x="2150.0" y="1974.2" font-size="58" text-anchor="middle" fill="#222">长边 3594 mm（台呢碰撞面）</text>
+<line x1="935.9" y1="693.8" x2="935.9" y2="1806.2" stroke="#444" stroke-width="3" marker-start="url(#a)" marker-end="url(#a)"/>
+<text x="911.9" y="1250.0" font-size="58" text-anchor="middle" fill="#222" transform="rotate(-90 911.9 1250.0)">短边 1794 mm</text>
+<text x="2150.0" y="553.8" font-size="50" text-anchor="middle" fill="#222">球 Ø52.5 mm（真实比例，两个圆即两颗球）</text>
+<line x1="1035.9" y1="2036.2" x2="1345.9" y2="2036.2" stroke="#222" stroke-width="8"/>
+<text x="1363.9" y="2054.2" font-size="48" fill="#222">500 mm</text>
+<text x="2150.0" y="90" font-size="74" text-anchor="middle" fill="#111">PCOL 复刻 · 球桌与球的物理俯视图（纯结构，无材质）</text>
+<rect x="56" y="146.0" width="38" height="20" fill="#eef7ee" stroke="#555" stroke-width="2"/>
+<text x="108" y="170.0" font-size="46" fill="#222">台呢碰撞面（ground 组：一整个矩形，没有袋口开孔）</text>
+<rect x="56" y="204.0" width="38" height="20" fill="#2f7d32" stroke="#555" stroke-width="2"/>
+<text x="108" y="228.0" font-size="46" fill="#222">库边鼻面：54 段折线（含袋口斜切面）</text>
+<rect x="56" y="262.0" width="38" height="20" fill="#d98a00" stroke="#555" stroke-width="2"/>
+<text x="108" y="286.0" font-size="46" fill="#222">袋口捕获半径 220 mm（落袋判定用，不是几何开孔）</text>
+<rect x="56" y="320.0" width="38" height="20" fill="#222" stroke="#555" stroke-width="2"/>
+<text x="108" y="344.0" font-size="46" fill="#222">球 Ø 52.5 mm（与真实斯诺克球同尺寸）</text>
+<rect x="38.0" y="682.0" width="940" height="384" fill="#fafafa" stroke="#888" stroke-width="3"/>
+<text x="56.0" y="730.0" font-size="40" fill="#555">台呢（碰撞面）</text>
+<text x="446.0" y="730.0" font-size="40" fill="#111">3594 × 1794 mm</text>
+<text x="56.0" y="780.0" font-size="40" fill="#555">球</text>
+<text x="446.0" y="780.0" font-size="40" fill="#111">Ø 52.5 mm（R 26.25 mm）</text>
+<text x="56.0" y="830.0" font-size="40" fill="#555">袋口捕获半径</text>
+<text x="446.0" y="830.0" font-size="40" fill="#111">220 mm</text>
+<text x="56.0" y="880.0" font-size="40" fill="#555">球径 / 捕获半径</text>
+<text x="446.0" y="880.0" font-size="40" fill="#111">0.24</text>
+<text x="56.0" y="930.0" font-size="40" fill="#555">真实参考嘴宽</text>
+<text x="446.0" y="930.0" font-size="40" fill="#111">角袋 ≈86 · 中袋 ≈104 mm</text>
+<text x="56.0" y="980.0" font-size="40" fill="#555">球径 / 角袋嘴</text>
+<text x="446.0" y="980.0" font-size="40" fill="#111">0.61</text>
+<text x="56.0" y="1030.0" font-size="40" fill="#555">球径 / 中袋嘴</text>
+<text x="446.0" y="1030.0" font-size="40" fill="#111">0.50</text>
+</svg>
