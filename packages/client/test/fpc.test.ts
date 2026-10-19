@@ -785,7 +785,7 @@ describe('resetAimInputs：回合开始时复位一次性瞄准输入（原版 a
     expect(fpc.currentPower).toBeCloseTo(0.5, 9);
   });
 
-  it('只复位仰角/力度：瞄准角、塞、俯身状态都不动', () => {
+  it('🔴 三项一起复位：仰角归零、力度回 50%、**塞也清零**；瞄准角与俯身状态不动', () => {
     const fpc = makeFpc();
     fpc.update(0, CUE);
     fpc.setLocalState(FpcState.AIM, false, CUE);
@@ -801,9 +801,16 @@ describe('resetAimInputs：回合开始时复位一次性瞄准输入（原版 a
     expect(fpc.currentAimYaw).toBeCloseTo(yaw0, 12);
     expect(fpc.aimTransition).toBeCloseTo(ratio0, 12);
     expect(fpc.currentElevation).toBe(0);
-    // 塞保持不动（原版 activate() 也不清塞）
+    expect(fpc.currentPower).toBeCloseTo(0.5, 9);
+    /*
+     * 🔴 2026-11（主人报「击球之后下次击球还是上次的塞」）：塞**必须**一起清零。
+     * 以前这里断言"塞保持不动"，正是那个 bug 的固化。
+     */
     const params = fpc.shotParams();
-    expect(params.sideSpin).toBeCloseTo(0.4, 9);
-    expect(params.verticalSpin).toBeCloseTo(-0.3, 9);
+    expect(params.sideSpin).toBe(0);
+    expect(params.verticalSpin).toBe(0);
+    // 瞄准角与俯身过渡不受影响
+    expect(fpc.currentAimYaw).toBeCloseTo(yaw0, 12);
+    expect(fpc.aimTransition).toBeCloseTo(ratio0, 12);
   });
 });

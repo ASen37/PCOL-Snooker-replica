@@ -138,7 +138,7 @@ export interface HudState {
  * ⚠️ 旧实现写死 `8 + spin*7`：圆心偏了 3px（**不加塞时点也不在圆心**），
  *    半径系数也把 0.6 的比例拍成了 7。
  */
-const SPIN_PAD_RADIUS = 11;
+export const SPIN_PAD_RADIUS = 11;
 
 /**
  * 塞位图圆点的**唯一**映射：归一化塞位 → `.spin-dot` 的 `left` / `top`（px）。
@@ -157,14 +157,59 @@ const SPIN_PAD_RADIUS = 11;
  *
  * `.spin-dot` 自带 `margin: -2.5px 0 0 -2.5px` ⇒ `left` / `top` 即点的**中心**。
  */
-export function spinDotOffset(spin: {
-  readonly x: number;
-  readonly y: number;
-}): { readonly left: number; readonly top: number } {
+export function spinDotOffset(spin: { readonly x: number; readonly y: number }): {
+  readonly left: number;
+  readonly top: number;
+} {
   const r = SPIN_PAD_RADIUS * FPC_TUNING.spinMaxOffsetFactor;
   return {
     left: SPIN_PAD_RADIUS + spin.x * r,
     top: SPIN_PAD_RADIUS - spin.y * r,
+  };
+}
+
+/**
+ * 锁存后的「塞位显示」。
+ *
+ * `rawSide` / `rawVertical` 是**玩家原始拖动值**（`fpc.sideSpin/verticalSpin`），
+ * `side` / `vertical` 是**真正显示给玩家的值**（拖动那一刻按当时几何换算出来的）。
+ */
+export interface LatchedSpin {
+  readonly rawSide: number;
+  readonly rawVertical: number;
+  readonly side: number;
+  readonly vertical: number;
+}
+
+/**
+ * 塞位图的**锁存器**：只有原始拖动值变了才重新取一次"实际塞位"，否则沿用旧值。
+ *
+ * 🔴 2026-11 主人两次反馈的折中：
+ * 1. 「贴库时显示低杆、但实际打不出低杆」⇒ 显示值要取**物理真正打到的点**
+ *    （`fpc.effectiveSpinFromKiss()`）；
+ * 2. 「圆点会随母球移动一直动态改变」⇒ 不能每帧都按当前几何重算，
+ *    否则瞄准/走位一动圆点就漂 —— 而玩家关心的只是**自己刚才施加的那一杆**。
+ *
+ * 于是：**边沿触发**。原始拖动值不变 ⇒ 返回上一次的锁存结果（圆点静止）；
+ * 变了（拖塞 / 清塞 / 复位）⇒ 用这一帧的 `measured` 重新锁存。
+ *
+ * @param prev     上一次的锁存结果（`null` = 还没有）
+ * @param rawSide  当前原始横向塞（−1..1，正 = 右塞）
+ * @param rawVertical 当前原始纵向塞（−1..1，正 = 高杆）
+ * @param measured 这一帧按几何换算出的"实际塞"；没有杆（站立态）时传 `null` ⇒ 用原始值
+ */
+export function latchSpin(
+  prev: LatchedSpin | null,
+  rawSide: number,
+  rawVertical: number,
+  measured: { readonly side: number; readonly vertical: number } | null,
+): LatchedSpin {
+  if (prev && prev.rawSide === rawSide && prev.rawVertical === rawVertical) return prev;
+  return {
+    rawSide,
+    rawVertical,
+    side: measured?.side ?? rawSide,
+    vertical: measured?.vertical ?? rawVertical,
   };
 }
 

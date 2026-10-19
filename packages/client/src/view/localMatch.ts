@@ -370,6 +370,15 @@ export class LocalMatch {
           '它们必须同源同序（见 localMatch.ts 文件头）。',
       );
     }
+    /*
+     * 🔴 2026-11（主人报「开局首次击球没有手中球提示」）：
+     * 斯诺克的开球杆**是从 D 区打的**（原版 `inHand = 2` ⇒ 自动进 D 区摆位子控制组），
+     * 但本工程开局把 `_inHand` 留在字段默认值 `NONE`，于是 HUD 的 `IN HAND` 不显示、
+     * 自动摆位/提示（只写在联机的 `applyGameStateNow()` 里）也不会触发。
+     * 这里按原版语义：开局就给 **D 区手中球**。
+     */
+    this._inHand = InHandLevel.D_AREA;
+
     // 开局先同步一次，确保画面上的球位就是物理世界的球位
     this.syncBalls();
   }

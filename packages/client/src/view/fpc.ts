@@ -1361,6 +1361,61 @@ export class FirstPersonController {
   }
 
   /**
+   * **物理真正打到的塞位**（归一化 −1..1）——HUD 的塞位图应当显示这个，而不是玩家的原始拖动值。
+   *
+   * ## 为什么两者会不一样（2026-11 主人报「贴库时塞位图显示低杆，但实际打不出低杆」）
+   *
+   * 玩家的拖动量存在 `locTip`（球杆**局部**坐标系）；贴库/贴球时 `solveStickGeom` 会把杆
+   * 抬起十几度（实测贴右库 15°、贴角袋位形 40°），于是「局部 −Y（低杆）」在**球面上
+   * 真正打到的点**并不在下方，甚至跑到上方。物理的冲量由 `kissPoint` + `kissDir` 决定
+   * （见 `sim-core/shot.ts`），所以**击打结果跟着 `kissPoint` 走**，而塞位图原来只看 `locTip`
+   * ⇒ 显示与实际脱节。
+   *
+   * 实测（`maxTipOffset = 15.75 mm`）：
+   *
+   * | 位形 | 拖动 | 实际打到 |
+   * | --- | --- | --- |
+   * | 台心 · 低杆 | vert −1 | vert **−0.896**（≈90%，杆微抬吃掉一点） |
+   * | 贴右库 · 低杆 | vert −1 | vert **+1.403**（翻到上方） |
+   * | 贴右库 · 左塞 | side −1 | side **+0.968**（翻到右侧） |
+   *
+   * ## 换算口径
+   *
+   * `kissPoint − 球心` 是球面上的偏移；把它分解到「世界竖直」与「瞄准方向的右手侧」两个轴上，
+   * 再按 `maxTipOffset` 归一化。**符号与 `normalizedSpin()` 完全一致**
+   * （`side > 0` = 右塞、`vertical > 0` = 高杆），所以 HUD 的 `spinDotOffset()` 不用改。
+   *
+   * @param kiss 物理击球点（`sim-core` 的 `stickKiss()` 结果；`dir` 用不到）
+   * @param cue  母球球心
+   */
+  effectiveSpinFromKiss(
+    kiss: { readonly point: { readonly x: number; readonly y: number; readonly z: number } },
+    cue: { readonly x: number; readonly y: number; readonly z: number },
+  ): { side: number; vertical: number } {
+    const max = this.maxTipOffset();
+    if (!(max > 0)) return { side: 0, vertical: 0 };
+    const dx = kiss.point.x - cue.x;
+    const dy = kiss.point.y - cue.y;
+    const dz = kiss.point.z - cue.z;
+    /*
+     * 瞄准方向的**画面右手侧**。
+     *
+     * 🔴 2026-11（主人报「左右塞显示反了」）：这一对轴第一次写成了 `(−sin, cos)`，
+     * 那是数学上的"右手系 cross(up, forward)"；而 Babylon 是**左手系**，
+     * 瞄准 +X（`aimYaw = 0`）、上 = +Y 时，**画面右是 −Z**（不是 +Z）。
+     * 实测（自由位形、拖右塞 `side = +1`）：用旧轴算出来是 `−0.959`（正好镜像），
+     * 换成下面这对轴后是 `+0.959` —— 与拖动同号。
+     */
+    const rightX = Math.sin(this.aimYaw);
+    const rightZ = -Math.cos(this.aimYaw);
+    const lateral = dx * rightX + dz * rightZ;
+    // 与 `spinOffsetFromLocal()` 同号：`side > 0` = 右塞（`lateral` 已按"画面右为正"取）
+    const side = clamp(lateral / max, -1, 1);
+    const vertical = clamp(dy / max, -1, 1);
+    return { side: side === 0 ? 0 : side, vertical: vertical === 0 ? 0 : vertical };
+  }
+
+  /**
    * 复位视角（原版 `R`）。
    *
    * 逐字来自 `Fi.resetLookAt`（@118800）：
@@ -1456,6 +1511,13 @@ export class FirstPersonController {
   resetAimInputs(): void {
     this.elevation = 0;
     this.power = FPC_TUNING.defaultPower;
+    /*
+     * 🔴 2026-11（主人报「击球之后下次击球还是上次的塞」）：
+     * 原版在控制组 `activate()` 里把杆的状态一起清掉，所以**塞必须和力度/仰角一起复位**。
+     * 以前这里只复位了后两项 ⇒ 上一杆的左塞/低杆会黏到下一杆（而且玩家看不出来，
+     * 因为塞位图只显示"当前值"，不显示"这是上一杆留下的"）。
+     */
+    this.clearSpin();
   }
 
   /**

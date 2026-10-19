@@ -123,95 +123,91 @@ describe('rotationVectorToQuaternion（物理轴角 → 渲染四元数）', () 
 });
 
 describe('打一杆：出杆 → 逐帧 step → 球停 → 判罚 → 推进局面', () => {
-  it(
-    '低力度正对红球堆出杆：母球动、日志有记录、判罚与局面都产出了',
-    () => {
-      const actors = makeActors(BALL_COUNT);
-      let finished: unknown = null;
-      const match = new LocalMatch({
-        mesh: MESH,
-        actors,
-        onShotFinished: (r) => {
-          finished = r;
-        },
-      });
+  it('低力度正对红球堆出杆：母球动、日志有记录、判罚与局面都产出了', () => {
+    const actors = makeActors(BALL_COUNT);
+    let finished: unknown = null;
+    const match = new LocalMatch({
+      mesh: MESH,
+      actors,
+      onShotFinished: (r) => {
+        finished = r;
+      },
+    });
 
-      const before = match.world.balls.map((b) => ({ x: b.position.x, z: b.position.z }));
+    const before = match.world.balls.map((b) => ({ x: b.position.x, z: b.position.z }));
 
-      expect(match.phase).toBe(MatchPhase.READY);
-      expect(match.isMyTurn).toBe(true);
+    expect(match.phase).toBe(MatchPhase.READY);
+    expect(match.isMyTurn).toBe(true);
 
-      /*
-       * 力度 0.25 → 0.45 朝 +X（红球堆方向）。
-       *
-       * 🔴 2026-11：台面摩擦合成改回原版的 `max(0.01, 0.15) = 0.15`（见 `sim-core`
-       *    的 `SPContact.ts`，**已由原版线上真靶确认**：原版球-台布摩擦就是 0.15）
-       *    之后，0.25 的力度**滚不到红球堆** ⇒ `cueBallHitAnything = false`。
-       *    本用例要钉的是「出杆 → 撞到球 → 判罚 → 推进」链路，所以把力度提到能撞上的量级，
-       *    并同步更新下面那条核对 `params.power` 的断言。
-       */
-      const ok = match.shoot({ aimYaw: 0, aimPitch: 0, power: 0.45, sideSpin: 0, verticalSpin: 0 });
-      expect(ok).toBe(true);
-      expect(match.phase).toBe(MatchPhase.SIMULATING);
+    /*
+     * 力度 0.25 → 0.45 朝 +X（红球堆方向）。
+     *
+     * 🔴 2026-11：台面摩擦合成改回原版的 `max(0.01, 0.15) = 0.15`（见 `sim-core`
+     *    的 `SPContact.ts`，**已由原版线上真靶确认**：原版球-台布摩擦就是 0.15）
+     *    之后，0.25 的力度**滚不到红球堆** ⇒ `cueBallHitAnything = false`。
+     *    本用例要钉的是「出杆 → 撞到球 → 判罚 → 推进」链路，所以把力度提到能撞上的量级，
+     *    并同步更新下面那条核对 `params.power` 的断言。
+     */
+    const ok = match.shoot({ aimYaw: 0, aimPitch: 0, power: 0.45, sideSpin: 0, verticalSpin: 0 });
+    expect(ok).toBe(true);
+    expect(match.phase).toBe(MatchPhase.SIMULATING);
 
-      // 以固定步长把这一杆推完（dt 传 1/60，累加器在 World 内部）
-      let frames = 0;
-      const dt = 1 / 60;
-      while (match.phase === MatchPhase.SIMULATING && frames < 60 * 60) {
-        match.update(dt);
-        frames++;
-      }
-      expect(match.phase).toBe(MatchPhase.READY);
-      expect(frames).toBeLessThan(60 * 60);
+    // 以固定步长把这一杆推完（dt 传 1/60，累加器在 World 内部）
+    let frames = 0;
+    const dt = 1 / 60;
+    while (match.phase === MatchPhase.SIMULATING && frames < 60 * 60) {
+      match.update(dt);
+      frames++;
+    }
+    expect(match.phase).toBe(MatchPhase.READY);
+    expect(frames).toBeLessThan(60 * 60);
 
-      // ---- 球真的动了 ----
-      let moved = 0;
-      for (let i = 0; i < BALL_COUNT; i++) {
-        const b = match.world.balls[i];
-        const delta = Math.hypot(b.position.x - before[i].x, b.position.z - before[i].z);
-        if (delta > 1e-4) moved++;
-      }
-      // ⚠️ 2026-11 摩擦修正后 0.25 力度滚不到球堆 ⇒ 至少母球必须动
-      expect(moved).toBeGreaterThanOrEqual(1);
+    // ---- 球真的动了 ----
+    let moved = 0;
+    for (let i = 0; i < BALL_COUNT; i++) {
+      const b = match.world.balls[i];
+      const delta = Math.hypot(b.position.x - before[i].x, b.position.z - before[i].z);
+      if (delta > 1e-4) moved++;
+    }
+    // ⚠️ 2026-11 摩擦修正后 0.25 力度滚不到球堆 ⇒ 至少母球必须动
+    expect(moved).toBeGreaterThanOrEqual(1);
 
-      // ---- 渲染 actor 跟着物理走（同步过） ----
-      for (let i = 0; i < BALL_COUNT; i++) {
-        expect(actors[i].position.x).toBe(match.world.balls[i].position.x);
-        expect(actors[i].position.z).toBe(match.world.balls[i].position.z);
-      }
-      expect(match.maxMeshPhysicsDelta()).toBe(0);
+    // ---- 渲染 actor 跟着物理走（同步过） ----
+    for (let i = 0; i < BALL_COUNT; i++) {
+      expect(actors[i].position.x).toBe(match.world.balls[i].position.x);
+      expect(actors[i].position.z).toBe(match.world.balls[i].position.z);
+    }
+    expect(match.maxMeshPhysicsDelta()).toBe(0);
 
-      // ---- 记录 / 日志 / 判罚 / 推进 ----
-      const rec = match.lastShot;
-      expect(rec).not.toBeNull();
-      expect(finished).toBe(rec);
-      expect(rec!.seq).toBe(1);
-      expect(rec!.params.power).toBe(0.45);
-      // 杆头速度用的是 sim-core 的同一条公式：(0.5 + 11p)(3.2 + 6p)
-      expect(rec!.tipSpeed).toBeCloseTo((0.5 + 11 * 0.45) * (3.2 + 6 * 0.45), 9);
-      // 母球确实碰到了球（正对红球堆）
-      expect(rec!.log.cueBallHitAnything).toBe(true);
-      expect(rec!.log.firstHitsIndices.length).toBeGreaterThan(0);
-      expect(rec!.nKissed).toBeGreaterThan(0);
-      // 判罚：第一杆朝红球堆，目标就是红球 → 不该判犯规
-      expect(rec!.judge.foulCode).toBe(0);
-      expect(rec!.judge.ballOnUsed).toBe(1);
-      // 局状态机产出了下一步（换手或续杆，且都带中文说明）
-      expect(rec!.advance.state.nRounds).toBe(1);
-      expect(rec!.advance.notes.length).toBeGreaterThan(0);
-    },
-    120_000,
-  );
+    // ---- 记录 / 日志 / 判罚 / 推进 ----
+    const rec = match.lastShot;
+    expect(rec).not.toBeNull();
+    expect(finished).toBe(rec);
+    expect(rec!.seq).toBe(1);
+    expect(rec!.params.power).toBe(0.45);
+    // 杆头速度用的是 sim-core 的同一条公式：(0.5 + 11p)(3.2 + 6p)
+    expect(rec!.tipSpeed).toBeCloseTo((0.5 + 11 * 0.45) * (3.2 + 6 * 0.45), 9);
+    // 母球确实碰到了球（正对红球堆）
+    expect(rec!.log.cueBallHitAnything).toBe(true);
+    expect(rec!.log.firstHitsIndices.length).toBeGreaterThan(0);
+    expect(rec!.nKissed).toBeGreaterThan(0);
+    // 判罚：第一杆朝红球堆，目标就是红球 → 不该判犯规
+    expect(rec!.judge.foulCode).toBe(0);
+    expect(rec!.judge.ballOnUsed).toBe(1);
+    // 局状态机产出了下一步（换手或续杆，且都带中文说明）
+    expect(rec!.advance.state.nRounds).toBe(1);
+    expect(rec!.advance.notes.length).toBeGreaterThan(0);
+  }, 120_000);
 
   it('SIMULATING 期间拒绝再次出杆', () => {
     const actors = makeActors(BALL_COUNT);
     const match = new LocalMatch({ mesh: MESH, actors });
-    expect(
-      match.shoot({ aimYaw: 0, aimPitch: 0, power: 0.3, sideSpin: 0, verticalSpin: 0 }),
-    ).toBe(true);
-    expect(
-      match.shoot({ aimYaw: 0, aimPitch: 0, power: 0.3, sideSpin: 0, verticalSpin: 0 }),
-    ).toBe(false);
+    expect(match.shoot({ aimYaw: 0, aimPitch: 0, power: 0.3, sideSpin: 0, verticalSpin: 0 })).toBe(
+      true,
+    );
+    expect(match.shoot({ aimYaw: 0, aimPitch: 0, power: 0.3, sideSpin: 0, verticalSpin: 0 })).toBe(
+      false,
+    );
   });
 
   it('出杆后按 `AUTO_STAND_DELAY_SECONDS` 报一次「自动起身」，且只报一次', () => {
@@ -316,9 +312,9 @@ describe('🔴 维度 B：本地热座 vs 固定座位（「只能打一杆」�
   const HANDOVER_BALL_SET = [0, -0.5, 0, 1, -0.2, 0];
 
   function shootUntilReady(match: LocalMatch): number {
-    expect(
-      match.shoot({ aimYaw: 0, aimPitch: 0, power: 0.2, sideSpin: 0, verticalSpin: 0 }),
-    ).toBe(true);
+    expect(match.shoot({ aimYaw: 0, aimPitch: 0, power: 0.2, sideSpin: 0, verticalSpin: 0 })).toBe(
+      true,
+    );
     let frames = 0;
     while (match.phase === MatchPhase.SIMULATING && frames < 60 * 60) {
       match.update(1 / 60);
@@ -386,12 +382,21 @@ describe('母球手中球：inHand 三态与写回物理（原版 0/1/2）', () 
     const match = new LocalMatch({ mesh: MESH, actors });
     const cue = match.world.cueBall!;
     const before = { x: cue.position.x, z: cue.position.z };
-
+    /*
+     * 🔴 2026-11 起**开局就是 D 区手中球**（斯诺克开球从 D 区打，原版 `inHand = 2`），
+     * 所以这里先把它摆掉（降成 1 = 台面任意），再验证「没有手中球时不能摆」。
+     */
+    expect(match.inHandLevel).toBe(InHandLevel.D_AREA);
+    expect(match.placeCueBall(-1.2, 0.1)).toBe(true);
+    match.setInHandLevel(InHandLevel.NONE);
     expect(match.inHandLevel).toBe(InHandLevel.NONE);
     expect(match.inHand).toBe(false);
-    expect(match.placeCueBall(-1.2, 0.1)).toBe(false);
-    expect(cue.position.x).toBe(before.x);
-    expect(cue.position.z).toBe(before.z);
+    const after = { x: cue.position.x, z: cue.position.z };
+    expect(match.placeCueBall(-0.8, 0.05)).toBe(false);
+    // 「一点不动」= 与**被拒绝之前**完全一致（`before` 是开局球位，那时已经摆过一次了）
+    expect(cue.position.x).toBe(after.x);
+    expect(cue.position.z).toBe(after.z);
+    expect(cue.position.x).not.toBe(before.x);
   });
 
   it('等级 2 放好一次 ⇒ 自动降档到 1（逐字复刻 _onRespotCueballResponse）', () => {
@@ -422,9 +427,9 @@ describe('母球手中球：inHand 三态与写回物理（原版 0/1/2）', () 
     const actors = makeActors(BALL_COUNT);
     const match = new LocalMatch({ mesh: MESH, actors });
     match.setInHandLevel(InHandLevel.D_AREA);
-    expect(
-      match.shoot({ aimYaw: 0, aimPitch: 0, power: 0.2, sideSpin: 0, verticalSpin: 0 }),
-    ).toBe(true);
+    expect(match.shoot({ aimYaw: 0, aimPitch: 0, power: 0.2, sideSpin: 0, verticalSpin: 0 })).toBe(
+      true,
+    );
     expect(match.placeCueBall(-1.2, 0)).toBe(false);
   });
 
@@ -438,8 +443,13 @@ describe('母球手中球：inHand 三态与写回物理（原版 0/1/2）', () 
     expect(red.position.x).toBeCloseTo(0.4, 12);
     expect(red.position.z).toBeCloseTo(0.2, 12);
     expect(match.maxMeshPhysicsDelta()).toBe(0);
-    // 母球仍然拒绝（它没有在手中）
-    expect(match.placeCueBall(-1.2, 0)).toBe(false);
+    /*
+     * 🔴 2026-11 起**开局就是 D 区手中球**，所以母球此刻**是**可以摆的（这不是本用例要测的东西）。
+     * 把它消耗掉之后再验证「没有手中球时拒绝」。
+     */
+    expect(match.placeCueBall(-1.2, 0)).toBe(true);
+    match.setInHandLevel(InHandLevel.NONE);
+    expect(match.placeCueBall(-1.0, 0)).toBe(false);
   });
 
   it('出杆会把母球从「手中」清掉（原版 checkResult 的 t.inHand = 0）', () => {

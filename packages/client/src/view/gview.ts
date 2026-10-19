@@ -35,6 +35,7 @@ import {
   getParams,
   PLAY_AREA,
   STICK_SPECS,
+  stickKiss,
   type CollisionMeshJson,
   type PredictionCtx,
   type ShotParams,
@@ -61,7 +62,7 @@ import {
   type FpcPose,
   type FpcStateValue,
 } from './fpc.js';
-import type { HudState } from './hud.js';
+import { latchSpin, type HudState, type LatchedSpin } from './hud.js';
 import { LocalMatch, MatchPhase, type ShotRecord } from './localMatch.js';
 import { TracePlayer } from '../net/tracePlayer.js';
 import type { GameStatePayload, JudgeResult } from '@pcol/protocol';
@@ -229,9 +230,39 @@ export class GView {
    */
   private onAutoPlaceInHand: (() => void) | null = null;
 
+  /**
+   * 上一次「已经提示过手中球」的等级（`0` = 没有手中球）。
+   *
+   * 🔴 2026-11（主人报「母球落袋 / 开局首杆 都没有手中球提示」）：
+   * 提示与自动摆位原来只写在联机的 `applyGameStateNow()` 里（收到 `GAME_STATE` 时调一次），
+   * **单机（热座）路径根本没有调用者** —— `LocalMatch` 自己维护 `_inHand`，却没人把它说给玩家。
+   * 这里用一个上升沿标记把它接到单机，行为与联机路径一致。
+   */
+  private promptedInHandLevel = 0;
+
   /** 注册「自动进入手中球摆位」的回调（原版 @5430 的 `_activateSubControl("inHand")`） */
   setAutoPlaceInHand(handler: (() => void) | null): void {
     this.onAutoPlaceInHand = handler;
+  }
+
+  /**
+   * **单机**把「手中球」说给玩家（联机走 `applyGameStateNow()`，两条路径行为一致）。
+   *
+   * 触发条件 = 「轮到我」且 `inHand === 2`（仅 D 区）的一次**上升沿**：
+   * - 提示：`手中球：在「D」区内点击台面放置母球（ESC 取消）`；
+   * - 自动进入摆位态（原版 `_activateSubControl('inHand')`），玩家不用先知道按 `P`。
+   *
+   * 摆好一次后 `LocalMatch` 会把等级降成 `1`（可再摆），那时不再自动进 —— 与原版一致。
+   */
+  private syncInHandPrompt(): void {
+    const match = this.match;
+    const level = match?.inHandLevel ?? 0;
+    if (level === this.promptedInHandLevel) return;
+    const risingTo2 = level === 2 && match?.isMyTurn === true;
+    this.promptedInHandLevel = level;
+    if (!risingTo2) return;
+    this.setMessage('手中球：在「D」区内点击台面放置母球（ESC 取消）', 'info');
+    this.onAutoPlaceInHand?.();
   }
   /**
    * 设置面板 → 帧率上限（`0` = 不限）。运行时立即生效。
@@ -919,6 +950,7 @@ export class GView {
     }
 
     // ---- 7. HUD ----
+    this.syncInHandPrompt();
     this.onFrame?.(this.hudState());
   }
 
@@ -1416,6 +1448,9 @@ esetStroke() 才拉回静止位。
   /** 切回正常瞄准态时用（`main.ts` 装配摆位层时注入，见 `setPlacingSource`） */
   private placingSource: (() => boolean) | undefined;
 
+  /** 塞位图的锁存结果（见 `hud.ts` 的 `latchSpin()`；拖动塞时才刷新） */
+  private latchedSpin: LatchedSpin | null = null;
+
   /**
    * 注入「当前是否摆位态」的只读来源。
    *
@@ -1436,14 +1471,44 @@ esetStroke() 才拉回静止位。
     const phase = match?.phase ?? MatchPhase.READY;
     const frame = match?.frame;
 
+    /*
+     * ---- 塞位图显示「物理真正打到的塞位」（P0，2026-11）----
+     *
+     * 贴库/贴球时 `solveStickGeom` 会把杆抬起十几度，玩家拖的「低杆」在球面上实际打到的
+     * 点可能翻到上方（实测贴右库拖 vert = −1 实际是 +1.40）。物理冲量由 `kissPoint` 决定，
+     * 所以**塞位图必须显示这个点**，否则就是"图上是低杆、打出来不是"。
+     * 站立态（没有杆）时退回玩家输入的原始值。
+     */
+    const rawSide = fpc?.sideSpin ?? 0;
+    const rawVertical = fpc?.verticalSpin ?? 0;
+    const measured = ((): { side: number; vertical: number } | null => {
+      const constraint = this.stick?.constraint;
+      const cue = this.match?.cueBallState();
+      if (!fpc || !constraint || !cue) return null;
+      const kiss = stickKiss(
+        { x: cue.x, y: cue.y, z: cue.z },
+        constraint.tip,
+        constraint.support,
+        cue.radius,
+        STICK_SPECS.stickAlpha.tipRadius,
+      );
+      return fpc.effectiveSpinFromKiss(kiss, { x: cue.x, y: cue.y, z: cue.z });
+    })();
+    /*
+     * 🔴 **锁存**（见 `hud.ts` 的 `latchSpin()`）：`measured` 每帧都在变（几何随瞄准变），
+     * 但塞位图只在**玩家拖动塞的那一刻**取一次 ⇒ 之后瞄准/走位都不会让圆点漂。
+     */
+    this.latchedSpin = latchSpin(this.latchedSpin, rawSide, rawVertical, measured);
+    const effectiveSpin = this.latchedSpin;
+
     return {
       // 观察相机下隐藏 HUD（理由见 `view/hud.ts` 的 `HudState.visible`）
       visible: this.camMode === CameraMode.FPC,
       fpcState: state,
       squatted: fpc?.isSquatting ?? false,
       power: fpc?.currentPower ?? 0,
-      sideSpin: fpc?.sideSpin ?? 0,
-      verticalSpin: fpc?.verticalSpin ?? 0,
+      sideSpin: effectiveSpin?.side ?? fpc?.sideSpin ?? 0,
+      verticalSpin: effectiveSpin?.vertical ?? fpc?.verticalSpin ?? 0,
       elevationDeg: ((fpc?.currentElevation ?? 0) * 180) / Math.PI,
       isMyTurn,
       // 本地热座（单机默认）：谁轮到现在，本地就操控谁（见 localMatch.ts 文件头）
