@@ -38,9 +38,9 @@ function fakeStorage(init: Record<string, string> = {}, opts: { failWrite?: bool
 }
 
 describe('设置的默认值与校验', () => {
-  it('默认：帧率不限、渲染倍率跟随屏幕', () => {
+  it('默认：帧率上限 120、渲染倍率跟随屏幕（2026-11 主人要求不再默认「不限」）', () => {
     const d = defaultSettings();
-    expect(d.fpsCap).toBe(0);
+    expect(d.fpsCap).toBe(120);
     expect(d.renderScale).toBe(0);
     // 每一项都有默认值，且默认值自己就是合法档位
     for (const spec of SETTINGS) {
@@ -51,9 +51,9 @@ describe('设置的默认值与校验', () => {
   it('坏数据一律回落默认：缺键 / 类型不对 / 越界 / NaN / null', () => {
     expect(sanitizeSettings(null)).toEqual(defaultSettings());
     expect(sanitizeSettings('garbage')).toEqual(defaultSettings());
-    expect(sanitizeSettings({ fpsCap: 59 }).fpsCap).toBe(0); // 59 不在档位里
-    expect(sanitizeSettings({ fpsCap: '60' }).fpsCap).toBe(0); // 字符串不算数字
-    expect(sanitizeSettings({ fpsCap: Number.NaN }).fpsCap).toBe(0);
+    expect(sanitizeSettings({ fpsCap: 59 }).fpsCap).toBe(120); // 59 不在档位里 ⇒ 回落默认 120
+    expect(sanitizeSettings({ fpsCap: '60' }).fpsCap).toBe(120); // 字符串不算数字 ⇒ 回落默认
+    expect(sanitizeSettings({ fpsCap: Number.NaN }).fpsCap).toBe(120);
     expect(sanitizeSettings({ fpsCap: 120 }).fpsCap).toBe(120); // 合法值要保住
     expect(sanitizeSettings({ renderScale: 0.75 }).renderScale).toBe(0.75);
     // 未知键被丢掉
@@ -96,8 +96,9 @@ describe('设置仓库（createSettingsStore）', () => {
 
   it('storage 不可用 / 写失败都不抛（退化成内存）', () => {
     const store = createSettingsStore(null);
-    expect(store.set('fpsCap', 120)).toBe(true);
-    expect(store.get().fpsCap).toBe(120);
+    // ⚠️ 120 现在是**默认值**，`set(120)` 会返回 false（无变化）⇒ 这里用 240 验证"能写进去"
+    expect(store.set('fpsCap', 240)).toBe(true);
+    expect(store.get().fpsCap).toBe(240);
 
     const broken = fakeStorage({}, { failWrite: true });
     const store2 = createSettingsStore(broken);

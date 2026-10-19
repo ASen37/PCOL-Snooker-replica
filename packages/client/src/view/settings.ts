@@ -64,7 +64,10 @@ export const SETTINGS: readonly SettingSpec[] = [
       '所以高刷屏上更高帧率也不会出错，只是手感与原版略有差别。' +
       '⚠️ 在 165Hz 屏上设 60/120，单帧间隔会在 2 与 3 个 vsync 间交替（165 不是 60 的整数倍），可能觉得轻微不均匀。',
     options: FPS_CAP_OPTIONS,
-    defaultValue: 0,
+    // 2026-11（主人要求）：默认 **120**，不再默认「不限」。
+    // 原因：不限时高刷屏会跑满（功耗/发热上去了），而 120 已经比 60 明显顺；
+    // 想要「不限」仍可在面板里选（选项没删）。
+    defaultValue: 120,
   },
   {
     id: 'renderScale',
