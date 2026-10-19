@@ -213,6 +213,94 @@ export interface BallInHandPayload {
   inHand: number;
 }
 
+/**
+ * `AIM_STATE` 的载荷（T2：对手球杆同步）。
+ *
+ * ## 为什么这些字段、为什么能这么小
+ *
+ * 对手要"看见我的杆"，需要且只需要：**杆在哪儿、朝哪、抬多少、加了多少塞、力度条多长**。
+ * 球的位置也要带上 —— 摆球（手中球）时母球会移动，光有瞄准角摆不出来。
+ *
+ * ## 编码
+ *
+ * 协议信封是 JSON（见 `encode()`），所以这里直接用普通数字，不做定点打包：
+ * 15 Hz × 约 90 字节 ≈ 1.3 KB/s，相对关键帧（一杆 143–234 KiB）完全可忽略。
+ *
+ * ## 谁填 `playerIndex`
+ *
+ * **服务端**。客户端发上来的 `playerIndex` 一律**忽略并覆盖**（座位真相在服务端，
+ * 与 `SHOT` 的处理一致 —— 否则对手可以冒充另一个人摆杆）。
+ * 所以客户端发送时这个字段可以省略。
+ */
+export interface AimStatePayload {
+  /** 发送者座位（**服务端填**；客户端发上来的会被覆盖） */
+  playerIndex?: number;
+  /** 是否正在俯身瞄准（`false` ⇒ 对手那边**不显示**球杆） */
+  active: boolean;
+  /** 水平瞄准角（弧度，`0 = +X`，与 `ShotParams.aimYaw` 同向） */
+  aimYaw: number;
+  /** 仰角（弧度，正 = 抬杆尾，与 `ShotParams.aimPitch` 同向） */
+  aimPitch: number;
+  /** 左右塞（−1..1，正 = 右塞，与 `ShotParams.sideSpin` 同向） */
+  spinSide: number;
+  /** 高杆/低杆（−1..1，正 = 高杆，与 `ShotParams.verticalSpin` 同向） */
+  spinTop: number;
+  /** 力度（0..1，与 `ShotParams.power` 同向） */
+  power: number;
+  /** 母球球心（米，只用水平两轴；`y` 由客户端按球半径现算） */
+  cue: { x: number; z: number };
+}
+
+/**
+ * 把客户端发来的 `AIM_STATE` 载荷**校验并夹取**成可信形状；不可救药时返回 `null`。
+ *
+ * ## 为什么校验放在协议层
+ *
+ * 这是**纯函数**（不碰世界、不碰会话），服务端与测试都直接用它，
+ * 于是"什么算合法"只有一份定义。服务端只负责"合法就转发、不合法就丢弃"。
+ *
+ * ## 具体规则
+ *
+ * | 字段 | 规则 |
+ * | --- | --- |
+ * | `active` | `=== true` 才算俯身（其余一律 `false`） |
+ * | `aimYaw` | 必须有限数（允许任意角，不做周期折叠 —— 客户端本来就发弧度） |
+ * | `aimPitch` | 必须有限数，夹到 `±π/2` |
+ * | `spinSide` / `spinTop` / `power` | 缺省 `0`，夹到 `−1..1` |
+ * | `cue` | **必须有**有限的 `x` / `z`（没有母球位置就摆不出杆）⇒ 否则整条丢弃 |
+ * | `playerIndex` | **一律丢弃**（座位真相在服务端，客户端说的不算） |
+ */
+export function sanitizeAimState(raw: unknown): AimStatePayload | null {
+  if (typeof raw !== 'object' || raw === null) return null;
+  const r = raw as Record<string, unknown>;
+  const finite = (v: unknown): number | null =>
+    typeof v === 'number' && Number.isFinite(v) ? v : null;
+
+  const cueRaw = r.cue;
+  if (typeof cueRaw !== 'object' || cueRaw === null) return null;
+  const cx = finite((cueRaw as Record<string, unknown>).x);
+  const cz = finite((cueRaw as Record<string, unknown>).z);
+  if (cx === null || cz === null) return null;
+
+  const aimYaw = finite(r.aimYaw);
+  const aimPitch = finite(r.aimPitch);
+  if (aimYaw === null || aimPitch === null) return null;
+
+  const clampUnit = (v: number | null): number => (v === null ? 0 : v < -1 ? -1 : v > 1 ? 1 : v);
+  const halfPi = Math.PI / 2;
+
+  const out: AimStatePayload = {
+    active: r.active === true,
+    aimYaw,
+    aimPitch: aimPitch < -halfPi ? -halfPi : aimPitch > halfPi ? halfPi : aimPitch,
+    spinSide: clampUnit(finite(r.spinSide)),
+    spinTop: clampUnit(finite(r.spinTop)),
+    power: clampUnit(finite(r.power)),
+    cue: { x: cx, z: cz },
+  };
+  return out;
+}
+
 export interface ErrorPayload {
   code: string;
   message: string;

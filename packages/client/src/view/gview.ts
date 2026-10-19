@@ -36,6 +36,7 @@ import {
   PLAY_AREA,
   STICK_SPECS,
   stickKiss,
+  stickMaxTipOffset,
   type CollisionMeshJson,
   type PredictionCtx,
   type ShotParams,
@@ -56,6 +57,7 @@ import { createFrameLimiter, wallClockDt } from './frameLimiter.js';
 import { createBallShadows, type BallShadowSet } from './ballShadows.js';
 import {
   FirstPersonController,
+  FPC_TUNING,
   FpcState,
   lookAtRotation,
   type CueBallState,
@@ -63,13 +65,27 @@ import {
   type FpcStateValue,
 } from './fpc.js';
 import { latchSpin, type HudState, type LatchedSpin } from './hud.js';
-import { LocalMatch, MatchPhase, type ShotRecord } from './localMatch.js';
+import { shouldSendAimState, type AimSnapshot } from '../net/aimThrottle.js';
+import {
+  shouldShowRemoteAim,
+  smoothingAlpha,
+  stepRemoteAim,
+  type RemoteAimPose,
+} from './remoteAim.js';
+import { InHandLevel, LocalMatch, MatchPhase, type ShotRecord } from './localMatch.js';
 import { TracePlayer } from '../net/tracePlayer.js';
 import type { GameStatePayload, JudgeResult } from '@pcol/protocol';
 import type { Trace, TraceEvent } from '@pcol/sim-core';
 import { beautifyScene, type BeautifyReport } from './sceneBeautify.js';
 import { applyTableMaterials, type TableMaterialReport } from './tableMaterials.js';
-import { loadStick, slowDownDistance, STROKE_ANIM, type StickHandle } from './stick.js';
+import {
+  loadStick,
+  slowDownDistance,
+  STROKE_ANIM,
+  type StickHandle,
+  type StickPose,
+  type Vec3Like,
+} from './stick.js';
 import { createTableMarkings } from './tableMarkings.js';
 
 /** 视图加载状态（docs/04 §4.2 的 `Ct` 状态机） */
@@ -159,6 +175,30 @@ export interface AimDebugSnapshot {
   readonly globalAlpha: number;
 }
 
+/**
+ * "人"的站位点离母球多远（米）。
+ *
+ * 杆长 1.47 m，握杆时人站在球后约 1/2 杆长处；这里取 0.66 m —— 与 `fpc` 的站立轨道
+ * 量级一致，且只影响 STAND→AIM 的入场过渡（过渡结束后完全用 AIM 位姿）。
+ */
+/**
+ * 对手球杆的退场时长（秒）。
+ *
+ * 比入场（`FPC_TUNING.stateTweenSeconds` = 1.2 s）短很多：入场是"俯身下去"，
+ * 退场只是把杆收起来，拖长了会显得对手还在磨蹭。
+ */
+const REMOTE_EXIT_SECONDS = 0.6;
+
+const BODY_BACK_OFFSET = 0.55;
+
+/**
+ * 与 `fpc.ts` 的 `easeInOut` 同一条曲线（`t*t*(3-2t)`，缓入缓出）
+ */
+function easeInOutRatio(t: number): number {
+  const x = t < 0 ? 0 : t > 1 ? 1 : t;
+  return x * x * (3 - 2 * x);
+}
+
 export interface GViewOptions {
   canvas: HTMLCanvasElement;
 }
@@ -230,6 +270,9 @@ export class GView {
    */
   private onAutoPlaceInHand: (() => void) | null = null;
 
+  /** 强制退出手中球摆位的回调（见 `setCancelPlaceInHand`） */
+  private onCancelPlaceInHand: (() => void) | null = null;
+
   /**
    * 上一次「已经提示过手中球」的等级（`0` = 没有手中球）。
    *
@@ -243,6 +286,16 @@ export class GView {
   /** 注册「自动进入手中球摆位」的回调（原版 @5430 的 `_activateSubControl("inHand")`） */
   setAutoPlaceInHand(handler: (() => void) | null): void {
     this.onAutoPlaceInHand = handler;
+  }
+
+  /**
+   * 注册「强制退出手中球摆位」的回调（`main.ts` 接到 `placeHandle.toggleInHand`）。
+   *
+   * 🔴 2026-11：`GAME_STATE.inHand` 是单个数字，非当前击球方也可能读到 2；
+   * 若它因此进了摆位态，必须能被动关掉 —— 见 `enforceTurnGate()`。
+   */
+  setCancelPlaceInHand(handler: (() => void) | null): void {
+    this.onCancelPlaceInHand = handler;
   }
 
   /**
@@ -862,6 +915,43 @@ export class GView {
       }
     }
 
+    /*
+     * 🔴 2026-11（主人"第二轮"一切怪现象的根）：关键帧只有 ≤1 帧时
+     * `TracePlayer.load()` 会把 `playing` 置 false，于是 `drivePlayback()` 永不调用
+     * ⇒ `finishPlayback()` 永不执行 ⇒ `phase` **永久停在 PLAYBACK**、回合不再推进。
+     * 兜底：一旦发现"处于回放阶段但播放器没在播"，立刻收尾。
+     */
+    if (this.match?.phase === MatchPhase.PLAYBACK && !this.player.isPlaying) {
+      /*
+       * ⚠️ `finishPlayback()` 在 `player.trace === null` 时会**提前 return**（它要先
+       * `applyTraceToWorld`），于是"进了回放阶段但没有关键帧"这种状态仍然会永久卡住。
+       * 这里分开处理：没有关键帧就只收尾 + 应用暂存局面。
+       */
+      if (this.player.trace) {
+        this.finishPlayback();
+      } else {
+        this.player.stop();
+        this.match.endPlayback();
+        const pending = this.pendingGameState;
+        this.pendingGameState = null;
+        if (pending) this.applyGameStateNow(pending, false);
+      }
+    }
+
+    /*
+     * 🔴 2026-11（面板实测 `stickMeshes: StickAlpha:on@0.00,0.00`）：
+     * **自己的球杆**在"不瞄准"时仍处于 `enabled`，而且从未被赋过位姿
+     * ⇒ 它停在**世界原点**（球台正中），画出来就是一根"横在台中的杆"。
+     * 这就是主人看到的"偏移杆"（它固定在台面上，转自己的视角不会动）。
+     * ⇒ 只要不在瞄准/出杆，就把自己的杆网格关掉。
+     */
+    const localStickNeeded =
+      this.fpc?.localState === FpcState.AIM ||
+      (this.fpc?.aimTransition ?? 0) > 0.001 ||
+      (this.match?.phase === MatchPhase.SIMULATING && this.match?.hotseat !== true) ||
+      this.isPlayingTrace;
+    this.stick?.mesh?.setEnabled(localStickNeeded);
+
     if (this.player.isPlaying) {
       this.drivePlayback(dt);
       /*
@@ -951,6 +1041,8 @@ export class GView {
 
     // ---- 7. HUD ----
     this.syncInHandPrompt();
+    this.enforceTurnGate();
+    this.tickRemoteAim(dt);
     this.onFrame?.(this.hudState());
   }
 
@@ -1451,6 +1543,557 @@ esetStroke() 才拉回静止位。
   /** 塞位图的锁存结果（见 `hud.ts` 的 `latchSpin()`；拖动塞时才刷新） */
   private latchedSpin: LatchedSpin | null = null;
 
+  // ------------------------------------------------------------ T2 对手球杆
+
+  /** 对手那根杆（懒加载；加载失败就是 `null`，玩法不受影响） */
+  private remoteStick: StickHandle | null = null;
+  /** 正在加载第二根杆（防止每帧重复发起） */
+  private remoteStickLoading = false;
+
+  /**
+   * 诊断计数器（T2 排查用；`remoteAimInfo()` 会带出去）。
+   *
+   * 2026-11：主人报"出杆位置/动画不对"，而诊断脚本里 `remoteStick` 一直是 `null` ——
+   * 光看结果分不清是"没收到姿态""判定不可见""加载失败"还是"根本没调渲染"。
+   * 这四个计数一眼就能定位。
+   */
+  private otherStickStats = {
+    /** 收到过多少次对手姿态 */
+    aimPackets: 0,
+    /** `tickRemoteStick()` 跑过多少帧 */
+    ticks: 0,
+    /** 其中"判定可见"的帧数 */
+    visibleTicks: 0,
+    /** `loadStick()` 发起次数 */
+    loadCalls: 0,
+    /** 加载成功（拿到 mesh）次数 */
+    loadOk: 0,
+    /** 加载失败/空句柄次数 */
+    loadBad: 0,
+    /** `render()` 被调用的次数 */
+    renders: 0,
+    /** `playOtherStroke()` 被调用次数 */
+    strokes: 0,
+  };
+
+  /**
+   * 对手姿态：`target` 是**收到的**（15 Hz 采样），`pose` 是**平滑后的**（每帧逼近）。
+   * `null` = 还没收到过。
+   */
+  private remoteAim: {
+    target: RemoteAimPose;
+    pose: RemoteAimPose;
+    active: boolean;
+    fromSeat: number;
+    receivedAtMs: number;
+    /** STAND → AIM 的入场过渡比例（0..1，已缓动），就是 `StickPose.stateRatio` */
+    stateRatio: number;
+    /** 入场过渡的**线性**进度（0..1），用于套缓动曲线 */
+    entryRaw: number;
+    /** 是否正在播"他出杆"的动画（`beginStroke()` 之后、动画结束之前） */
+    stroking: boolean;
+    /** 出杆瞬间锁存的母球球心（动画期间用，避免跟着活球跑） */
+    strokeCue: Vec3Like | null;
+  } | null = null;
+
+  /**
+   * 上一帧的「是否轮到我」。
+   *
+   * 🔴 2026-11：用来检测 **true → false** 的下降沿 ⇒ 强制站起来。
+   * 否则会出现：对手已经出杆、球在动，而休息方还蹲在瞄准姿态里（主人截图）。
+   */
+  private lastWasMyTurn: boolean | null = null;
+
+  /** 上行：把本帧姿态交给 `main.ts`（它接到 `net.sendAimState()`） */
+  private localAimSink: ((state: AimSnapshot) => void) | null = null;
+  /** 上一次**发出去**的姿态与时刻（节流用，见 `net/aimThrottle.ts`） */
+  private lastSentAim: AimSnapshot | null = null;
+  private lastSentAimMs = 0;
+
+  /** 上行诊断：累计发包数（排"为什么对手收不到"用） */
+  private aimSentCount = 0;
+
+  /**
+   * 对手球杆的退场进度（1 = 完全显示，0 = 已收起）。
+   *
+   * 🔴 2026-11（主人报「击球完毕后没有退场动画，是直接消失的」）：
+   * 原来一旦 `shouldShowRemoteAim()` 为假就立刻 `setEnabled(false)` ⇒ 硬切。
+   * 现在先让 `stateRatio` 从当前值降到 0（0.6 s，杆会往站位方向收回），
+   * 降到 0 之后才真正隐藏。
+   */
+  private remoteStickExit = 1;
+
+  /** 探针：上行发包状态（调试面板显示） */
+  localAimStats(): { sink: boolean; active: boolean; sent: number; lastSentAgeMs: number } {
+    const active = this.fpc?.localState === FpcState.AIM;
+    return {
+      sink: this.localAimSink !== null,
+      active,
+      sent: this.aimSentCount,
+      lastSentAgeMs: this.lastSentAimMs === 0 ? -1 : performance.now() - this.lastSentAimMs,
+    };
+  }
+
+  /** 注册上行通道（`main.ts` 装配联机时注入） */
+  setLocalAimSink(sink: ((state: AimSnapshot) => void) | null): void {
+    this.localAimSink = sink;
+    if (!sink) {
+      this.lastSentAim = null;
+      this.lastSentAimMs = 0;
+    }
+  }
+
+  /**
+   * 收到**对手**的瞄准姿态（`AIM_STATE` → 这里）。
+   *
+   * 只记状态，不碰渲染 —— 渲染在 `tickRemoteAim()` 里按帧平滑，
+   * 这样即使网络抖一下，画面也是连续逼近而不是"跳一格"。
+   */
+  applyRemoteAim(data: {
+    playerIndex?: number;
+    active: boolean;
+    aimYaw: number;
+    aimPitch: number;
+    spinSide: number;
+    spinTop: number;
+    power: number;
+    cue: { x: number; z: number };
+  }): void {
+    const fromSeat = typeof data.playerIndex === 'number' ? data.playerIndex : -1;
+    const target: RemoteAimPose = {
+      aimYaw: data.aimYaw,
+      aimPitch: data.aimPitch,
+      power: data.power,
+      spinSide: data.spinSide,
+      spinTop: data.spinTop,
+      cueX: data.cue.x,
+      cueZ: data.cue.z,
+    };
+    // 第一次收到 ⇒ 直接对齐（否则杆会从原点一路飘过来）
+    const pose = this.remoteAim?.pose ?? { ...target };
+    this.otherStickStats.aimPackets++;
+    const prev = this.remoteAim;
+    /*
+     * 🔴 2026-11 实测（`tools/_diag3.py`）：
+     * 出杆方一旦离开 AIM 就会发一条 `active === false` 的姿态包，
+     * 把刚由 `playOtherStroke()` 设成 true 的 `active` 又打回 false ⇒
+     * ① 判定不可见 ⇒ `advanceStroke()` 不再被调用 ⇒ **动画卡在后拉第一帧**；
+     * ② 杆按"站立位"画 ⇒ 主人看到的**位置不对**。
+     * 所以：**出杆动画期间忽略姿态包**（只刷新时间戳，别让超时把它收走）。
+     */
+    /*
+     * 🔴🔴 2026-11（主人关键观察："杆停在**开球点**、像是上次击球的位置"）：
+     * 上面那条"出杆期间忽略姿态包"是**错的方向** —— 一旦 `stroking` 因为任何原因
+     * 没被清掉（比如动画那几帧 `remoteStick` 还没加载好），`pose` 就永远冻在
+     * **第一条**姿态包（= 开球点），后面所有包都被吃掉，杆就停在旧位置。
+     *
+     * 正确做法：**姿态永远跟着包走**（`target`/`pose` 照常更新），
+     * 出杆期间唯一需要保护的是"别因为 `active=false` 而隐藏" ⇒ 只冻结 `active`。
+     */
+    const keepActive = prev?.stroking === true;
+    this.remoteAim = {
+      target,
+      pose,
+      active: keepActive || data.active === true,
+      fromSeat,
+      receivedAtMs: performance.now(),
+      // 第一次出现 ⇒ 直接用满（不播入场）；从"没在瞄"变"在瞄" ⇒ 从 0 开始播入场
+      stateRatio: prev ? (prev.active ? prev.stateRatio : 0) : 1,
+      entryRaw: prev ? (prev.active ? prev.entryRaw : 0) : 1,
+      stroking: prev?.stroking ?? false,
+      strokeCue: prev?.strokeCue ?? null,
+    };
+  }
+
+  /**
+   * **他出杆了** —— 驱动"别人那根杆"的入场 + 击球动画（①，2026-11）。
+   *
+   * ## 为什么要自己播
+   *
+   * 之前只播了**球**的关键帧，杆停在"俯身瞄准"的最后一帧 ⇒ 观感是
+   * 「杆一动不动，球突然飞出去」。原版里对手的杆是完整的两段动画：
+   * ① 从站位**俯身入场**（`stateRatio` 0→1）；
+   * ② **击球**（后拉 → 前送 → 随挥，`beginStroke()` + `advanceStroke()`）。
+   *
+   * ## 与关键帧的同步
+   *
+   * `beginStroke()` 返回的"物理延迟"是这组参数的**纯函数**（`docs/19` §10），
+   * 服务端也算同一份 ⇒ 球在杆碰到它的那一刻才开始动，两边一致。
+   *
+   * @param shot 服务端夹取后的权威出杆参数
+   * @param cue  出杆瞬间的母球球心
+   */
+  playOtherStroke(
+    shot: { power: number; aimYaw: number; aimPitch: number; spinSide: number; spinTop: number },
+    _cue: Vec3Like,
+  ): void {
+    const aim = this.remoteAim;
+    if (!aim) return;
+    /*
+     * 🔴 2026-11（主人报「一播出杆动画杆的位置就变」）：
+     * 这里原来把**球心也换成服务端 `data.cue`**，并把整个 `pose` 用 `shot` 覆盖一遍。
+     * 出杆前杆跟的是"15 Hz 姿态包里的母球位置"（带平滑），出杆瞬间换成另一个来源，
+     * 哪怕只差几毫米，杆也会**啪地挪一下**。
+     *
+     * ⇒ 出杆瞬间**只覆盖瞄准角 / 力度 / 塞**，球心继续用当前平滑姿态里的值
+     *   （`aim.pose.cueX/cueZ`）；`data.cue` 只在"还没收到过姿态"时才当兜底。
+     */
+    const max = stickMaxTipOffset(
+      getParams().ball.radius,
+      STICK_SPECS.stickAlpha.tipRadius,
+      STICK_SPECS.stickAlpha.buttRadius,
+    );
+    /*
+     * 🔴 2026-11 最终修法（主人报「一播出杆动画杆的位置就变」，实测横向跳 500+ mm）：
+     *
+     * 之前每次都在"出杆瞬间换源"——换球心、换 yaw/pitch、换 stateRatio，每换一次杆就跳一次。
+     * 彻底的做法：**渲染用的 `pose` 一个字段都不碰**，`shot` 参数只喂给 `beginStroke()`。
+     * 出杆前与出杆中用的是同一份位姿 ⇒ 物理上不可能跳，动的只有 `leadingSpace`。
+     */
+    /*
+     * 🔴 **必须**把入场进度顶回 1（2026-11 最终定位）：
+     * `stick.ts` 的 `render()` 里网格位置是 **STAND↔AIM 的插值**，权重 `cx = f(stateRatio)`。
+     * 出杆方离开瞄准时会先发一条 `active = false` 的姿态包 ⇒ `stateRatio` 被清 0
+     * ⇒ 杆已经掉到"站位"（离母球约 0.5 m）上，出杆动画再从那儿开始 ⇒ 主人看到的横向跳变。
+     * 出杆这一刻对手必然是俯身的，所以这里顶回 1 是**语义正确**的。
+     */
+    aim.stateRatio = 1;
+    aim.entryRaw = 1;
+    aim.strokeCue = {
+      x: aim.pose.cueX,
+      y: PLAY_AREA.position.y + (this.match?.cueBallState()?.radius ?? 0.02625),
+      z: aim.pose.cueZ,
+    };
+    aim.stroking = true;
+    aim.receivedAtMs = performance.now();
+
+    this.otherStickStats.strokes++;
+    const handle = this.remoteStick;
+    if (!handle) return; // 还没加载出来 ⇒ 只播球的动画（退化为原行为，不会卡住）
+    const ce = Math.cos(shot.aimPitch);
+    const forward = {
+      x: Math.cos(shot.aimYaw) * ce,
+      y: -Math.sin(shot.aimPitch),
+      z: Math.sin(shot.aimYaw) * ce,
+    };
+    const ballRadius = getParams().ball.radius;
+    const tipRadius = STICK_SPECS.stickAlpha.tipRadius;
+    void handle.beginStroke(
+      {
+        power: shot.power,
+        touchSpeed: 0.5 + 11 * shot.power,
+        slowDownDistance: slowDownDistance(shot.power, ballRadius, tipRadius, shot.aimPitch),
+        tipRadius,
+        ballRadius,
+        kissDir: forward,
+      },
+      // ⚠️ 锁存球心用**渲染用的那个**（`aim.strokeCue`），与服务端 `data.cue` 解耦：
+      //    实测两者不一致时杆会整根平移（`lockedCue` 是模块级变量，直接决定后续所有帧的几何基准）。
+      aim.strokeCue,
+    );
+    void max;
+  }
+
+  /** 每帧：上行发送（节流）+ 下行平滑与渲染 */
+  private tickRemoteAim(dt: number): void {
+    this.pumpLocalAim();
+    this.tickRemoteStick(dt);
+  }
+
+  /**
+   * 轮次门：**不是我的回合就不许蹲着**。
+   *
+   * 只在 `isMyTurn` 的**下降沿**动手（`true → false`），避免每帧都调 `forceStand()`
+   * 把"正常站起来"的过渡动画打断。
+   */
+  private enforceTurnGate(): void {
+    const isMyTurn = this.match?.isMyTurn ?? false;
+    const prev = this.lastWasMyTurn;
+    this.lastWasMyTurn = isMyTurn;
+    /*
+     * 不是我回合却在摆位（手里球提示错给了休息方）⇒ 立刻退出去。
+     * 不按"下降沿"判：启动时就可能是 false ⇒ 用"状态本身错了"当条件（取消是幂等的）。
+     */
+    if (!isMyTurn && (this.placingSource?.() ?? false)) {
+      this.onCancelPlaceInHand?.();
+      this.setMessage('手中球是对方的：等你回合再摆母球', 'info');
+    }
+    if (prev === true && isMyTurn === false) {
+      this.fpc?.forceStand(this.match?.cueBallState() ?? null);
+      // 顺手把"别人那根杆"的瞄准态收起来：主人报的「球在动、对手还蹲着」就是这里
+      if (this.remoteAim) this.remoteAim.active = false;
+    }
+  }
+
+  /** 上行：自己的姿态按 `shouldSendAimState()` 节流后交给 sink */
+  private pumpLocalAim(): void {
+    const sink = this.localAimSink;
+    const match = this.match;
+    const fpc = this.fpc;
+    if (!sink || !match || !fpc) return;
+    const cue = match.cueBallState();
+    if (!cue) return;
+    const state: AimSnapshot = {
+      active: fpc.localState === FpcState.AIM,
+      aimYaw: fpc.currentAimYaw,
+      aimPitch: fpc.currentElevation,
+      spinSide: fpc.sideSpin,
+      spinTop: fpc.verticalSpin,
+      power: fpc.currentPower,
+      cueX: cue.x,
+      cueZ: cue.z,
+    };
+    const now = performance.now();
+    if (!shouldSendAimState(this.lastSentAim, state, now, this.lastSentAimMs)) return;
+    this.lastSentAim = state;
+    this.lastSentAimMs = now;
+    this.aimSentCount++;
+    sink(state);
+  }
+
+  /** 下行：平滑对手姿态 + 摆动第二根杆 */
+  private tickRemoteStick(dt: number): void {
+    this.otherStickStats.ticks++;
+    const aim = this.remoteAim;
+    if (!aim) return;
+    /*
+     * 🔴 2026-11（实测 `visible=0` 却仍能看到杆停在开球点）：
+     * 显隐必须**每帧无条件**执行，且要放在所有分支之前 ——
+     * 否则一旦走了别的 `return`，`setEnabled(false)` 就轮不到 ⇒ 网格带着旧位置一直画着。
+     */
+    const nowMs = performance.now();
+    const visibleNow =
+      aim.stroking ||
+      shouldShowRemoteAim({
+        active: aim.active,
+        receivedAtMs: aim.receivedAtMs,
+        nowMs,
+        hotseat: this.match?.hotseat ?? true,
+        fromSeat: aim.fromSeat,
+        mySeat: this.match?.mySeat ?? 0,
+      });
+    /*
+     * 退场过渡：不再"瞬间消失"（见 `remoteStickExit` 的注释）。
+     * `REMOTE_EXIT_SECONDS` 取 0.6 s —— 比入场（1.2 s）快，符合"收杆"的手感。
+     */
+    if (visibleNow) {
+      this.remoteStickExit = 1;
+    } else {
+      this.remoteStickExit = Math.max(0, this.remoteStickExit - dt / REMOTE_EXIT_SECONDS);
+    }
+    const shown = visibleNow || this.remoteStickExit > 0;
+    this.remoteStick?.mesh?.setEnabled(shown);
+
+    const alpha = smoothingAlpha(dt);
+    aim.pose = stepRemoteAim(aim.pose, aim.target, alpha);
+
+    /*
+     * 入场过渡：**与本地俯身完全同一个参数**（`FPC_TUNING.stateTweenSeconds` = 1.2 s）
+     * 并套同一条缓动曲线 —— 主人实测「入场太快、且与对手视角不同步」就是这里。
+     */
+    if (aim.active && aim.entryRaw < 1) {
+      aim.entryRaw = Math.min(1, aim.entryRaw + dt / FPC_TUNING.stateTweenSeconds);
+      aim.stateRatio = easeInOutRatio(aim.entryRaw);
+    }
+
+    /*
+     * 出杆动画期间**强制可见**：杆已经动了，就不该因为"对方不瞄了"而中途消失。
+     * （正常瞄准时仍按 `shouldShowRemoteAim()` 的四条判定。）
+     */
+    const visible = shown;
+
+    /*
+     * 🔴 出杆动画必须**无条件推进**（放在"可见性"判断之前）。
+     *
+     * 2026-11（主人报「第二轮瞄准时对手杆位置错、击球瞬间才跳回母球」）：
+     * 原来这一句在 `visible` 判断之后，某帧一旦判定不可见就提前 `return`
+     * ⇒ `advanceStroke()` 永不调用 ⇒ `stroking` 永远为真
+     * ⇒ `applyRemoteAim()` 的"出杆期间忽略姿态包"把后续所有姿态都吃掉
+     * ⇒ 姿态冻在上一杆，直到下一杆开始才纠正。
+     */
+    if (aim.stroking) {
+      const handle0 = this.remoteStick;
+      const cue = aim.strokeCue ?? this.match?.cueBallState() ?? null;
+      if (!handle0 || !cue) {
+        aim.stroking = false; // 没有杆/没有球 ⇒ 直接结束，避免永久卡住
+      } else {
+        const still = handle0.advanceStroke(dt, cue, getParams().ball.radius);
+        if (!still) {
+          aim.stroking = false;
+          /*
+           * 🔴🔴 2026-11 最终真凶（主人第二轮数据：`packetCue=(0.8868,0.2862)` 但
+           * `otherStickMesh=(0.4548,-0.4323)` = 上一次击球时的母球位置）：
+           * `stick.ts` 的 `render()` 用的是它**内部**的 `lockedCue`
+           * （`const base = lockedCue ?? pose.cue`），只在 `resetStroke()` 里清。
+           * 我只清了 gview 侧的 `aim.strokeCue`，`lockedCue` 仍残留
+           * ⇒ 之后每帧都按"上次出杆的球心"算位置（= 偏移到上次击球位置），
+           * 直到下一次 `beginStroke()` 重新锁存才跳回母球（= 击球瞬间才回来）。
+           */
+          handle0.resetStroke();
+          /*
+           * 🔴🔴 2026-11 真凶：出杆结束后**必须**清掉锁存球心。
+           * 否则后续每一帧渲染都用它（`remoteStickPose(…, lockedCue)`）⇒
+           * 杆永远画在**上一次击球的位置**；直到下一次 `playOtherStroke()`
+           * 把它更新成当前母球 ⇒ 出现"击球瞬间才跳回母球"的现象。
+           */
+          aim.strokeCue = null;
+        }
+      }
+      // 兜底：动画不可能超过 3 s（正常 0.3–0.6 s）
+      if (aim.stroking && performance.now() - aim.receivedAtMs > 3000) aim.stroking = false;
+    }
+
+    if (!visible) {
+      /*
+       * 🔴 2026-11（主人第二轮"杆偏离"的真凶）：
+       * 这里原来仍然给杆喂 **STAND 位姿**（`stateRatio = 0`）再 `render()`，
+       * 而实测 `distToCue = 1.06 m` —— 说明那根杆**并没有被隐藏**，
+       * 而是画在了"站位"上（看起来就是一根停在台边的杆）。
+       * ⇒ 不可见时**直接禁用网格**，一个像素都不画。
+       */
+      this.remoteStick?.mesh?.setEnabled(false);
+      return;
+    }
+    this.remoteStick?.mesh?.setEnabled(true);
+    this.otherStickStats.visibleTicks++;
+    /*
+     * 🔴 2026-11（主人报「一播出杆动画杆的位置就变」，实测跳 498 mm）：
+     * 根因是 `stick.ts` 的 `let lockedCue` 是**模块级**变量 —— `loadStick()` 调两次会共享
+     * 同一份状态（mesh 也可能被复用），于是"自己那根杆"和"对手那根杆"抢同一份几何，
+     * 出杆瞬间位置来回跳。
+     *
+     * ⇒ **不建第二根杆**：等待时自己那根杆本来就不可见（`stateRatio === 0`），
+     *   直接把这一根拿来画对手的位姿即可，零共享冲突。
+     */
+    const handle = this.remoteStick;
+    if (!handle || !handle.mesh) {
+      this.loadRemoteStick();
+      return;
+    }
+    const cueNow = aim.stroking ? aim.strokeCue : null;
+    /*
+     * 🔴 2026-11（主人报「第二轮瞄准时对手杆偏离、击球瞬间跳回母球」）：
+     * `render()` 的网格位置是 **STAND↔AIM 按 `stateRatio` 插值**，而那个 STAND 位姿是我们
+     * 猜的站位点（母球后方 0.66 m、眼高 1.7 m）—— 只要 `stateRatio` 没走满，杆就画在错位置；
+     * 出杆时 `stateRatio` 被顶回 1 ⇒ 瞬间跳回母球。
+     * ⇒ 别人那根杆**永远按 AIM 位姿画**（`stateRatio = 1`），`active` 只控制显隐。
+     */
+    handle.render(this.remoteStickPose(aim.pose, aim.stateRatio * this.remoteStickExit, cueNow));
+    this.otherStickStats.renders++;
+  }
+
+  /** 第二次懒加载（失败就彻底放弃：`remoteStickLoading` 保持 true，不会每帧重试） */
+  /**
+   * 懒加载"别人那根杆"（**独立 mesh**，与玩家自己那根互不影响）。
+   *
+   * ⚠️ 加载失败/空句柄时把 `remoteStickLoading` 放回去，允许下次可见时重试 ——
+   *    2026-11 踩过：原来在检查 `scene` 之前就置了 true，遇到空场景直接退出 ⇒
+   *    永久放弃加载，对手那根杆从来不存在。
+   */
+  private loadRemoteStick(): void {
+    if (this.remoteStickLoading) return;
+    const scene = this.scene;
+    if (!scene) return;
+    this.remoteStickLoading = true;
+    this.otherStickStats.loadCalls++;
+    void loadStick(scene, { lightProbeManager: this.lightProbes })
+      .then((handle) => {
+        /*
+         * 🔴 2026-11（主人实测：转动 P1 视角，P2 画面上那根杆**跟着转** ⇒ 它确实是"对手杆"）：
+         * 但面板同时显示 `meshEnabled=0` ⇒ 场景里存在**第二根**对手杆网格。
+         * 成因：`loadStick()` 每次 `ImportMesh` 都新建网格；加载失败重试时旧网格
+         * 仍留在场景里继续渲染，而 `this.remoteStick` 只指向最新那根。
+         * ⇒ 换手时把旧网格 **dispose** 掉（否则它会永远停在最后一次的位姿上）。
+         */
+        const prevMesh = this.remoteStick?.mesh;
+        if (prevMesh && prevMesh !== handle.mesh) prevMesh.dispose();
+        this.remoteStick = handle;
+        if (!handle.mesh) {
+          this.otherStickStats.loadBad++;
+          this.remoteStickLoading = false;
+        } else {
+          this.otherStickStats.loadOk++;
+        }
+      })
+      .catch(() => {
+        this.otherStickStats.loadBad++;
+        this.remoteStickLoading = false;
+      });
+  }
+
+  /** 把（平滑后的）对手姿态翻译成 `StickPose` */
+  private remoteStickPose(
+    pose: RemoteAimPose,
+    stateRatio: number,
+    lockedCue: Vec3Like | null = null,
+  ): StickPose {
+    /*
+     * 🔴 2026-11（主人报「出杆时杆一下飞出去、没有动画」）：
+     * 这里原来写死 `STROKE_ANIM.restLead` ⇒ 后拉 → 前送 → 随挥**全被抹掉**，
+     * 画面只剩"球突然飞走"。必须吃球杆自己的动画值（与本地 `render()` 同一口径，
+     * 见 `gview` 本地路径的注释：不要按 `stroking` 门控，随挥终点就该停在那儿）。
+     */
+    const leadingSpace = this.remoteStick?.leadingSpace ?? STROKE_ANIM.restLead;
+    const cue = lockedCue
+      ? { x: lockedCue.x, y: lockedCue.y, z: lockedCue.z }
+      : {
+          x: pose.cueX,
+          y: PLAY_AREA.position.y + (this.match?.cueBallState()?.radius ?? 0.02625),
+          z: pose.cueZ,
+        };
+    const max = stickMaxTipOffset(
+      this.match?.cueBallState()?.radius ?? 0.02625,
+      STICK_SPECS.stickAlpha.tipRadius,
+      STICK_SPECS.stickAlpha.buttRadius,
+    );
+    /*
+     * 🔴 2026-11（主人报「一播出杆动画杆的位置就变」，实测横向跳 501 mm）：
+     * 这里原来把 `body` 填成**母球自己**、`side` 填成 `(0,0,1)` —— 那是**占位值**。
+     * `render()` 在 `stateRatio < 1`（STAND↔AIM 过渡）时会用它们做插值，
+     * 于是"杆从半米外飞过来"。
+     *
+     * ⇒ 按 `fpc` 的口径算真实值：
+     *  - `side` = 水平右向量 `(−sin yaw, 0, cos yaw)`（与 `fpc.stanceAxes()` 同一条公式）；
+     *  - `body` = 站位眼点：沿瞄准方向后退约 0.66 m、抬到站立眼高。
+     */
+    /*
+     * 🔴 2026-11（主人报「入场动画没了 / 杆偏离」的两难）：
+     * `render()` 的入场是 **STAND 位姿 → AIM 位姿** 的插值，而 STAND 位姿由 `body`/`side` 决定。
+     * 之前把 `body` 放在"球后 0.66 m、眼高 1.7 m"（猜的站位）⇒ 入场一开始杆就在 1 m 外，
+     * 看起来就是"偏离"；我后来干脆取消插值 ⇒ 入场动画消失。
+     *
+     * ⇒ 折中：`body` 就放在**球后 0.55 m、球的高度**。入场的观感是"杆从球后方平着送进来"，
+     *   既有过渡，又不会跑到台边。
+     */
+    const forward = { x: Math.cos(pose.aimYaw), z: Math.sin(pose.aimYaw) };
+    const body = {
+      x: cue.x - forward.x * BODY_BACK_OFFSET,
+      y: cue.y,
+      z: cue.z - forward.z * BODY_BACK_OFFSET,
+    };
+    return {
+      cue,
+      body,
+      side: { x: -Math.sin(pose.aimYaw), y: 0, z: Math.cos(pose.aimYaw) },
+      aimYaw: pose.aimYaw,
+      elevation: pose.aimPitch,
+      stateRatio,
+      leadingSpace,
+      spin: { z: -pose.spinSide * max, y: pose.spinTop * max },
+      /*
+       * 🔴 2026-11（主人报「等待方画面里对手杆会穿模，击球方正常」）：
+       * 本地那根杆喂了 `balls`（除母球外的活球），避让求解器才会躲球；
+       * 这里之前**没喂** ⇒ `solveStickConstraint` 的 `others` 恒为空
+       * ⇒ 对手那根杆直接穿过球。两边用的是同一份球位，直接照本地口径喂进去。
+       */
+      balls: this.match
+        ? this.match.world.balls
+            .filter((b) => b.number !== 0 && b.active)
+            .map((b) => ({ position: b.position, radius: b.radius }))
+        : [],
+    };
+  }
+
   /**
    * 注入「当前是否摆位态」的只读来源。
    *
@@ -1460,6 +2103,121 @@ esetStroke() 才拉回静止位。
    */
   setPlacingSource(source: (() => boolean) | undefined): void {
     this.placingSource = source;
+  }
+
+  /**
+   * 探针：对手球杆当前的状态（E2E / 自检用）。
+   *
+   * `visible` 用的是与 `tickRemoteStick()` **同一个判定函数**（`shouldShowRemoteAim()`），
+   * 所以"探针说可见"就等于"画面上真的会画出来"。
+   */
+  /** 探针/调试面板用：对手那根杆的网格世界坐标（没有杆时 `null`） */
+  /** 探针：场景里**所有**球杆网格（名字 + 是否启用 + y），用来抓"多出来的残留网格" */
+  stickMeshes(): { name: string; enabled: boolean; x: number; z: number }[] {
+    const scene = this.scene;
+    if (!scene) return [];
+    return scene.meshes
+      .filter((m) => /stick/i.test(m.name))
+      .map((m) => ({
+        name: m.name,
+        enabled: m.isEnabled(),
+        x: m.position.x,
+        z: m.position.z,
+      }));
+  }
+
+  /** 探针：对手杆网格当前是否启用 */
+  otherStickMeshEnabled(): boolean | null {
+    const m = this.remoteStick?.mesh;
+    return m ? m.isEnabled() : null;
+  }
+
+  otherStickMeshPosition(): { x: number; y: number; z: number } | null {
+    const mesh = this.remoteStick?.mesh;
+    if (!mesh) return null;
+    const p = mesh.position;
+    return { x: p.x, y: p.y, z: p.z };
+  }
+
+  remoteAimInfo(): {
+    visible: boolean;
+    fromSeat: number;
+    active: boolean;
+    ageMs: number;
+    pose: RemoteAimPose | null;
+    stats: {
+      aimPackets: number;
+      ticks: number;
+      visibleTicks: number;
+      loadCalls: number;
+      loadOk: number;
+      loadBad: number;
+      renders: number;
+      strokes: number;
+      hasStick: boolean;
+      hasMesh: boolean;
+      stroking: boolean;
+      stateRatio: number;
+      entryRaw: number;
+      leadingSpace: number;
+      /** 杆轴到其它球的最小间隙（米；<0 表示穿模） */
+      minGap: number | null;
+    };
+  } | null {
+    const aim = this.remoteAim;
+    if (!aim) return null;
+    const now = performance.now();
+    return {
+      visible: shouldShowRemoteAim({
+        active: aim.active,
+        receivedAtMs: aim.receivedAtMs,
+        nowMs: now,
+        hotseat: this.match?.hotseat ?? true,
+        fromSeat: aim.fromSeat,
+        mySeat: this.match?.mySeat ?? 0,
+      }),
+      fromSeat: aim.fromSeat,
+      active: aim.active,
+      ageMs: now - aim.receivedAtMs,
+      pose: aim.pose,
+      stats: {
+        ...this.otherStickStats,
+        hasStick: this.remoteStick !== null,
+        hasMesh: this.remoteStick?.mesh != null,
+        stroking: aim.stroking,
+        stateRatio: aim.stateRatio,
+        entryRaw: aim.entryRaw,
+        leadingSpace: this.remoteStick?.leadingSpace ?? 0,
+        minGap: (() => {
+          /*
+           * 杆轴 = 从杆头（母球表面外 0.046 m）沿瞄向反方向延伸 1.46 m。
+           * 对每颗活球算"球心到轴线的距离 − 球半径 − 杆半径(取最粗 0.015)"，
+           * 取最小值。负值 ⇒ 杆穿球（主人报的穿模就是这个）。
+           */
+          const pose = this.remoteAim?.pose;
+          if (!pose || !this.match) return null;
+          const cue = this.match.cueBallState();
+          if (!cue) return null;
+          const dx = Math.cos(pose.aimYaw);
+          const dz = Math.sin(pose.aimYaw);
+          const tipX = cue.x - dx * 0.046;
+          const tipZ = cue.z - dz * 0.046;
+          const LEN = 1.46;
+          let best: number | null = null;
+          for (const b of this.match.world.balls) {
+            if (b.number === 0 || !b.active) continue;
+            const px = b.position.x - tipX;
+            const pz = b.position.z - tipZ;
+            const t = Math.max(0, Math.min(LEN, px * -dx + pz * -dz));
+            const cx = tipX - dx * t;
+            const cz = tipZ - dz * t;
+            const d = Math.hypot(b.position.x - cx, b.position.z - cz) - b.radius - 0.015;
+            if (best === null || d < best) best = d;
+          }
+          return best;
+        })(),
+      },
+    };
   }
 
   /** 把当前状态打包成 HUD 要的形状（`view/hud.ts` 只读它） */
@@ -1525,7 +2283,12 @@ esetStroke() 才拉回静止位。
       currentBreak: frame?.players[frame.playerIndex]?.break ?? 0,
       playerIndex: frame?.playerIndex ?? 0,
       mySeat: match?.mySeat ?? 0,
-      inHand: match?.inHand ?? false,
+      /*
+       * 🔴 2026-11（主人报「P1 开着球，P2 那边却有手中球提示」）：
+       * 协议里的 `GAME_STATE.inHand` 是**单个数字**（"当前该击球的人是否手中球"），
+       * 两个客户端都会读到它 ⇒ 必须按"是不是轮到我"过滤，否则休息方也会显示 `IN HAND`。
+       */
+      inHand: (match?.isMyTurn ?? false) && (match?.inHand ?? false),
       message: this.lastMessage,
       messageKind: this.lastMessageKind,
     };
@@ -1688,6 +2451,15 @@ esetStroke() 才拉回静止位。
     match.setAuthorityEnabled(false);
     match.setHotseat(false);
     match.setMySeat(options.seat);
+    /*
+     * 🔴 2026-11（主人报「P1 开完球，P2 那边却有手中球提示」）：
+     * `LocalMatch` 构造函数里给的「开局 D 区手中球」是**单机**用的；
+     * 联机时权威在服务端，客户端在收到第一条 `GAME_STATE` 之前会短暂"自带手中球"
+     * ⇒ 休息方的 HUD 会显示 `PLACING BALL`。
+     * 进联机就把本地这一项清掉，一切以服务端下发的为准。
+     */
+    match.setInHandLevel(InHandLevel.NONE);
+    this.promptedInHandLevel = 0;
   }
 
   /** 服务端报错（例如没轮到你就出杆）→ 解除「等待结果」并提示 */
@@ -1797,6 +2569,31 @@ esetStroke() 才拉回静止位。
     this.player.load(trace);
     // 先把第 0 帧贴上去：否则「服务端还在传、播放还没开始」的那一两帧会停在上一次的球位上
     match.applyTraceFrame(trace, 0, 0);
+    // 关键帧只有 1 帧 ⇒ 播放器不会"在播" ⇒ 直接收尾（否则 phase 卡在 PLAYBACK）
+    if (!this.player.isPlaying) this.finishPlayback();
+  }
+
+  /**
+   * **快进到本杆结尾**（切标签页回来时用）。
+   *
+   * 🔴 2026-11（主人报「切回标签页会重播整杆」）：
+   * 关键帧回放是**按帧推进**的，而浏览器会把后台标签页的 `requestAnimationFrame` 停掉
+   * ⇒ 回放卡在第一帧，切回来时从那儿继续，看起来就是"整杆重播一遍"。
+   *
+   * 这里直接跳到最后一帧 + 收尾（应用暂存的权威局面）。返回 `true` 表示确实快进了。
+   */
+  fastForwardPlayback(): boolean {
+    const match = this.match;
+    const trace = this.player.trace;
+    if (!match || !trace) return false;
+    if (!this.player.isPlaying && match.phase !== MatchPhase.PLAYBACK) return false;
+
+    const last = Math.max(0, trace.frames - 1);
+    this.player.seek(last);
+    this.applyFrame(trace, last, 0);
+    this.finishPlayback();
+    this.setMessage('已跳到本杆结果（刚才在后台，回放被跳过）', 'info');
+    return true;
   }
 
   /** 每帧推进播放（由 `tick()` 调） */
@@ -1816,7 +2613,9 @@ esetStroke() 才拉回静止位。
 
     for (const event of this.player.drainEvents(from, frame)) this.handleTraceEvent(event);
 
-    if (!stillPlaying) this.finishPlayback();
+    if (!stillPlaying) {
+      this.finishPlayback();
+    }
   }
 
   /** 关键帧事件 → 表现（事件由服务端算好，客户端不做判定） */
@@ -1954,6 +2753,13 @@ esetStroke() 才拉回静止位。
     const match = this.match;
     if (!match) return false;
     if (match.phase !== MatchPhase.READY) return false;
+    /*
+     * 🔴 2026-11（主人报「休息的一方还能俯身瞄准」）：
+     * 原来的门只管「球是否还在滚」，**没管轮次** ⇒ 对手出杆后休息方可以一直蹲着，
+     * 加上 T2 的对手球杆之后就变成"母球在动、对面还蹲着瞄准"。
+     * 现在：**不是我的回合就进不了 AIM**（已经在 AIM 的会被 `enforceTurnGate()` 强制起身）。
+     */
+    if (!match.isMyTurn) return false;
     // 「对手的杆还没碰到球」（`remoteTraceAt > 0`）也算「这一杆还没开始」⇒ 先别俯身
     if (this.player.isPlaying || this.awaitingServer || this.remoteTraceAt > 0) return false;
     return true;
@@ -1981,6 +2787,9 @@ esetStroke() 才拉回静止位。
     this.ballShadows?.dispose();
     this.ballShadows = null;
     this.balls?.dispose();
+    this.remoteStick?.dispose();
+    this.remoteStick = null;
+    this.remoteAim = null;
     this.stick = null;
     this.balls = null;
     // 🔴 探针管理器持有 31 张 raw cube texture，必须显式释放；

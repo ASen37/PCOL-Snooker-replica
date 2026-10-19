@@ -36,6 +36,7 @@ import { createSettingsStore } from './view/settings.js';
 import { createSettingsPanel, type SettingsPanelHandle } from './view/settingsPanel.js';
 import { NetClient } from './net/connection.js';
 import { decodeTrace } from '@pcol/sim-core';
+import { Op, type AimStatePayload } from '@pcol/protocol';
 import type {
   BallInHandPayload,
   GameStatePayload,
@@ -202,6 +203,10 @@ async function main(): Promise<void> {
        * `GView` 在应用 `GAME_STATE` 时回调这里；只认等级 2，
        * 摆好一次降成 1 之后不再自动进 —— 要玩家自己按 `P`（主人记的那个行为）。
        */
+      view.setCancelPlaceInHand(() => {
+        if (placeHandle.active) placeHandle.toggleInHand();
+      });
+
       view.setAutoPlaceInHand(() => {
         if (!placeHandle.active) placeHandle.toggleInHand();
       });
@@ -325,6 +330,35 @@ async function main(): Promise<void> {
           aimTargetIsLegal: aim.targetIsLegal,
           aimSegments: aim.segments,
           crosshairAlpha: aim.globalAlpha,
+          otherStick: (() => {
+            const info = view.remoteAimInfo();
+            if (!info) return null;
+            const mesh = view.otherStickMeshPosition();
+            const local = view.localMatch?.cueBallState() ?? null;
+            const dist = mesh && local ? Math.hypot(mesh.x - local.x, mesh.z - local.z) : null;
+            return {
+              visible: info.visible,
+              fromSeat: info.fromSeat,
+              ageMs: info.ageMs,
+              cueX: info.pose ? info.pose.cueX : 0,
+              cueZ: info.pose ? info.pose.cueZ : 0,
+              localCueX: local ? local.x : null,
+              localCueZ: local ? local.z : null,
+              meshX: mesh ? mesh.x : null,
+              meshY: mesh ? mesh.y : null,
+              meshZ: mesh ? mesh.z : null,
+              distToCue: dist,
+              stroking: info.stats.stroking,
+              packets: info.stats.aimPackets,
+              meshEnabled: view.otherStickMeshEnabled(),
+              minGap: info.stats.minGap,
+            };
+          })(),
+          localAim: view.localAimStats(),
+          stickMeshes: view
+            .stickMeshes()
+            .map((s) => `${s.name}:${s.enabled ? 'on' : 'off'}@${s.x.toFixed(2)},${s.z.toFixed(2)}`)
+            .join(' | '),
         };
       },
     });
@@ -397,6 +431,17 @@ async function main(): Promise<void> {
        * 这个量只是 `power` 的纯函数，两端各算一次就得到同一个数。
        */
       const leadIn = data.playerIndex === net.mySeat ? 0 : strokeLeadInSeconds(data.shot.power);
+      /*
+       * ---- ① 对手那根杆的击球动画（2026-11）----
+       *
+       * 只对**别人那一杆**播：自己那一杆走本地 `beginStroke()`（`GView.shoot()` 里）。
+       * 顺序很重要：先让杆动起来，再交关键帧给 `receiveTrace()` ——
+       * 它在 `leadIn` 之后才起播球，而杆的"触球时刻"由 `beginStroke()` 的返回值决定，
+       * 两者都是 `power` 的纯函数 ⇒ 画面与球同一次呼吸。
+       */
+      if (data.playerIndex !== net.mySeat) {
+        view.playOtherStroke(data.shot, data.cue);
+      }
       view.receiveTrace(trace, data.judge, leadIn);
     });
 
@@ -407,6 +452,33 @@ async function main(): Promise<void> {
 
     net.on<BallInHandPayload>('BALL_IN_HAND', (data) => {
       console.info('[pcol] 母球手中球:', data);
+    });
+
+    /*
+     * ---- T2「双方看得见对方的球杆」 ----
+     *
+     * 下行：对手的姿态（服务端只转发、不回发自己）。
+     * 上行：`GView` 每帧算出自己的姿态，按 15 Hz + 变化门节流后进这里
+     *       （节流逻辑在 `net/aimThrottle.ts`，可单测）。
+     *
+     * ⚠️ 上行必须**忽略返回值**：没连上时 `sendAimState()` 静默返回 false ——
+     *    这条是持续流，不该因为它弹错误提示。
+     */
+    /*
+     * ---- ③ 切标签页回来不重播 ----
+     *
+     * 后台标签页的 `requestAnimationFrame` 被浏览器停掉 ⇒ 关键帧回放卡在第一帧，
+     * 切回来就像"整杆重播"。这里在页面重新可见时**直接跳到本杆结果**。
+     *
+     * ⚠️ 用 `visibilitychange` 而不是 `blur/focus`：停 rAF 的判断标准就是可见性。
+     */
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState !== 'visible') return;
+      view.fastForwardPlayback();
+    });
+
+    net.on<AimStatePayload>(Op.AIM_STATE, (data) => {
+      if (data) view.applyRemoteAim(data);
     });
 
     try {
@@ -423,6 +495,19 @@ async function main(): Promise<void> {
        * ⚠️ 顺序：必须**先** `enterOnline()` 再接后续消息——否则第一杆的
        *    `SHOT_RESULT` 可能在本地权威还开着的时候到达，两套逻辑会各写一次球位。
        */
+      // 上行：把本帧姿态交给网络层（节流在 gview 里做，见 `net/aimThrottle.ts`）
+      view.setLocalAimSink((state) => {
+        net.sendAimState({
+          active: state.active,
+          aimYaw: state.aimYaw,
+          aimPitch: state.aimPitch,
+          spinSide: state.spinSide,
+          spinTop: state.spinTop,
+          power: state.power,
+          cue: { x: state.cueX, z: state.cueZ },
+        });
+      });
+
       view.enterOnline({
         seat: net.mySeat,
         submitShot: (params) => {
@@ -471,6 +556,8 @@ async function main(): Promise<void> {
       debugHud,
       /** 探针用：等价于在页面上按键/滚轮，但不受事件时序影响 */
       api: {
+        /** 探针：对手球杆状态（T2；`null` = 还没收到过对手姿态） */
+        remoteAim: () => view.remoteAimInfo(),
         /** 直接设置力度（0..1） */
         setPower: (p: number) => view.firstPersonController?.setPower(p),
         /** 直接设置塞杆（−1..1；`side` 正 = 右塞） */

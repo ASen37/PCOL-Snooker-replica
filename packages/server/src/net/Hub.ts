@@ -1,5 +1,12 @@
 import type { WebSocket } from 'ws';
-import { encode, encodeBinaryMessage, Op, type OpValue, type ShotResultPayload } from '@pcol/protocol';
+import {
+  encode,
+  encodeBinaryMessage,
+  Op,
+  sanitizeAimState,
+  type OpValue,
+  type ShotResultPayload,
+} from '@pcol/protocol';
 import { encodeTrace } from '@pcol/sim-core';
 import type { RoomOptions } from '../room/Room.js';
 import type { Room } from '../room/Room.js';
@@ -116,6 +123,30 @@ export class Hub {
     const json = encode(op, data);
     for (const session of this.sessions) {
       if (session.roomId === roomId) session.sendRaw(json);
+    }
+  }
+
+  /**
+   * 把某个座位的 `AIM_STATE` 转发给**同房间的另一人**（T2「双方看得见对方的球杆」）。
+   *
+   * ## 三条规矩
+   *
+   * 1. **不回发自己**：谁也不想在自己的屏幕上看见"自己的杆"被另画一根；
+   * 2. **`playerIndex` 由服务端填**：客户端发上来的一律丢弃（`sanitizeAimState()` 已剥掉），
+   *    否则对手可以冒充另一个人摆杆；
+   * 3. **不合法就静默丢弃**：这条消息是 15 Hz 的持续流，回 `ERROR` 会把链路刷爆，
+   *    而且合法客户端根本不会发坏数据（真要发坏的，节流 + 丢弃就够了）。
+   *
+   * @param roomId   房间
+   * @param fromSeat 发送者座位（服务端真相）
+   * @param data     客户端原始载荷（**不可信**）
+   */
+  relayAimState(roomId: string, fromSeat: number, data: unknown): void {
+    const payload = sanitizeAimState(data);
+    if (!payload) return;
+    const json = encode(Op.AIM_STATE, { ...payload, playerIndex: fromSeat });
+    for (const session of this.sessions) {
+      if (session.roomId === roomId && session.seat !== fromSeat) session.sendRaw(json);
     }
   }
 

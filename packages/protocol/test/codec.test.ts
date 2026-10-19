@@ -12,6 +12,7 @@ import {
   RESERVED_OPS,
   SERVER_TO_CLIENT_OPS,
   type OpValue,
+  BIDIRECTIONAL_OPS,
 } from '../src/index.js';
 
 /**
@@ -25,11 +26,19 @@ import {
 const ALL_OPS = Object.values(Op);
 
 describe('opcode 登记完整性', () => {
-  it('每个 opcode 恰好属于一个方向', () => {
+  it('每个 opcode 的方向登记数正确（`BIDIRECTIONAL_OPS` 里的是**显式双向**）', () => {
     for (const op of ALL_OPS) {
       const memberships =
         Number(CLIENT_TO_SERVER_OPS.includes(op)) + Number(SERVER_TO_CLIENT_OPS.includes(op));
-      expect(memberships, `${op} 应恰好登记在一个方向表里`).toBe(1);
+      const expected = BIDIRECTIONAL_OPS.includes(op) ? 2 : 1;
+      expect(memberships, `${op} 的方向登记数应为 ${expected}`).toBe(expected);
+    }
+  });
+
+  it('双向表里的 opcode 必须真的在两个方向表里（防止写成死登记）', () => {
+    for (const op of BIDIRECTIONAL_OPS) {
+      expect(CLIENT_TO_SERVER_OPS).toContain(op);
+      expect(SERVER_TO_CLIENT_OPS).toContain(op);
     }
   });
 
@@ -52,9 +61,10 @@ describe('opcode 登记完整性', () => {
     expect(isClientToServerOp(Op.PONG)).toBe(false);
   });
 
-  it('本期实现的 11 个 opcode 都已登记，预留 7 个', () => {
+  it('本期实现的 12 个 opcode 都已登记，预留 7 个', () => {
     const implemented = ALL_OPS.filter((op) => !isReservedOp(op));
-    expect(implemented).toHaveLength(11);
+    // 协议版本 3 起多了 `AIM_STATE`（T2 对手球杆同步）
+    expect(implemented).toHaveLength(12);
     expect(RESERVED_OPS).toHaveLength(7);
   });
 });

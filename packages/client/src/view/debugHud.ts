@@ -205,9 +205,56 @@ export interface DebugSnapshot {
   readonly prediction: DebugPrediction | null;
   readonly segmentSource: DebugSegmentSource;
   readonly segments: readonly DebugSegment[];
+  /** 对手那根杆（T2）；`null` = 不显示该段 */
+  readonly otherStick: OtherStickDebug | null;
+  readonly localAim: LocalAimDebug | null;
+  readonly stickMeshes: string | null;
 }
 
 /** 采样的**原始来源**（由 `main.ts` 装配；只读，绝不写游戏状态） */
+/**
+ * 「对手那根杆」（T2）的实时状态 —— 排查"位置偏离/动画冻结"用。
+ *
+ * 2026-11：主人报"第二轮对手杆位置偏离"，而生产构建里没有 `window.__pcol`
+ * ⇒ 把这些量直接画进调试面板，任何构建下都能看到。
+ */
+export interface OtherStickDebug {
+  /** 判定为可见（会画出来）吗 */
+  readonly visible: boolean;
+  /** 对手座位（−1 = 还没收到过姿态） */
+  readonly fromSeat: number;
+  /** 最后一个姿态包的年龄（毫秒） */
+  readonly ageMs: number;
+  /** 收到的母球位置（姿态包里的 `cue`） */
+  readonly cueX: number;
+  readonly cueZ: number;
+  /** 本地母球球心（对比用） */
+  readonly localCueX: number | null;
+  readonly localCueZ: number | null;
+  /** 那根杆的网格位置（世界坐标） */
+  readonly meshX: number | null;
+  readonly meshY: number | null;
+  readonly meshZ: number | null;
+  /** 网格到本地母球的水平距离（米；`null` = 没有杆/没有球） */
+  readonly distToCue: number | null;
+  /** 是否卡在"出杆动画中"（true ⇒ 姿态包会被忽略） */
+  readonly stroking: boolean;
+  /** 收到的姿态包总数 */
+  readonly packets: number;
+  /** 网格当前是否启用（setEnabled 的真实结果） */
+  readonly meshEnabled: boolean | null;
+  /** 杆轴到其它球的最小间隙（米；<0 穿模） */
+  readonly minGap: number | null;
+}
+
+/** 上行（本机 → 对手）发包状态 */
+export interface LocalAimDebug {
+  readonly sink: boolean;
+  readonly active: boolean;
+  readonly sent: number;
+  readonly lastSentAgeMs: number;
+}
+
 export interface DebugSnapshotInput {
   /** `gview.hudState()` 的产物（`main.ts` 每帧缓存一份） */
   readonly hud: HudState | null;
@@ -227,6 +274,12 @@ export interface DebugSnapshotInput {
   readonly perf?: DebugFrameStats | null;
   /** 渲染环境（`main.ts` 从 canvas 读；不传就显示 `—`） */
   readonly env?: DebugRenderEnv | null;
+  /** 对手那根杆的状态（不传就整段不显示） */
+  readonly otherStick?: OtherStickDebug | null;
+  /** 本机发包状态（不传就不显示） */
+  readonly localAim?: LocalAimDebug | null;
+  /** 场景里所有球杆网格（诊断残留用；不传就不显示） */
+  readonly stickMeshes?: string | null;
 }
 
 // ---------------------------------------------------------------- 纯函数
@@ -234,6 +287,22 @@ export interface DebugSnapshotInput {
 /** 把点复制成只读纯数据（**不持有**活对象，避免面板把物理世界钉住） */
 function copyPoint(p: Point3): DebugVec3 {
   return { x: p.x, y: p.y, z: p.z };
+}
+
+/** `MatchPhase` → 名字（**必须逐值映射**：只判 `SIMULATING` 会把 `PLAYBACK` 印成 `READY`） */
+function describePhaseName(phase: number): string {
+  switch (phase) {
+    case MatchPhase.READY:
+      return 'READY';
+    case MatchPhase.SIMULATING:
+      return 'SIMULATING';
+    case MatchPhase.PLAYBACK:
+      return 'PLAYBACK';
+    case MatchPhase.WAITING:
+      return 'WAITING';
+    default:
+      return 'UNKNOWN';
+  }
 }
 
 /** `HudState` → `STATE` 那一行（与 `view/hud.ts` 的口径一致，但面板独立显示） */
@@ -335,6 +404,9 @@ export function collectDebugSnapshot(input: DebugSnapshotInput, nowMs: number): 
     timeMs: nowMs,
     perf: input.perf ?? null,
     env: input.env ?? null,
+    otherStick: input.otherStick ?? null,
+    localAim: input.localAim ?? null,
+    stickMeshes: input.stickMeshes ?? null,
     stateText: describeState(hud),
     phase: hud?.phase ?? MatchPhase.READY,
     turnText: describeTurn(hud),
@@ -626,7 +698,7 @@ export function formatDebugReport(s: DebugSnapshot): string {
   lines.push('--- STATE ---');
   lines.push(`STATE            ${s.stateText}`);
   lines.push(
-    `phase            ${s.phase === MatchPhase.SIMULATING ? 'SIMULATING' : 'READY'}(${s.phase})` +
+    `phase            ${describePhaseName(s.phase)}(${s.phase})` +
       `  turn=${s.turnText}  inHand=${bool(s.inHand)}`,
   );
   lines.push(
@@ -677,6 +749,40 @@ export function formatDebugReport(s: DebugSnapshot): string {
         ` targetNumber=${p.targetNumber}`,
     );
   }
+  if (s.otherStick) {
+    const o = s.otherStick;
+    lines.push('--- OTHER STICK (T2 对手那根杆) ---');
+    lines.push(
+      `visible=${o.visible ? 1 : 0}  fromSeat=P${o.fromSeat + 1}  age=${o.ageMs.toFixed(0)}ms  ` +
+        `stroking=${o.stroking ? 1 : 0}  packets=${o.packets}`,
+    );
+    lines.push(`packetCue       x=${num(o.cueX)}  z=${num(o.cueZ)}`);
+    lines.push(
+      `localCue        x=${o.localCueX === null ? '—' : num(o.localCueX)}  ` +
+        `z=${o.localCueZ === null ? '—' : num(o.localCueZ)}`,
+    );
+    lines.push(
+      `otherStickMesh  x=${o.meshX === null ? '—' : num(o.meshX)}  ` +
+        `y=${o.meshY === null ? '—' : num(o.meshY)}  z=${o.meshZ === null ? '—' : num(o.meshZ)}`,
+    );
+    lines.push(`distToCue       ${o.distToCue === null ? '—' : o.distToCue.toFixed(3) + ' m'}`);
+    lines.push('meshEnabled     ' + (o.meshEnabled === null ? '-' : o.meshEnabled ? '1' : '0'));
+    lines.push(
+      'minGap          ' +
+        (o.minGap === null
+          ? '-'
+          : o.minGap.toFixed(3) + ' m' + (o.minGap < 0 ? '  <-- 穿模!' : '')),
+    );
+    lines.push('stickMeshes     ' + (s.stickMeshes === null ? '-' : s.stickMeshes));
+    const la = s.localAim;
+    if (la) {
+      lines.push(
+        `sendState       sink=${la.sink ? 1 : 0}  active=${la.active ? 1 : 0}  sent=${la.sent}  ` +
+          `lastSentAge=${la.lastSentAgeMs < 0 ? '—' : la.lastSentAgeMs.toFixed(0) + 'ms'}`,
+      );
+    }
+  }
+
   lines.push(`--- AIM SEGMENTS (source=${s.segmentSource}, R=${num(s.radius)}) ---`);
   if (s.segments.length === 0) {
     lines.push('（没有段数据）');
@@ -923,22 +1029,75 @@ export function createDebugHud(options: DebugHudOptions): DebugHudHandle {
     if (statusEl) statusEl.textContent = text;
   };
 
+  /**
+   * 「一键复制」。
+   *
+   * 🔴 2026-11（主人报「复制失败：浏览器未提供剪贴板 API」）：
+   * 局域网地址 `http://192.168.x.x:7777` **不是安全上下文**，`navigator.clipboard` 不存在；
+   * 而主人一直以为复制成功了，结果连贴了同一份旧快照（排查绕了半天）。
+   *
+   * 三级降级：
+   * 1. `navigator.clipboard.writeText()`（安全上下文）；
+   * 2. 隐藏 `<textarea>` + `document.execCommand('copy')`（老办法，http 下可用）；
+   * 3. 自动全选面板里的文本，提示主人按 `Ctrl+C`。
+   */
   const copyReport = async (): Promise<void> => {
     if (lastText === '') {
       setStatus('还没有采样');
       return;
     }
+
     const clip = readClipboardWriter();
-    if (!clip) {
-      setStatus('复制失败：浏览器未提供剪贴板 API，请手动选中文本');
-      return;
+    if (clip) {
+      try {
+        await clip.writeText(lastText);
+        setStatus(`已复制 ${lastText.length} 字符`);
+        return;
+      } catch {
+        /* 落到下一级 */
+      }
     }
+
+    // ---- 降级 2：老式 execCommand ----
     try {
-      await clip.writeText(lastText);
-      setStatus(`已复制 ${lastText.length} 字符`);
-    } catch (err) {
-      setStatus(`复制失败：${err instanceof Error ? err.message : String(err)}`);
+      const doc = (globalThis as { document?: unknown }).document as
+        (Document & { execCommand?: (cmd: string) => boolean }) | undefined;
+      if (doc && typeof doc.execCommand === 'function') {
+        const ta = doc.createElement('textarea');
+        ta.value = lastText;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.top = '-1000px';
+        ta.style.opacity = '0';
+        doc.body.appendChild(ta);
+        ta.select();
+        const ok = doc.execCommand('copy');
+        doc.body.removeChild(ta);
+        if (ok) {
+          setStatus(`已复制 ${lastText.length} 字符（兼容模式）`);
+          return;
+        }
+      }
+    } catch {
+      /* 落到下一级 */
     }
+
+    // ---- 降级 3：全选文本，让主人自己 Ctrl+C ----
+    try {
+      const doc = (globalThis as { document?: unknown }).document as
+        (Document & { getSelection?: () => Selection | null }) | undefined;
+      const pre = bodyEl;
+      if (doc && pre && doc.getSelection) {
+        const range = doc.createRange();
+        range.selectNodeContents(pre);
+        const sel = doc.getSelection();
+        sel?.removeAllRanges();
+        sel?.addRange(range);
+      }
+    } catch {
+      /* 忽略：至少还给了提示 */
+    }
+    setStatus('已全选文本，请按 Ctrl+C 复制');
   };
 
   const mount = (): void => {

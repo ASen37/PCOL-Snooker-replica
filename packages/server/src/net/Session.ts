@@ -30,10 +30,21 @@ import type { Hub } from './Hub.js';
  *    而 `ROOM_STATE` 里的座位表要靠它来认「哪个是我」。
  *    （`docs/16 §4 T2` 把这条写成显式约束，就是因为它极易写反。）
  */
+/** 服务端对 `AIM_STATE` 的最小转发间隔（毫秒）：25 Hz，比客户端的 15 Hz 松一档 */
+export const AIM_STATE_MIN_INTERVAL_MS = 40;
+
 export class Session {
   /** 入座后才有效 */
   playerId = '';
   roomId = '';
+
+  /**
+   * 上一次转发 `AIM_STATE` 的时刻（毫秒）。
+   *
+   * 服务端侧的**硬节流**：客户端按 15 Hz 发是自觉，自写客户端可以每帧发 ——
+   * 这里按 `AIM_STATE_MIN_INTERVAL_MS`（40 ms ≈ 25 Hz）丢弃过密的包。
+   */
+  private lastAimAtMs = 0;
   seat = -1;
 
   /**
@@ -160,6 +171,24 @@ export class Session {
         const clientT = typeof t === 'number' && Number.isFinite(t) ? t : 0;
         const payload: PingPayload = { t: clientT };
         this.send(Op.PONG, { ...payload, serverT: Date.now() });
+        return;
+      }
+
+      case Op.AIM_STATE: {
+        /*
+         * T2「双方看得见对方的球杆」：自己的瞄准姿态 → 转发给对手。
+         *
+         * ⚠️ **没有房间就静默丢弃**（不抛 `ServerError`）：这条消息在入座前也可能被
+         *    客户端节流器排进队列，为一帧姿态把连接掐掉不值得。
+         *
+         * ⚠️ 节流：客户端本来就按 15 Hz 发，但服务端**不能信**客户端的节流
+         *    （自写客户端可以每帧发）⇒ 这里硬性 ≤ 25 Hz，超了直接丢。
+         */
+        if (!this.roomId) return;
+        const now = Date.now();
+        if (now - this.lastAimAtMs < AIM_STATE_MIN_INTERVAL_MS) return;
+        this.lastAimAtMs = now;
+        this.hub.relayAimState(this.roomId, this.seat, env.data);
         return;
       }
 

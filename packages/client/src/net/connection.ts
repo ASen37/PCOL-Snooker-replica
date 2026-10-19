@@ -205,6 +205,29 @@ export class NetClient {
     return clientShotId;
   }
 
+  /**
+   * 上报自己的瞄准姿态（T2「双方看得见对方的球杆」）。
+   *
+   * ⚠️ 节流在**调用方**（`view/gview.ts` 每帧算 `shouldSendAimState()`）：
+   *    这里只管"连着呢就发"。理由同 `submitShot()`——网络层不持有玩法状态。
+   *
+   * ⚠️ 没连上时**静默返回**（不抛）：这条是持续流，不该因为它把游戏打断
+   *    （`submitShot()` 会抛，因为玩家确实点了一杆，需要看到错误）。
+   */
+  sendAimState(state: {
+    active: boolean;
+    aimYaw: number;
+    aimPitch: number;
+    spinSide: number;
+    spinTop: number;
+    power: number;
+    cue: { x: number; z: number };
+  }): boolean {
+    if (!this.socket || this.socket.readyState !== WebSocket.OPEN) return false;
+    this.send(Op.AIM_STATE, state);
+    return true;
+  }
+
   /** 放置母球（`inHand` 为 1 或 2 时有效） */
   placeBall(x: number, y: number, z: number): void {
     this.send(Op.PLACE_BALL, { x, y, z });

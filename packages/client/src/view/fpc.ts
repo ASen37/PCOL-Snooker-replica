@@ -1174,9 +1174,35 @@ export class FirstPersonController {
     if (immediate) this.stateRatio = s === FpcState.AIM ? 1 : 0;
   }
 
-  /** 切换瞄准/站立（本地操作，与服务端无关） */
-  toggleAim(cueBall: CueBallState | null = null): void {
-    this.setLocalState(this.state === FpcState.AIM ? FpcState.STAND : FpcState.AIM, false, cueBall);
+  /**
+   * 切换瞄准/站立（本地操作，与服务端无关）。
+   *
+   * 🔴 2026-11（主人报「休息的一方俯身瞄准时，对手出杆会看到『球在动、人还蹲着』」）：
+   * 只有**轮到自己**才能进 AIM。不在轮次时按 `W` 什么都不会发生 ——
+   * 而且如果本来就是蹲着的（回合刚好换走），这里会**强制站起来**。
+   *
+   * ⚠️ 为什么门放在这里而不是 `gview` 的按键分支里：
+   * 输入路径有好几个（键盘、探针 API、自动测试），门放在唯一的"状态切换"入口上，
+   * 就不存在"某个入口忘了拦"。
+   */
+  toggleAim(cueBall: CueBallState | null = null, isMyTurn = true): void {
+    if (this.state === FpcState.AIM) {
+      // 已经在瞄准 ⇒ 允许站起来（任何时候都允许）
+      this.setLocalState(FpcState.STAND, false, cueBall);
+      return;
+    }
+    if (!isMyTurn) return; // 不在轮次 ⇒ 进不去 AIM
+    this.setLocalState(FpcState.AIM, false, cueBall);
+  }
+
+  /**
+   * 强制站起来（回合被换走 / 出杆后）。
+   *
+   * 与 {@link toggleAim} 的区别：这个**无条件**执行，不看轮次。
+   */
+  forceStand(cueBall: CueBallState | null = null): void {
+    if (this.state !== FpcState.AIM) return;
+    this.setLocalState(FpcState.STAND, false, cueBall);
   }
 
   // ------------------------------------------------------------ 输入：绕桌行走
