@@ -222,6 +222,9 @@ export class World {
   /** 诊断：真正切到 TOI 的次数（阶段 1 的探针用） */
   toiCutCount = 0;
 
+  /** `internalStepToi` 上一次切分的 `toi` 序列（秒），阶段 2 排查用 */
+  toiTrace: number[] = [];
+
   private readonly shotLogRecorder = new ShotLogRecorder();
 
   /**
@@ -472,6 +475,16 @@ export class World {
       return;
     }
 
+    /*
+     * 阶段 2（2026-11）：「每物理步一次」的量在切片循环**之前**统一施加。
+     *
+     * 重力 / 空气角阻尼 / 滚动阻力削顶在原版里都在 `predVelocities(T)`（@7436-7442）
+     * 里每步做一次。以前重力写在 `substep()` 里按子步施加 ⇒ 每个切片都要靠一次
+     * **全量**接触求解把 `g·dt_sub` 抵消 ⇒ `solveList(force=true)` 无法收窄 ⇒
+     * 一步内切两刀时同一对球被解两次角冲量（见 `docs/22` §9）。
+     */
+    this.applyStepPreVelocities(dt);
+
     const n = this.ccd.planSubsteps(this.balls, this.meshBody, dt);
 
     /*
@@ -540,6 +553,9 @@ export class World {
    */
   private internalStepToi(dt: number): void {
     this.toiStepCount++;
+    this.toiTrace = [];
+    // 「每步一次」的量在切片循环之前施加（见 `applyStepPreVelocities`）
+    this.applyStepPreVelocities(dt);
     let remaining = dt;
     let first = true;
     let iter = 0;
@@ -591,6 +607,7 @@ export class World {
        * 严格 `distanceSq >= rSum² ⇒ 跳过`，恰好相切时可能抓不到。
        */
       this.toiCutCount++;
+      if (this.toiTrace.length < 64) this.toiTrace.push(toi);
       const adv = Math.min(remaining, toi + TOI_EPS);
       if (adv <= 1e-12) return;
       this.substep(adv, first);
@@ -724,7 +741,10 @@ export class World {
    * @param first 是否为本物理步的**第一个**子步（角阻尼与滚动阻力只在它为 true 时施加）
    */
   private substep(dt: number, first: boolean): void {
-    this.integrateVelocity(dt, first); //          1. 速度积分
+    /*
+     * 速度积分**不在这里**：重力/角阻尼/滚动削顶已由 `applyStepPreVelocities()`
+     * 在物理步开头统一施加，切片只做「检测 → 求解 → 位置积分」。
+     */
     /*
      * 🔴 F3（2026-11）：记下「求解开始之前」的 motion，供 `Body.step()` 的休眠 EMA 使用。
      *
@@ -756,7 +776,16 @@ export class World {
      *    真正需要「只解新接触」的是**位置积分之后**那一趟（见下面 `force = false`）——
      *    「撞后地面接触把刚获得的上旋啃掉」正是发生在那一趟。
      */
-    this.solver.solveList(this.islandManager, true); // 5. 岛式求解
+    /*
+     * `force = first`：只有**本步第一个切片**全量求解；后续切片只解「接触集合变了」的岛
+     * （`IslandManager` 的 `dirty` 语义），即原版 `solveList(actings, false)` 的口径。
+     *
+     * 改动前这里恒为 `true`：重力按子步施加，台面接触每个切片都得重新抵消。
+     * 重力改成每步一次后，后续切片没有新的 `g·dt_sub` ⇒ 不需要全量力解。
+     * 实测（真靶位形 `toiMode='all'`）：恒 `true` 时同一对球被解两次角冲量
+     * （`targetW` −0.608，符号翻转）；`force=first` 后 +0.688731（与原版逐位相同）。
+     */
+    this.solver.solveList(this.islandManager, first); // 5. 岛式求解
     const nAwake = this.integratePosition(dt); // 2. 位置/朝向 + 6. 休眠
 
     // 位置积分后重新检测（**抛出事件 / 写日志**），并**只解新出现的接触**
@@ -775,116 +804,64 @@ export class World {
   }
 
   /**
-   * 第 1 步：速度积分（重力 + 角阻尼 + 滚动阻力）。
+   * 「**每物理步一次**」的速度更新：重力 + 空气角阻尼 + 滚动阻力削顶。
    *
-   * ## 🔴 2026-11：三个量各有各的施加频率
+   * 这三项对应原版 `predVelocities(T)`（`1.pretty.js` @7436-7442）——
+   * **每物理步做一次，量纲用整步 `stepSize`**，与 CCD/TOI 把它切成几份无关。
    *
-   * | 量 | 原版（`predVelocities(stepSize)`） | 本实现 |
-   * |---|---|---|
-   * | 空气角阻尼 `×0.99` | 每物理步 1 次 | `first` 子步 1 次 |
-   * | 滚动阻力削顶 `0.2357 rad/s` | 每物理步 1 次 | `first` 子步 1 次 |
-   * | 重力 `g·dt` | 每物理步 1 次 | **每子步** 1 次 |
+   * ## 阶段 2：为什么从 `substep()` 里搬出来
    *
-   * ### 为什么角阻尼 / 滚动阻力必须回到整步口径
+   * 改造前是「角阻尼/削顶按第一个子步施加、**重力按子步施加**」。代价：
+   * 每个子步都会给贴地的球重新踢进 `g·dt_sub` 的法向接近速度 ⇒ 每个子步都得
+   * **全量**求解一次接触把它抵消 ⇒ TOI 切片里 `solveList(force = true)` 无法收窄
+   * ⇒ 一步内切两刀时，第二刀的全量求解会把第一刀刚解过的球-球接触再解一次
+   * ⇒ **角冲量翻倍**（真靶位形实测 `targetW` 从 +0.69 变 −0.61，符号翻转，见 `docs/22` §9）。
    *
-   * 原来它们写在 `substep()` 里 ⇒ CCD 把一步切成 n 份时被施加 **n 次**
-   * （角阻尼乘 n 次、滚动阻力削 n 份，而且中间还夹着 n 次台面摩擦求解）。
-   * 实测撞前 `w.z` 因此比真靶低 **3.5%**：
-   * 我们 −8.645985 / 真靶 −8.787035（`tools/.smoke-out/_orig-phys-targets.md`）。
-   * 改成「第一个子步按整步量纲施加一次」后是 **−8.7871**（差 0.03%）。
+   * 搬到步首之后，后续切片没有新的重力踢入 ⇒ `substep()` 可以用 `force = first`
+   * （后续切片只解「接触集合变了」的岛 = 原版 `solveList(actings, false)` 的口径）。
    *
-   * ### 为什么重力反而不回到整步口径
+   * ## 已知代价：只有**腾空弹道**变短约 4~5%，贴地滚动轨迹零变化
    *
-   * 若把整步的重力一次性加上，弹道就退化成 `dt = stepSize` 的一阶欧拉：
-   * 实测抬头飞出的落点会短 ~4%，`test/physics/offTable.test.ts` 与
-   * `shotLog.test.ts` 里整片实测基线都要跟着漂。
+   * 旧实现里重力按子步施加，位置积分用的速度已被部分更新，等效二阶；
+   * 改成每步一次后是标准半隐式欧拉（`v += g·T` 之后 `x += v·T`）。
+   * 贴地的球每个物理步的 `v.y` 都会被台面接触抵消，所以**水平滚动不受影响**
+   * ——`contactReferee` 两种模式都逐位命中真靶即为证据；只有**腾空**的球受影响。
    *
-   * 代价是「持续贴地」的球每个子步都会重新获得 `g·dt_sub` 的法向接近速度，
-   * 所以**位置积分之前**那一次求解必须用 `force = true`（见 `substep` 的说明）——
-   * 否则后续子步的重力没有接触来抵消，球会每子步下沉 `g·dt_sub²`
-   * （这正是 `substep` 上面那段「先求解后积分」反复强调不能碰的护栏）。
+   * 本工程规则里**跳球一律犯规**，所以该差异在玩法上可忽略（2026-11 主人据此决定）。
    *
-   * @param dt 本子步时长（秒）
-   * @param first 是否为本物理步的第一个子步
+   * @param dt 整步时长（= `solver.stepSize`，**不是**子步时长）
    */
-  private integrateVelocity(dt: number, first: boolean): void {
+  private applyStepPreVelocities(dt: number): void {
     const p = getParams();
     const g = p.gravity;
-    const stepDt = p.solver.stepSize;
-    // 角阻尼「每物理步乘 0.99」⇒ 只在第一个子步施加，后续子步乘 1
-    const wDamp = first ? p.airAngularDamping : 1;
+    // 角阻尼「每物理步乘一次」（`airAngularDamping` = 0.99）
+    const wDamp = p.airAngularDamping;
 
     for (const ball of this.balls) {
       if (!ball.active || ball.asleep) continue;
 
-      // 重力（每子步）
+      // ---- 重力（整步一次）----
       ball.v.x += g.x * dt;
       ball.v.y += g.y * dt;
       ball.v.z += g.z * dt;
 
-      // 空气角阻尼（每物理步一次）
-      if (first) ball.w.scale(wDamp);
+      // ---- 空气角阻尼（整步一次）----
+      ball.w.scale(wDamp);
 
       /*
-       * ---- 滚动阻力（贴地时）----
+       * ---- 滚动阻力削顶（贴地时，整步一次）----
        *
-       * 🔴 2026-11 重写（主人报「母球到后面不容易停下来，微小进动 0.8~1.5 s；
-       *    感觉原版更容易停」）。
-       *
-       * ## 旧实现为什么失效
-       *
-       * 旧代码在这里对 `v` 与 `w` **按同一比例**缩放：
-       * ```ts
-       * const speed = ball.v.length();                      // ← 含重力踢进来的 v.y
-       * const factor = Math.max(0, 1 - (decel / speed) * dt);
-       * ball.v.scale(factor); ball.w.scale(factor);
-       * ```
-       * 问题在于这一步排在**重力之后**（上面 `ball.v.y += g.y * dt`），
-       * 于是 `|v| ≈ 0.318`（只有 y 分量），每步的绝对损耗 `0.19 × 0.0167 = 0.00317`
-       * **98% 落在 `v.y` 上**，而 `v.y` 紧接着被台面接触冲量抹掉 ⇒ 水平方向
-       * 实际只减掉 `0.19 · v_h/|v| ≈ 0.6·v_h` —— 一条**比例阻尼**（指数尾巴），
-       * **永远到不了 0**，只能靠睡眠 EMA 把它判死。实测等效减速：
-       * v0=0.05 我们 **0.0336 m/s²** vs 原版 **0.1105**。
-       *
-       * ## 原版是什么
-       *
-       * 原版在**接触层**累积滚动摩擦角冲量（`1.pretty.js:6195-6212`）：
-       * `rfPower = jn · rollingFriction / armLen`，`rollingFriction = 0.013`（球-布；球-球 0），
-       * 然后在 `predVelocities`（`:7436-7442`）里对 `w` 做**逐分量固定量削顶**
-       * （削到 0、不反向）。它是**库仑**特征：每步削掉一个常量
+       * 原版在接触层累积滚动摩擦角冲量（`rfPower = jn·rollingFriction/armLen`），
+       * 再在 `predVelocities` 里对 `w` 做**逐分量固定量削顶**（削到 0、不反向）：
        * `rfPower = 0.013·1.5·19·0.0167/0.02625 ≈ 0.2357 rad/s`。
-       *
-       * ## 这一版做什么（最小止血）
-       *
-       * 直接把这个角冲量削顶放到这里（`v` **不碰** —— 线速度由接触摩擦经
-       * 「滚动约束」耦合回来，这正是原版机制）。与原版的差别只是口径：
-       * 原版按 `rfDir` 逐分量削顶，这里沿 `w` 反向整体缩放。
-       *
-       * ## 实测（与原版活靶逐算例对照，`dt = 0.0167`）
-       *
-       * | 初始条件 | 原版 | 旧实现 | 本实现 |
-       * |---|---|---|---|
-       * | 滚动 v0 = 0.1 | 100 步 / 1.670 s | 143 步 | **99 步** |
-       * | 滚动 v0 = 0.05 | 80 步 / 1.336 s | 98 步 | **79 步** |
-       * | 滚动 v0 = 0.02 | 77 步 | 80 步 | **76 步** |
-       * | 纯自旋 w0 = −2.5 | 76 步 | 79 步 | **76 步** |
-       *
-       * 更关键的是「看起来停了却还在动」的时长：原版 0.25~0.52 s，
-       * 旧实现 1.3~1.6 s ⇒ 改后落到原版量级。
-       *
-       * ⚠️ 另有一条**独立**的实测结论：把这块滚动阻力**整个关掉**之后，
-       *    我们与原版的衰减曲线**逐点一致、静止步数完全相同**
-       *    （v0=0.1 → 390/390 步、v0=0.05 → 163/163 步，`|v|/|w|` 最大差 3.5e-8）
-       *    ⇒ 除滚动阻力外，两条管线等价。所以这一处就是「停不下来」的全部原因。
+       * 这是**库仑**特征（每步削掉一个常量），不是比例阻尼 —— 比例阻尼会留下
+       * 指数尾巴「永远停不下来」。逐算例对照见 `docs/07` 与 `handover/handoff.md`。
        */
-      // 滚动阻力削顶：**每物理步只做一次**，且按整步量纲算削顶量
-      // （原来在子步里按子步 dt 削，削顶量被切成 n 份、又和中间的摩擦求解交替，
-      //   实测撞前 w.z 比真靶低 3.5%）。
-      if (first && ball.onGround) {
+      if (ball.onGround) {
         const wLen = ball.w.length();
         if (wLen > 0) {
           // `0.013` = 原版球-布的 `rollingFriction`（球-球是 0），由原版线上活靶实测确认。
-          const chop = (0.013 * ball.mass * Math.abs(g.y) * stepDt) / ball.radius;
+          const chop = (0.013 * ball.mass * Math.abs(g.y) * dt) / ball.radius;
           ball.w.scale(Math.max(0, wLen - chop) / wLen);
         }
       }

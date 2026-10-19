@@ -8,6 +8,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import {
+  createConstrainedPitchFilter,
   power1EaseInOut,
   power1EaseOut,
   power2EaseOut,
@@ -242,5 +243,57 @@ describe('strokeLeadInSeconds 与 launch() 的返回值逐位一致', () => {
     expect(strokeLeadInSeconds(1)).toBeGreaterThan(strokeLeadInSeconds(0.5));
     // 0.4–0.9 s 是「按住空格到杆碰到球」的实测区间
     expect(strokeLeadInSeconds(1)).toBeLessThan(0.9);
+  });
+});
+// ------------------------------------------------------------ 受限俯仰护栏（2026-11 贴库跳变/反向）
+
+describe('createConstrainedPitchFilter（贴库「跳变 + 反向」的表现层护栏）', () => {
+  /*
+   * 实测病态输入（母球 (1.700319, 0.149738)、yaw 3.277665）：
+   * 输入 0.5200 → 0.5400（+0.02 = 1.15°），求解器给的 poseElevation 0.4566 → 0.5750（+0.118 = 6.8°）。
+   */
+  it('6.8° 的断崖被摊成多帧：每帧不超过 maxStep，且最终收敛到真值', () => {
+    const f = createConstrainedPitchFilter(0.045);
+    const out: number[] = [];
+    out.push(f.push(0.52, 0.4566)); // 首帧直接接受
+    // 输入一次跳一个刻度、求解器却给 +0.118 的断崖
+    for (let i = 0; i < 8; i++) out.push(f.push(0.54, 0.575));
+    const steps = out.slice(1).map((v, i) => Math.abs(v - out[i]));
+    expect(Math.max(...steps)).toBeLessThanOrEqual(0.045 + 1e-9);
+    // 4 帧内必须到位（0.118 / 0.045 ≈ 2.6）
+    expect(Math.abs(out[out.length - 1] - 0.575)).toBeLessThan(1e-9);
+    expect(out[4]).toBeCloseTo(0.575, 6);
+  });
+
+  it('🔴 加仰角时输出绝不下降（消掉「往下滚杆反而上翘」）', () => {
+    const f = createConstrainedPitchFilter();
+    let prev = f.push(0.4, 0.47);
+    for (let i = 1; i <= 12; i++) {
+      // 求解器给的解来回横跳（这正是实测的非单调形态）
+      const solved = 0.47 + (i % 2 === 0 ? 0.06 : -0.04);
+      const v = f.push(0.4 + 0.02 * i, solved);
+      expect(v).toBeGreaterThanOrEqual(prev - 1e-9);
+      prev = v;
+    }
+  });
+
+  it('🔴 减仰角时输出绝不上升', () => {
+    const f = createConstrainedPitchFilter();
+    let prev = f.push(0.64, 0.66);
+    for (let i = 1; i <= 12; i++) {
+      const solved = 0.66 + (i % 2 === 0 ? 0.05 : -0.05);
+      const v = f.push(0.64 - 0.02 * i, solved);
+      expect(v).toBeLessThanOrEqual(prev + 1e-9);
+      prev = v;
+    }
+  });
+
+  it('输入静止后按同一限速慢慢回到真实解（不会长期偏离）', () => {
+    const f = createConstrainedPitchFilter(0.02);
+    f.push(0.5, 0.5);
+    // 输入不变，但求解器要求 0.56
+    let v = 0.5;
+    for (let i = 0; i < 10; i++) v = f.push(0.5, 0.56);
+    expect(v).toBeCloseTo(0.56, 6);
   });
 });

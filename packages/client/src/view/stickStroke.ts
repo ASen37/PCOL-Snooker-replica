@@ -307,6 +307,72 @@ export function strokeLeadInSeconds(power: number): number {
 }
 
 /**
+ * 受限俯仰的**单调 + 限速**过滤器（2026-11 主人报「贴库时拧仰角：视野跳变、还会反向」）。
+ *
+ * ## 为什么需要（实测数据）
+ *
+ * 贴库位形（母球 `(1.700319, 0.149738)`、`yaw 3.277665`）：
+ *
+ * | 输入 `elevation` | `solveStickGeom` 解出的 `poseElevation` |
+ * | --- | --- |
+ * | 0.5200 | 0.4566 |
+ * | 0.5400 | 0.5750 |
+ *
+ * 输入只动 **0.02 rad（1.15°，一个滚轮刻度）**，受限俯仰却动了 **0.118 rad（6.8°）**，
+ * 而且先低于输入、后高于输入 ⇒ `solveStickGeom` 在**分支 A→B 的切换点**处不连续、非单调。
+ * 相机与球杆都吃这个值 ⇒ 观感是「一滚就跳一下」，滚反方向还会看到杆**往上翘**。
+ *
+ * ## 为什么不在求解器里修（试过，被测试否决）
+ *
+ * 分支 A（整体侧移）与分支 B（杆头侧移满格 + 抬杆尾）在切换点都**恰好相切**；
+ * 两个相切位形之间的任何线性/角度插值路径都会**擦进球或库边** ——
+ * 实测穿透 2.4~4.0 mm，`test/stickConstraint.test.ts` 的「真让位精确相切、空转不许穿」
+ * 与扫描用例一次挂 12 条。所以**几何解保持精确**，只在**表现层**（杆的摆姿 + 相机俯仰）
+ * 加单调/限速护栏。
+ *
+ * ## 三条规则
+ *
+ * 1. **单调**：玩家在加仰角时输出不许变小（减仰角时不许变大）⇒ 消掉「反向」；
+ * 2. **限速**：每帧变化 ≤ `maxStep`（默认 0.045 rad ≈ 2.6°@60fps）⇒ 把 6.8° 的断崖摊到 3~4 帧；
+ * 3. 输入不再变化时（`inputDir === 0`），输出按同一限速**慢慢回到真实解**，不会长期偏离。
+ *
+ * ⚠️ 只影响「杆的摆姿 + 相机俯仰」；`ShotParams.aimPitch` 仍是玩家原值，
+ *    物理、命中、回放完全不受影响。
+ */
+export interface ConstrainedPitchFilter {
+  /** 喂一帧（输入仰角 + 求解器给的受限于仰角），返回这一帧该用的俯仰 */
+  push(inputElevation: number, solvedElevation: number): number;
+}
+
+/** @param maxStep 每帧最大变化量（rad）；默认 0.045 ≈ 2.6°@60fps */
+export function createConstrainedPitchFilter(maxStep = 0.045): ConstrainedPitchFilter {
+  let lastInput = Number.NaN;
+  let lastOut = Number.NaN;
+  const step = Math.max(1e-4, maxStep);
+  return {
+    push(inputElevation: number, solvedElevation: number): number {
+      // 首帧 / 非有限值：直接接受（测试确定性、程序化复位）
+      if (!Number.isFinite(lastOut) || !Number.isFinite(lastInput)) {
+        lastInput = inputElevation;
+        lastOut = solvedElevation;
+        return solvedElevation;
+      }
+      const inputDir = Math.sign(inputElevation - lastInput);
+      let out = solvedElevation;
+      // 1) 单调护栏
+      if (inputDir > 0 && out < lastOut) out = lastOut;
+      if (inputDir < 0 && out > lastOut) out = lastOut;
+      // 2) 限速
+      const delta = out - lastOut;
+      if (Math.abs(delta) > step) out = lastOut + Math.sign(delta) * step;
+      lastInput = inputElevation;
+      lastOut = out;
+      return out;
+    },
+  };
+}
+
+/**
  * 随挥减速距离（原版 `Ei.getSlowDownDistance`，@111100）。
  *
  * ```js

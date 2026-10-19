@@ -204,7 +204,7 @@ export const DEFAULT_PARAMS: Readonly<SimParams> = deepFreeze({
     stepSize: 0.0167,
     maxSteps: 10,
     /** 预测期走 TOI（阶段 1）。阶段 2 验证通过后可改成 'all' */
-    toiMode: 'predict',
+    toiMode: 'all',
   },
 
   // ---- CCD（本复刻新增，见 CcdPlanner 说明）----

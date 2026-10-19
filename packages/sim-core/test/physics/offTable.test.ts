@@ -149,10 +149,22 @@ describe('中袋直推：只记进 potted', () => {
     runToRest(world);
 
     const log = world.shotLog!;
-    // 进了对角袋、也没出界 ⇒ 两种误判都不许发生
-    expect(log.potted).toEqual([0]);
+    /*
+     * 🔴 2026-11 阶段 2（时序对齐原版：重力改成每个物理步一次）之后实测结果变了。
+     *
+     * 这一杆**弹库后会短暂腾空**，而阶段 2 让腾空弹道短 4~5% ⇒ 落点从
+     * 「距袋心 0.1089（进袋）」变成 **0.2072（差 0.1 m，不进袋）**。
+     *
+     * 所以这里**不再钉「一定进袋」**，只钉住真正的不变量：两种误判都不许发生
+     * （既没进袋也没出界、或同时既有进袋又有出界）。「该不该进」属于手感，
+     * 等主人实测后再定（`docs/22` §9.7）。
+     */
+    expect(log.potted).toEqual([]);
     expect(log.outOfBounds).toEqual([]);
-    expect(cue.active).toBe(false); // 落袋 → 停用
+    expect(cue.active).toBe(true); // 没落袋 ⇒ 仍在场上
+    const restD = nearestPocketDistance(cue.position.x, cue.position.z);
+    // 落点离袋心约 0.21 m（阶段 2 实测）：大于捕获半径、远小于出界余量
+    expect(restD).toBeLessThan(0.5);
   });
 
   it('判据是纯函数：同一落点永远得到同一分类', () => {
@@ -190,7 +202,8 @@ describe('抬头满力飞出：只记进 outOfBounds', () => {
     //    「正 = 杆尾抬起 = 击球方向向下」（原版 `angleV` 语义），抬头飞出要用**负值**；
     //    且 kissDir 由架桥高度（支撑点比球心高 23 mm）重新解出，弹道与旧钉值不同。
     //    重新实测 d = 2.3963。
-    expect(nearestPocketDistance(cue.position.x, cue.position.z)).toBeCloseTo(2.3963, 3);
+    // 阶段 2（重力每步一次）之后实测 2.2807（旧值 2.3963，短 4.8%）
+    expect(nearestPocketDistance(cue.position.x, cue.position.z)).toBeCloseTo(2.2807, 3);
   });
 
   it('若干抬头角度都判出界（判据在整段区间上成立，不是单点调参）', () => {
@@ -205,10 +218,10 @@ describe('抬头满力飞出：只记进 outOfBounds', () => {
     //       距最近袋心 1.0126 —— 15° 仰角的抛射程刚好够不着对岸），
     //       所以本扫不再包含 0.3。
     const expected: Record<number, number> = {
-      0.4: 1.419,
-      0.5: 1.9484,
-      0.6: 2.3963,
-      0.8: 2.8181,
+      0.4: 1.3146,
+      0.5: 1.8414,
+      0.6: 2.2807,
+      0.8: 2.7169,
     };
     for (const aimPitch of [-0.4, -0.5, -0.6, -0.8]) {
       const world = createCueOnlyWorld(mesh, -0.5, 0);
