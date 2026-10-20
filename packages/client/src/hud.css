@@ -390,18 +390,30 @@
 
 /* ---------------------------------------------------------------- 帮助面板 */
 
+/*
+ * 帮助面板（原版 `.controls-guide-box`，宽 560 px）。
+ *
+ * 度量全部取自 `reverse/page/index.css`：
+ * `.flex-section,.subhead-section{padding:0 2.5rem}`
+ * `.ss-s{line-height:42px;height:42px}` / `.ss-m,.ss-s{font-size:1.2rem}`
+ * `.ali-ms46>:first-child{text-align:right;width:40%}` /
+ * `.ali-ms46>:last-child{width:60%;padding-left:15%}`
+ * `.subhead-section{color:#8a8a8a;background-color:#1a1a1a;margin-bottom:2px}`
+ * `.basic-controls-img{height:143px;width:455px;margin:.7rem auto;background-size:455px 143px}`
+ */
 .pcol-help {
   position: absolute;
   left: 50%;
   top: 50%;
   transform: translate(-50%, -50%);
   width: 560px;
-  max-height: 76vh;
+  max-height: 78vh;
   overflow-y: auto;
-  padding: 10px 0 16px;
+  padding: 6px 0 14px;
   background: rgba(15, 13, 5, 0.94);
   pointer-events: auto;
-  font-size: 15px;
+  /* 原版 `html{font-size:16px}` + `.ss-s{font-size:1.2rem}` */
+  font-size: 16px;
 }
 
 .pcol-help.hidden {
@@ -409,39 +421,64 @@
 }
 
 .pcol-help .head {
-  padding: 0 2.5rem;
+  padding: 0 2.5rem 4px;
   font-family: var(--pcol-font-cond);
   font-size: 1.6rem;
-  letter-spacing: 0.08em;
+  font-weight: 700;
+  letter-spacing: 0.1em;
   color: var(--pcol-fg);
+  text-transform: uppercase;
 }
 
+/* 原版 `.subhead-section`：`#8a8a8a` 字 + `#1a1a1a` 底 + 下边距 2px */
 .pcol-help .subhead-section {
   margin: var(--pcol-gap-2) 0 2px;
   padding: 2px 2.5rem;
   color: var(--pcol-dim);
   background-color: #1a1a1a;
   font-family: var(--pcol-font-cond);
-  font-size: 1.05rem;
-  letter-spacing: 0.1em;
+  font-size: 1.1rem;
+  font-weight: 600;
+  letter-spacing: 0.12em;
 }
 
+/* 行：原版 `.flex-section` + `.ss-s`（42 px 行高、1.2rem） */
 .pcol-help .flex-section {
   display: flex;
+  flex-direction: row;
   align-items: center;
   padding: 0 2.5rem;
-  line-height: 30px;
+  white-space: nowrap;
+  height: 42px;
+  line-height: 42px;
+  font-size: 1.2rem;
 }
 
-.pcol-help .flex-section > label {
-  width: 46%;
-  color: #b2b2b2;
+/* 原版 `.ali-ms46`：标签 40%（右对齐）、内容 60%（左内边距 15%） */
+.pcol-help .ali-ms46 > :first-child {
   text-align: right;
-  padding-right: 14px;
+  width: 40%;
+  color: #b2b2b2;
+  padding-right: 0;
+}
+
+.pcol-help .ali-ms46 > :last-child {
+  width: 60%;
+  padding-left: 15%;
 }
 
 .pcol-help .flex-section > .shortcut-item {
-  width: 54%;
+  line-height: 1.8;
+}
+
+/* 原版 `.basic-controls-img`：455×143，居中，上下 0.7rem */
+.pcol-help .basic-controls-img {
+  height: 143px;
+  width: 455px;
+  margin: 0.7rem auto;
+  background-image: url('/page/55fb3a149e6ca62215283ef802a8e674.png');
+  background-repeat: no-repeat;
+  background-size: 455px 143px;
 }
 
 .pcol-help .footnote {

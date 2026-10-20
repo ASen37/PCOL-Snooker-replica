@@ -226,6 +226,8 @@ export interface ShortcutSpec {
   readonly plus?: boolean;
   /** 组合键里鼠标部分的文字（替代缺失的精灵图图标） */
   readonly mouse?: string;
+  /** 原版 `.ps` 小字补充说明（如 `WHEN YOUR TURN`） */
+  readonly hint?: string;
 }
 
 /** 站立分组（原版 `shortcuts-bar` 的 `stand-group`，逐字） */
@@ -246,34 +248,43 @@ export const AIM_SHORTCUTS: readonly ShortcutSpec[] = [
 ];
 
 /** 帮助面板（原版 `controlsGuideBox` 的结构与文案） */
-export const HELP_SECTIONS: readonly { title: string; rows: readonly ShortcutSpec[] }[] = [
+export const HELP_SECTIONS: readonly {
+  readonly title: string;
+  readonly rows: readonly ShortcutSpec[];
+  /** 该段是否插入原版的控件示意图（`basic-controls-img`） */
+  readonly image?: boolean;
+}[] = [
+  // 原版顺序：GENERAL（含示意图）在前
+  {
+    title: 'GENERAL',
+    image: true,
+    rows: [
+      { key: '/', label: 'SHOW / HIDE THIS GUIDE' },
+      { key: 'O', label: 'SETTINGS' },
+      { key: 'H', label: 'STATE PANEL', hint: ' (THIS BUILD)' },
+      { key: 'V', label: 'OBSERVER CAMERA', hint: ' (THIS BUILD)' },
+    ],
+  },
   {
     title: 'STANDING',
     rows: [
-      { key: 'W / ↑', label: 'AIM' },
-      { key: 'X', label: 'CROUCH (HOLD)' },
-      { key: 'P', label: 'PLACE BALL（摆位态下点台面放下，Esc 取消）' },
-      { key: 'Shift + P', label: 'BALL EDITOR 摆任意一颗球（本工程新增的调试入口）' },
-      { key: 'A / ←  D / →', label: 'WALK AROUND THE TABLE' },
+      { key: 'W', label: 'AIM', hint: ' (WHEN YOUR TURN)' },
+      { key: 'X', label: 'CROUCH', hint: ' (HOLD)' },
+      { key: 'P', label: 'PLACE BALL', hint: ' (WHEN BALL IN HAND)' },
+      { key: 'A / D', label: 'WALK AROUND THE TABLE' },
+      { key: 'Shift + P', label: 'BALL EDITOR', hint: ' (THIS BUILD)' },
     ],
   },
   {
     title: 'AIMING',
     rows: [
-      { key: 'S / ↓', label: 'STAND' },
+      { key: 'S', label: 'STAND' },
       { key: 'SPACE', label: 'SHOT' },
       { key: 'Alt', label: 'ADD SPIN', plus: true, mouse: 'MOUSE DRAG' },
       { key: 'C', label: 'CLEAR SPIN' },
       { key: '', label: 'SET POWER', mouse: 'MOUSE WHEEL' },
       { key: 'Alt', label: 'ELEVATION', plus: true, mouse: 'MOUSE WHEEL' },
       { key: 'R', label: 'RESET LOOK' },
-    ],
-  },
-  {
-    title: 'GENERAL',
-    rows: [
-      { key: '/', label: 'SHOW / HIDE THIS GUIDE' },
-      { key: 'V', label: 'TOGGLE OBSERVER CAMERA（本工程新增，方便检查画面）' },
     ],
   },
 ];
@@ -299,6 +310,8 @@ function shortcutItem(spec: ShortcutSpec): HTMLElement {
   if (spec.plus) item.appendChild(el('span', 'plus-icon', '+'));
   if (spec.mouse) item.appendChild(el('span', 'mouse-icon', spec.mouse));
   item.appendChild(document.createTextNode(spec.label));
+  // 原版 `.ps`：键位后面的小字说明（`.75em / #4e4e4e`）
+  if (spec.hint) item.appendChild(el('span', 'ps', spec.hint));
   return item;
 }
 
@@ -416,8 +429,11 @@ export class GameHud {
     this.helpBox.appendChild(head);
     for (const section of HELP_SECTIONS) {
       this.helpBox.appendChild(el('h4', 'subhead-section', section.title));
+      // GENERAL 段在原版是一张 455×143 的控件示意图（`basic-controls-img`）
+      if (section.image) this.helpBox.appendChild(el('div', 'basic-controls-img'));
       for (const row of section.rows) {
-        const line = el('div', 'flex-section');
+        // 原版 `ali-ms46`：标签 40%（右对齐）、内容 60%（左内边距 15%）
+        const line = el('div', 'flex-section ss-s ali-ms46');
         line.appendChild(el('label', '', row.label));
         line.appendChild(shortcutItem({ ...row, label: '' }));
         this.helpBox.appendChild(line);
