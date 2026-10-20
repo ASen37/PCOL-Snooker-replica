@@ -73,54 +73,97 @@ const defaultDom: SettingsDom = {
 /** 面板样式（只在打开时注入；id 用于去重） */
 const STYLE_ID = `${SETTINGS_PANEL_ID}-style`;
 const STYLE_TEXT = `
+/*
+ * 视觉语言与 HUD 同一套（原版 reverse/page/index.css 的口径）：
+ * 近黑暖底 + 方角 + 橙色强调 + 窄体大写标题，**不用**圆角卡片与青绿配色
+ * （主人 2026-11 的反馈：设置面板原先像另一个产品）。
+ */
 #${SETTINGS_PANEL_ID} {
   position: fixed; inset: 0; z-index: 9000;
   display: flex; align-items: center; justify-content: center;
-  background: rgba(8, 10, 14, 0.62);
-  font: 13px/1.55 -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
-  color: #e8ecf4;
+  background: rgba(0, 0, 0, 0.62);
+  font-family: 'Open Sans', system-ui, 'Microsoft YaHei', sans-serif;
+  font-size: 13px; line-height: 1.7;
+  color: #d5d5d5;
+  -webkit-font-smoothing: antialiased;
 }
 #${SETTINGS_PANEL_ID} .box {
   width: min(680px, 92vw); max-height: 86vh; overflow: auto;
-  background: linear-gradient(180deg, #1b2130, #131722);
-  border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 12px;
-  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.55);
-  padding: 18px 20px 16px;
+  background: rgba(15, 13, 5, 0.96);
+  border: 1px solid rgba(255, 174, 47, 0.22);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.6);
+  padding: 14px 0 0;
 }
-#${SETTINGS_PANEL_ID} h2 { margin: 0 0 2px; font-size: 16px; font-weight: 600; letter-spacing: 0.3px; }
-#${SETTINGS_PANEL_ID} .sub { margin: 0 0 14px; color: #9aa6bd; font-size: 12px; }
-#${SETTINGS_PANEL_ID} .row { padding: 12px 0; border-top: 1px solid rgba(255, 255, 255, 0.07); }
+#${SETTINGS_PANEL_ID} .h2 {
+  margin: 0; padding: 0 2.5rem 6px;
+  font-family: 'Saira ExtraCondensed', 'Open Sans', system-ui, sans-serif;
+  font-size: 1.6rem; font-weight: 700; letter-spacing: 0.08em;
+  color: #d5d5d5; text-transform: uppercase;
+}
+#${SETTINGS_PANEL_ID} .sub {
+  margin: 0 0 10px; padding: 0 2.5rem;
+  color: #8a8a8a; font-size: 12px;
+}
+/* 每行 = 原版帮助面板的 “标签 46% / 内容 54%” 布局 */
+#${SETTINGS_PANEL_ID} .row {
+  display: flex; flex-wrap: wrap; align-items: flex-start; gap: 6px 14px;
+  padding: 10px 2.5rem;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+}
 #${SETTINGS_PANEL_ID} .row:first-of-type { border-top: 0; }
-#${SETTINGS_PANEL_ID} .label { font-weight: 600; margin-bottom: 6px; }
-#${SETTINGS_PANEL_ID} .opts { display: flex; flex-wrap: wrap; gap: 8px; }
+#${SETTINGS_PANEL_ID} .label {
+  flex: 0 0 46%;
+  color: #b2b2b2; text-align: right;
+  font-family: 'Saira ExtraCondensed', 'Open Sans', system-ui, sans-serif;
+  font-size: 1.05rem; letter-spacing: 0.06em;
+}
+/* 标题旁的小备注（DOM 里是 span.tag） */
+#${SETTINGS_PANEL_ID} .label .tag {
+  display: block; color: #6f6f6f;
+  font-family: 'Open Sans', system-ui, sans-serif;
+  font-size: 0.72rem; letter-spacing: 0;
+}
+#${SETTINGS_PANEL_ID} .opts { display: flex; flex-wrap: wrap; gap: 6px; }
+/* 选项 = 方角小块，选中态用橙色实底（与原版计分条的 .pts 同一口径） */
 #${SETTINGS_PANEL_ID} .opt {
   cursor: pointer; user-select: none;
-  padding: 6px 11px; border-radius: 999px; font-size: 12px;
-  color: #d6dcea; background: rgba(255, 255, 255, 0.06);
+  padding: 3px 10px; border-radius: 2px; font-size: 12px;
+  color: #d5d5d5; background: rgba(255, 255, 255, 0.06);
   border: 1px solid rgba(255, 255, 255, 0.14);
+  letter-spacing: 0.04em;
 }
-#${SETTINGS_PANEL_ID} .opt:hover { background: rgba(255, 255, 255, 0.12); }
+#${SETTINGS_PANEL_ID} .opt:hover { background: rgba(255, 255, 255, 0.13); }
 #${SETTINGS_PANEL_ID} .opt[data-on="1"] {
-  color: #06111f; background: #59d1a6; border-color: #59d1a6; font-weight: 700;
+  color: #000; background: rgba(255, 174, 47, 0.9);
+  border-color: rgba(255, 174, 47, 0.9); font-weight: 700;
 }
-#${SETTINGS_PANEL_ID} .hint { margin-top: 6px; color: #8b97ad; font-size: 11.5px; }
+/* 说明文字换到下一行，并与右侧选项块左缘对齐 */
+#${SETTINGS_PANEL_ID} .hint {
+  /* 换行后与右侧选项块左缘对齐，且**不能用 100% 宽度**（会加 margin 溢出面板） */
+  flex: 0 0 calc(54% - 14px);
+  margin: 2px 0 0 calc(46% + 14px);
+  color: #8a8a8a; font-size: 11.5px; line-height: 1.5;
+  box-sizing: border-box;
+}
 #${SETTINGS_PANEL_ID} .foot {
   display: flex; align-items: center; gap: 10px;
-  margin-top: 14px; padding-top: 12px; border-top: 1px solid rgba(255, 255, 255, 0.07);
+  margin-top: 12px; padding: 10px 2.5rem 12px;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
 }
 #${SETTINGS_PANEL_ID} .foot .grow { flex: 1; }
 #${SETTINGS_PANEL_ID} .btn {
-  cursor: pointer; padding: 6px 13px; border-radius: 8px; font-size: 12px;
-  color: #d6dcea; background: rgba(255, 255, 255, 0.08);
+  cursor: pointer; padding: 3px 12px; border-radius: 2px; font-size: 12px;
+  color: #d5d5d5; background: rgba(255, 255, 255, 0.08);
   border: 1px solid rgba(255, 255, 255, 0.16);
 }
-#${SETTINGS_PANEL_ID} .btn:hover { background: rgba(255, 255, 255, 0.14); }
+#${SETTINGS_PANEL_ID} .btn:hover { background: rgba(255, 255, 255, 0.16); }
+/* 键帽：与原版 .kb 同口径 */
 #${SETTINGS_PANEL_ID} .kbd {
-  display: inline-block; padding: 1px 6px; border-radius: 5px;
-  background: rgba(255, 255, 255, 0.1); border: 1px solid rgba(255, 255, 255, 0.16);
-  font-size: 11px;
+  display: inline-block; padding: 0 0.6em; border-radius: 0.2em;
+  background: #d5d5d5; color: #272727; font-size: 0.7em; font-weight: 600;
 }
 `;
+
 
 /** 面板模型（纯数据 + 事件处理；DOM 部分只有 `render()` 一层，方便单测） */
 export interface SettingRowModel {
@@ -222,7 +265,7 @@ export function createSettingsPanel(options: SettingsPanelOptions): SettingsPane
     const title = dom.createElement('div');
     title.className = 'h2';
     const h2 = dom.createElement('span');
-    h2.textContent = '设置';
+    h2.textContent = 'SETTINGS';
     title.appendChild(h2);
     box.appendChild(title);
 

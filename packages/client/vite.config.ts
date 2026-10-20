@@ -47,6 +47,8 @@ const URL_PREFIXES: Record<string, string[]> = {
   '/config/': [join(assetsRoot, 'config')],
   '/hdr/': [join(assetsRoot, 'hdr')],
   '/page/': [join(assetsRoot, 'page')],
+  // 原版 UI 字体（Open Sans / Saira ExtraCondensed），见 src/hud.css 的 @font-face
+  '/font/': [join(assetsRoot, 'font')],
   /**
    * 🔴 BabylonJS 3.2.0 **必须以经典 `<script>` 加载**，不能 `import`。
    *
@@ -197,6 +199,7 @@ function repoAssets(): Plugin {
         ['config', 'config'],
         ['hdr', 'hdr'],
         ['page', 'page'],
+        ['font', 'font'],
       ];
       for (const [src, dest] of dirMap) {
         await cp(join(assetsRoot, src), join(outDir, dest), { recursive: true });

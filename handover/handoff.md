@@ -2404,3 +2404,27 @@ distToCue / meshEnabled / stickMeshes / minGap`，以及上行 `sendState sink/a
 回归工具 `tools/diag_other_stick.py`。
 
 **门禁**：typecheck 0 / lint 0 / **1095 测试全绿** / 渲染自检通过。
+
+### 59. 2026-11：UI 主题还原 + 力度条（✅ 完成，详见 `docs/24-UI主题与还原.md`）
+
+**诊断**：观感差的主因不是配色，而是**字体从来没加载过** —— 原版 3 个 `@font-face`
+（`Open Sans` / `Saira ExtraCondensed` ×2）我们只在 CSS 里写了 family，仓库里没有字体文件。
+另外 `vite.config.ts` 是 `publicDir: false`，放 `public/` 的静态文件不会被托管。
+
+**改动**：字体抓取到 `assets/font/`（49 KB + 35 KB ×2，OFL）并接入 `URL_PREFIXES` 与
+构建期 `dirMap`；`hud.css` 引入 `:root` 设计令牌（原版实测色值/字号阶梯）；
+计分条拆名与 `(YOU)`、`BREAK` 标签+数值；新增 `BALL IN HAND` 橙色徽标；
+左上状态面板默认隐藏、按 `H` 调出（`FpcIntent.STATUS`，键码 72）；
+设置面板整体换肤（近黑暖底 / 方角 / 橙色实心选中 / 窄体大写标题 / 46-54 行布局）。
+
+**力度条（新功能）**：原版 `powerview` 的关键在于
+`powerBar._worldMatrix.copyFrom(stickMesh._worldMatrix)` —— 它是**球杆的附属物**，
+本地坐标 `x ∈ [-0.19,-0.04]`、`y=0.01`、`z≈-0.015`（15 cm × 0.5 mm），
+高亮色 `H.BLUE = #20b3ff`、`bgAlpha = .25`、填充从靠球端往观众方向。
+我们挂成球杆子物体，高亮用纯色（图集渐变会让颜色随长度变）。
+
+**三个坑（都留了判据）**：① `y=0.01` 是**相对台面**不是球心；② `scaling` 绕网格原点，
+平移基准必须是 `xNear*(1-ratio)`；③ `bg`（半透明白）与 `fill`（不透明蓝）共面，
+Babylon 先画不透明后画透明 ⇒ bg 把蓝洗白，须用 `renderingGroupId` 定序。
+
+**门禁**：typecheck 0 / lint 0 / **1095 测试** / 渲染自检通过；字体在 dev 与生产构建各验一次。

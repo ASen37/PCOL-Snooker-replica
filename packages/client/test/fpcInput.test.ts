@@ -106,8 +106,9 @@ describe('buildKeyMap', () => {
     expect(map.get(37)?.intent).toBe(map.get(65)?.intent);
     expect(map.get(38)?.intent).toBe(map.get(87)?.intent);
     expect(map.get(83)?.intent).toBe(map.get(40)?.intent);
-    // 68 / 65 / 87 / 40 / 88 / 82 / 67 / 80 / 32 / 191 / 27（Esc） + 39 / 37 / 38 / 83
-    expect(map.size).toBe(15);
+    // 68 / 65 / 87 / 40 / 88 / 82 / 67 / 80 / 32 / 191 / 27（Esc） / 72（H，状态面板）
+    // + 39 / 37 / 38 / 83
+    expect(map.size).toBe(16);
   });
 
   it('未知键码查不到（返回 undefined，不抛错）', () => {

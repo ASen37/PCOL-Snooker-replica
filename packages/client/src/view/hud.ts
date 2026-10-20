@@ -314,6 +314,9 @@ export class GameHud {
   private readonly standGroup: HTMLElement;
   private readonly aimGroup: HTMLElement;
   private readonly statusBox: HTMLElement;
+
+  /** 状态面板是否可见（默认 false，见 `toggleStatus()`） */
+  private statusVisible = false;
   private readonly scoreBar: HTMLElement;
   private readonly powerFill: HTMLElement;
   private readonly powerText: HTMLElement;
@@ -383,6 +386,11 @@ export class GameHud {
     spinRow.appendChild(el('span', 'value spin-hint', 'Alt+DRAG · C=CLEAR'));
     this.statusBox.appendChild(spinRow);
 
+    /*
+     * 原版没有这块面板（只有计分条 + 快捷键条 + 消息），常驻会明显"不像原版"。
+     * 默认隐藏，按 `H` 调出（`toggleStatus()`；键位在 `main.ts` 装配）。
+     */
+    this.statusBox.classList.add('is-hidden');
     this.root.appendChild(this.statusBox);
 
     // ---- 提示条（右下） ----
@@ -423,6 +431,12 @@ export class GameHud {
       ),
     );
     this.root.appendChild(this.helpBox);
+  }
+
+  /** 状态面板开关（`H`）。原版没有这块，所以默认关闭。 */
+  toggleStatus(): void {
+    this.statusVisible = !this.statusVisible;
+    this.statusBox.classList.toggle('is-hidden', !this.statusVisible);
   }
 
   /** 帮助面板开关（`/` 键与提示条右端的 `...`） */
@@ -496,10 +510,15 @@ export class GameHud {
     this.spinPad.classList.toggle('active', state.sideSpin !== 0 || state.verticalSpin !== 0);
 
     // ---- 计分 ----
+    const brk = el('div', 'brk');
+    brk.appendChild(el('span', 'brk-label', 'BREAK'));
+    brk.appendChild(el('span', 'brk-pts', String(state.currentBreak)));
     this.scoreBar.replaceChildren(
       this.playerChip(0, state),
       this.playerChip(1, state),
-      el('div', 'brk', `BREAK ${state.currentBreak}`),
+      brk,
+      // 手中球徽标：只有"轮到的人有手中球"时才出现（`HudState.inHand` 已按轮次过滤）
+      el('div', state.inHand ? 'in-hand' : 'in-hand hidden', 'BALL IN HAND'),
     );
 
     // ---- 消息 ----
@@ -518,7 +537,9 @@ export class GameHud {
     const isMe = state.hotseat ? index === state.playerIndex : index === state.mySeat;
     chip.classList.toggle('active', index === state.playerIndex);
     chip.classList.toggle('me', isMe);
-    chip.appendChild(el('span', 'name', `P${index + 1}${isMe ? ' (YOU)' : ''}`));
+    chip.appendChild(el('span', 'name', `P${index + 1}`));
+    // 「(YOU)」用原版 `.ps` 的小字口径，不跟名字挤成一体
+    if (isMe) chip.appendChild(el('i', 'ps', '(YOU)'));
     chip.appendChild(el('span', 'pts', String(state.scores[index] ?? 0)));
     return chip;
   }

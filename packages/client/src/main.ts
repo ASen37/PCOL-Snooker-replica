@@ -226,6 +226,11 @@ async function main(): Promise<void> {
             return res;
           },
           onHelp: () => hud.toggleHelp(),
+    /*
+     * `H` = 左上状态面板开关（原版没有这块面板，默认隐藏）。
+     * 放在输入层而不是 HUD 自己监听：HUD 只负责画，键盘入口统一在 `fpcInput`。
+     */
+    onToggleStatus: () => hud.toggleStatus(),
           // `P` = 手中球摆位（原版）；`Shift+P` = 摆球编辑器（本工程新增的调试入口）
           onPlaceBall: (shift) => {
             if (shift) {

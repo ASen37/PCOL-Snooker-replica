@@ -1,24 +1,83 @@
 /*
  * HUD 样式（原版 UI 决议：手写 DOM + CSS，**不引入前端框架**，见 docs/10 §10.1 的 O1）。
  *
- * 配色与字形尽量沿用 `reverse/page/index.css` 的口径：
- * - 提示条的底色文字 `#777`、键帽 `.kb` 用 `#d5d5d5` 底 + `#272727` 字
- * - 面板底 `rgba(15,13,5,.9)`、正文 `#d5d5d5`、次要文字 `#8a8a8a`
- * - 橙色强调色 `rgba(255,174,47,.9)`（原版计分条的 `.pts`）
+ * ─────────────────────────────────────────────────────────────--- 字体
  *
- * ⚠️ 原版提示条里的鼠标图标是精灵图（`d73140d10f68139d2e8571c275106f8d.png`），
- *    本仓库没有那张图，所以 `.mouse-icon` 用等义文字渲染。
+ * 原版在 `reverse/page/index.css` 里用 `@font-face` 加载 3 个字体：
+ * `Open Sans`（正文/键帽）、`Saira ExtraCondensed`（数字与标题，窄体大写）。
+ * 本仓库此前**没有本地字体**，`font-family` 全部回退到系统字体 ——
+ * 这是"观感不像原版"最主要的原因（字形与字宽整体不同）。
+ *
+ * 现在字体从原版 CDN 抓取后落在 `packages/client/public/font/`
+ * （OFL 许可，可随仓库分发；Vite 会把 `public/` 原样映射到站点根）。
+ *
+ * ─────────────────────────────────────────────────────────────--- 设计令牌
+ *
+ * 全部取自原版实测值（`reverse/page/index.css`）：
+ * - 面板底 `rgba(15,13,5,.9)` / 次面板 `rgba(15,13,5,.82)`
+ * - 正文 `#d5d5d5`、次要 `#8a8a8a`、最弱 `#4e4e4e`
+ * - 强调橙 `#ffae2f`（原版 `.pts`）、力度蓝 `#2eb4fc`（原版 `H.BLUE`）
+ * - 基准字号 16px（`html{font-size:16px}`）；键帽 `.kb` = .7em、小字 `.ps` = .75em
  */
+
+@font-face {
+  font-family: 'Open Sans';
+  src: url('/font/opensans-regular.woff2') format('woff2');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'Saira ExtraCondensed';
+  src: url('/font/saira-extracondensed-semibold.woff2') format('woff2');
+  font-weight: 600;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'Saira ExtraCondensed';
+  src: url('/font/saira-extracondensed-bold.woff2') format('woff2');
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+:root {
+  /* 底色与前景 */
+  --pcol-bg: rgba(15, 13, 5, 0.9);
+  --pcol-bg-soft: rgba(15, 13, 5, 0.82);
+  --pcol-fg: #d5d5d5;
+  --pcol-dim: #8a8a8a;
+  --pcol-faint: #4e4e4e;
+  --pcol-accent: #ffae2f;
+  --pcol-power: #2eb4fc;
+  --pcol-key-bg: #d5d5d5;
+  --pcol-key-fg: #272727;
+  --pcol-danger: #ff6b5a;
+
+  /* 字体族 */
+  --pcol-font-body: 'Open Sans', system-ui, 'Microsoft YaHei', sans-serif;
+  --pcol-font-cond: 'Saira ExtraCondensed', 'Open Sans', system-ui, sans-serif;
+
+  /* 间距 */
+  --pcol-gap-1: 4px;
+  --pcol-gap-2: 8px;
+  --pcol-gap-3: 12px;
+  --pcol-gap-4: 20px;
+}
 
 .pcol-hud {
   position: absolute;
   inset: 0;
   pointer-events: none;
-  color: #d5d5d5;
-  font-family: 'Saira ExtraCondensed', 'Open Sans', system-ui, 'Microsoft YaHei', sans-serif;
+  color: var(--pcol-fg);
+  font-family: var(--pcol-font-body);
   letter-spacing: 0.02em;
   user-select: none;
   z-index: 5;
+  -webkit-font-smoothing: antialiased;
 }
 
 /* 观察相机下整体隐藏（理由见 `view/hud.ts` 的 `HudState.visible`） */
@@ -45,75 +104,126 @@
   display: flex;
   align-items: stretch;
   gap: 2px;
+  font-family: var(--pcol-font-cond);
 }
 
 .pcol-scorebar .player {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--pcol-gap-2);
   padding: 4px 12px;
-  background: rgba(15, 13, 5, 0.9);
+  background: var(--pcol-bg);
   color: #b2b2b2;
-  font-size: 14px;
+  font-size: 15px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
 }
 
 .pcol-scorebar .player.active {
-  color: #d5d5d5;
-  box-shadow: inset 0 -2px 0 rgba(255, 174, 47, 0.9);
+  color: var(--pcol-fg);
+  box-shadow: inset 0 -2px 0 var(--pcol-accent);
 }
 
 .pcol-scorebar .player.me .name {
-  color: #ffae2f;
+  color: var(--pcol-accent);
+}
+
+/* 「(YOU)」用原版 `.ps` 的小字口径，别跟名字挤成一体 */
+.pcol-scorebar .player .ps {
+  font-size: 0.72em;
+  color: var(--pcol-faint);
+  letter-spacing: 0.06em;
 }
 
 .pcol-scorebar .pts {
   min-width: 34px;
   text-align: center;
-  background: rgba(255, 174, 47, 0.9);
+  background: var(--pcol-accent);
   color: #000;
-  font-size: 18px;
+  font-size: 20px;
+  font-weight: 700;
   line-height: 24px;
+  letter-spacing: 0;
 }
 
 .pcol-scorebar .brk {
   display: flex;
   align-items: center;
+  gap: var(--pcol-gap-2);
   padding: 4px 10px;
-  background: rgba(15, 13, 5, 0.9);
-  color: #8a8a8a;
+  background: var(--pcol-bg);
+  color: var(--pcol-dim);
+  font-size: 14px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+/* BREAK 的数值与 `P1/P2` 的分数同宽同字重（原版计分条的对齐口径） */
+.pcol-scorebar .brk .brk-pts {
+  min-width: 20px;
+  text-align: right;
+  color: var(--pcol-fg);
+  font-weight: 700;
+}
+
+/* 手中球徽标：橙色描边小牌，只在"轮到的人有手中球"时出现 */
+.pcol-scorebar .in-hand {
+  display: flex;
+  align-items: center;
+  padding: 4px 10px;
+  background: transparent;
+  border: 1px solid var(--pcol-accent);
+  color: var(--pcol-accent);
   font-size: 13px;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+
+.pcol-scorebar .in-hand.hidden {
+  display: none;
 }
 
 /* ---------------------------------------------------------------- 状态面板 */
 
+/*
+ * 原版**没有**这块面板（画面只有计分条 + 快捷键条 + 消息）。
+ * 所以默认 `.is-hidden`，按 `H` 显示（`GameHud.toggleStatus()`）。
+ */
 .pcol-status {
   position: absolute;
   top: 64px;
   left: 20px;
   min-width: 288px;
-  padding: 8px 12px;
-  background: rgba(15, 13, 5, 0.82);
+  padding: var(--pcol-gap-2) var(--pcol-gap-3);
+  background: var(--pcol-bg-soft);
   font-size: 13px;
   line-height: 1.9;
+}
+
+.pcol-status.is-hidden {
+  display: none;
 }
 
 .pcol-status .row {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--pcol-gap-2);
 }
 
 .pcol-status .label {
   width: 76px;
-  color: #8a8a8a;
+  color: var(--pcol-dim);
+  font-family: var(--pcol-font-cond);
+  font-size: 14px;
+  letter-spacing: 0.08em;
 }
 
 .pcol-status .value {
-  color: #d5d5d5;
+  color: var(--pcol-fg);
 }
 
 .pcol-status .value.ok {
-  color: #ffae2f;
+  color: var(--pcol-accent);
 }
 
 .pcol-status .bar-row .label {
@@ -136,7 +246,7 @@
   height: 100%;
   width: 0%;
   /* 原版力度条走 `powerview` 着色器、颜色取 `H.BLUE`（#2eb4fc 口径） */
-  background: #2eb4fc;
+  background: var(--pcol-power);
 }
 
 /* 杆法盘 */
@@ -151,7 +261,7 @@
 }
 
 .spin-pad.active {
-  border-color: #ffae2f;
+  border-color: var(--pcol-accent);
 }
 
 .spin-dot {
@@ -160,11 +270,11 @@
   height: 5px;
   margin: -2.5px 0 0 -2.5px;
   border-radius: 50%;
-  background: #d5d5d5;
+  background: var(--pcol-fg);
 }
 
 .spin-pad.active .spin-dot {
-  background: #ffae2f;
+  background: var(--pcol-accent);
 }
 
 .pcol-status .spin-hint {
@@ -205,12 +315,13 @@
   display: none;
 }
 
+/* 键帽：与原版 `.kb` 逐值一致 */
 .kb {
   display: inline-block;
   vertical-align: top;
-  font-family: 'Open Sans', system-ui, sans-serif;
-  color: #272727;
-  background-color: #d5d5d5;
+  font-family: var(--pcol-font-body);
+  color: var(--pcol-key-fg);
+  background-color: var(--pcol-key-bg);
   font-size: 0.7em;
   border-radius: 0.2em;
   padding: 0 0.6em;
@@ -219,7 +330,14 @@
 
 .plus-icon {
   margin: 0 0.2em 1px 0;
-  color: #8a8a8a;
+  color: var(--pcol-dim);
+}
+
+/* 原版 `.ps`：键位后面的补充说明（.75em / #4e4e4e） */
+.ps {
+  font-size: 0.75em;
+  color: var(--pcol-faint);
+  letter-spacing: 0.04em;
 }
 
 /* ⚠️ 原版这里是精灵图图标（`.m-d-i` / `.m-w-i`），本仓库没有那张图，改用文字 */
@@ -235,7 +353,7 @@
 }
 
 .more-button {
-  color: #d5d5d5;
+  color: var(--pcol-fg);
   cursor: pointer;
   pointer-events: auto;
   margin-left: 0.4rem;
@@ -251,19 +369,19 @@
   transform: translateX(-50%);
   min-width: 280px;
   max-width: 70vw;
-  padding: 8px 18px;
-  background: rgba(15, 13, 5, 0.9);
+  padding: var(--pcol-gap-2) 18px;
+  background: var(--pcol-bg);
   color: #b2b2b2;
   text-align: center;
   font-size: 15px;
 }
 
 .pcol-message.warn {
-  color: #ffae2f;
+  color: var(--pcol-accent);
 }
 
 .pcol-message.error {
-  color: #ff6b5a;
+  color: var(--pcol-danger);
 }
 
 .pcol-message.hidden {
@@ -292,16 +410,20 @@
 
 .pcol-help .head {
   padding: 0 2.5rem;
-  font-size: 1.5rem;
-  color: #d5d5d5;
+  font-family: var(--pcol-font-cond);
+  font-size: 1.6rem;
+  letter-spacing: 0.08em;
+  color: var(--pcol-fg);
 }
 
 .pcol-help .subhead-section {
-  margin: 8px 0 2px;
+  margin: var(--pcol-gap-2) 0 2px;
   padding: 2px 2.5rem;
-  color: #8a8a8a;
+  color: var(--pcol-dim);
   background-color: #1a1a1a;
-  font-size: 1rem;
+  font-family: var(--pcol-font-cond);
+  font-size: 1.05rem;
+  letter-spacing: 0.1em;
 }
 
 .pcol-help .flex-section {
@@ -323,8 +445,8 @@
 }
 
 .pcol-help .footnote {
-  padding: 8px 2.5rem 0;
+  padding: var(--pcol-gap-2) 2.5rem 0;
   font-size: 0.75rem;
-  color: #8a8a8a;
+  color: var(--pcol-dim);
   line-height: 1.5;
 }

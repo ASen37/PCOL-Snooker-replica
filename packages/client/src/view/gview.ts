@@ -65,6 +65,7 @@ import {
   type FpcStateValue,
 } from './fpc.js';
 import { latchSpin, type HudState, type LatchedSpin } from './hud.js';
+import { createPowerBar, type PowerBarHandle } from './powerBar.js';
 import { shouldSendAimState, type AimSnapshot } from '../net/aimThrottle.js';
 import {
   shouldShowRemoteAim,
@@ -1250,6 +1251,26 @@ esetStroke() 才拉回静止位。
      */
     this.aimOverlay?.setGlobalAlpha(aimLineRamp(fpc.aimTransition, stroking ? 1 : 0));
 
+    /*
+     * ---- 力度条（原版 `powerview`）----
+     *
+     * 原版那根"细线"贴在母球**朝观众一侧**、随力度增长（沿本地 -X）。
+     * 只在瞄准态（含过渡）显示；出杆动画与回放期间压到 0（与准星同一条门控）。
+     */
+    {
+      const scene = this.scene;
+      const stickMesh = this.stick?.mesh ?? null;
+      if (scene && stickMesh) {
+        /*
+         * 力度条是**球杆的子物体**（原版 `_worldMatrix.copyFrom(stickMesh._worldMatrix)`），
+         * 所以只需挂一次，之后跟着杆一起动；出杆时也随杆走。
+         */
+        if (!this.powerBar) this.powerBar = createPowerBar(scene, stickMesh);
+        const barAlpha = this.isPlayingTrace || stroking ? 0 : aimLineRamp(fpc.aimTransition, 0);
+        this.powerBar.update(fpc.shotParams().power, barAlpha);
+      }
+    }
+
     // 「参数变过没有」的指纹（原版 `nPhysicsChanged`）
     const params = fpc.shotParams();
     const key = [
@@ -1546,6 +1567,9 @@ esetStroke() 才拉回静止位。
   // ------------------------------------------------------------ T2 对手球杆
 
   /** 对手那根杆（懒加载；加载失败就是 `null`，玩法不受影响） */
+  /** 力度条（原版 `powerview`；见 `view/powerBar.ts`） */
+  private powerBar: PowerBarHandle | null = null;
+
   private remoteStick: StickHandle | null = null;
   /** 正在加载第二根杆（防止每帧重复发起） */
   private remoteStickLoading = false;

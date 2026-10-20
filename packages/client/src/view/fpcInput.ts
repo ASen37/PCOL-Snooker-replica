@@ -118,6 +118,8 @@ export const FpcIntent = {
   CANCEL: 'cancel',
   SHOT: 'shot',
   HELP: 'help',
+  /** `H`：左上状态面板开关（原版没有这块面板，默认隐藏） */
+  STATUS: 'status',
 } as const;
 
 export type FpcIntentValue = (typeof FpcIntent)[keyof typeof FpcIntent];
@@ -163,6 +165,7 @@ export const FPC_KEY_BINDINGS: readonly FpcKeyBinding[] = [
   { codes: [27], intent: FpcIntent.CANCEL, phase: KeyPhase.DOWN, label: 'ESC' },
   { codes: [32], intent: FpcIntent.SHOT, phase: KeyPhase.DOWN, label: 'SPACE' },
   { codes: [191], intent: FpcIntent.HELP, phase: KeyPhase.DOWN, label: '/' },
+  { codes: [72], intent: FpcIntent.STATUS, phase: KeyPhase.DOWN, label: 'H' },
 ];
 
 /** `keyCode` → 绑定（原版 `_keyList[keyCode + ""]` 的等价物） */
@@ -194,6 +197,8 @@ export interface FpcInputHost {
   submitShot(): ShotAttempt;
   /** 按了 `/`（弹出帮助） */
   onHelp?(): void;
+  /** 按了 `H`（左上状态面板开关） */
+  onToggleStatus?(): void;
   /**
    * `P`：手中球摆位开关。
    *
@@ -370,6 +375,9 @@ export function installFpcInput(options: FpcInputOptions): FpcInputHandle {
         return;
       case FpcIntent.HELP:
         host.onHelp?.();
+        return;
+      case FpcIntent.STATUS:
+        host.onToggleStatus?.();
         return;
       case FpcIntent.SHOT: {
         if (!host.fpc.canSubmitShot(host.isMyTurn())) {
