@@ -19,7 +19,7 @@
 4. **分析更换技术栈的可行性**：想重构成 CS 架构并加入局域网联机，讨论「引擎怎么改、前端用 Web 还是 GUI」。
 5. 确认需求后，**把讨论内容整理成文档放到 `/docs`**（产出 `docs/10`）。
 
-**当前状态：逆向分析完成（文档 01–09），架构决策完成（文档 10），复刻可以开始动工。**
+**当前状态：逆向分析（01–09）、架构决策（10）、联机 T1–T7 与全部美术/物理/规则里程碑均已完成；截至 2026-11 测试总数 1095，最新提交 `a0a99ad`（T2 对手球杆同步）。**
 
 ⚠️ **目标形态已变更**：不再是「纯前端单机复刻」，而是 **CS 架构 + 局域网双人对战**。`docs/08` 写于旧假设下，**与 `docs/10` 冲突时以 `10` 为准**。
 
@@ -2361,3 +2361,46 @@ TOI 切片只做「位置积分 + 新接触求解」、台面持续接触交给�
 
 **教训**：以前的扫描用例只扫**台面中心**位形，杆头永远在库边平面内侧 ——
 「贴库 + 朝外瞄」这一族从来没被覆盖，所以模型偏差 8.4 cm 一直没暴露。
+
+### 58. 2026-11：T2「双方看得见对方的球杆」（✅ 完成并推送 `a0a99ad`，详见 `docs/23-对手球杆同步.md`）
+
+**需求**：B1-T2 —— 对局中轮到谁，另一侧就能看到对方那根杆。
+
+**新增链路**：`Op.AIM_STATE`（协议 **v3**，第一个**双向** op，`BIDIRECTIONAL_OPS`）
+→ 服务端 `Hub.relayAimState()`（注入座位、只发其他座位、40 ms 硬节流）
+→ 客户端 15 Hz 变化节流 + **1 s 心跳**（静止也必须发，否则对侧 4 s 超时收杆）
+→ `view/remoteAim.ts` 平滑（τ=0.08 s、yaw 走最短弧）+ 四条件可见性判定。
+
+**三套动画**：入场 1.2 s（与本地俯身同值，`easeInOut`）；出杆走 `beginStroke/advanceStroke`
+（后拉→前送→随挥，位置吃 `handle.leadingSpace`）；退场 0.6 s（`stateRatio * exit`，降到 0 才隐藏）。
+
+**这一轮实测修掉的 6 个缺陷**（每条都留了数据）：
+
+1. 出杆瞬间杆横向跳 **583 mm** —— `beginStroke()` 锁存了服务端 `data.cue`，
+   与渲染用的姿态包球心**不同源**；`lockedCue` 是后续所有帧的几何基准。
+   ⇒ 改成锁 `aim.strokeCue`（与渲染同源）。
+2. 出杆那帧掉到"站位"（离球半米）—— 出杆方先发了一条 `active=false` 把 `stateRatio` 清 0。
+   ⇒ 出杆时把 `stateRatio`/`entryRaw` 顶回 1。
+3. 动画卡在后拉第一帧 —— 可见性判断排在动画推进之前，不可见就 `return`
+   ⇒ `advanceStroke()` 永不被调用 ⇒ `stroking` 永久为真 ⇒ 姿态包全被吃掉。
+   ⇒ 推进前置 + 3 s 兜底；`applyRemoteAim` 只冻结 `active`，姿态永远更新。
+4. 第二轮起杆"偏移到**上次击球位置**"、出杆瞬间才跳回母球 ——
+   `stick.ts` 内部的 `lockedCue` 只在 `resetStroke()` 里清，只清 gview 侧不够。
+   ⇒ 动画结束显式 `handle.resetStroke()`。
+5. 不瞄准时**台中横着一根杆** —— 自己那根 handle 在非瞄准态仍 `enabled`，且从未赋位姿，
+   停在**世界原点**。⇒ 每帧按 `localState/aimTransition/phase` 统一 `setEnabled()`。
+6. 等待方画面里对手杆**穿球** —— `remoteStickPose()` 没喂 `balls`，
+   避让求解器 `others` 恒为空。⇒ 按本地同口径喂 `match.world.balls`。
+
+**调试设施（常驻）**：面板 `--- OTHER STICK ---` 输出
+`visible / fromSeat / age / stroking / packets / packetCue / localCue / otherStickMesh /
+distToCue / meshEnabled / stickMeshes / minGap`，以及上行 `sendState sink/active/sent/lastSentAge`；
+`minGap < 0` 即穿模；`stickMeshes` 列出场景中每根杆的 on/off 与坐标。
+「一键复制」加了三级降级（`clipboard` → `execCommand` → 自动全选）——
+**局域网 http 不是安全上下文，没有 clipboard API**，此前"复制成功"其实是失败，
+导致连续贴了同一份旧快照、排查绕了很久。
+
+**判据**：`distToCue ≈ 0.046 m`（`0.02625 + 0.005 + 0.015`，杆尖贴球面）；
+回归工具 `tools/diag_other_stick.py`。
+
+**门禁**：typecheck 0 / lint 0 / **1095 测试全绿** / 渲染自检通过。
