@@ -35,6 +35,7 @@ import { strokeLeadInSeconds } from './view/stickStroke.js';
 import { createSettingsStore } from './view/settings.js';
 import { createSettingsPanel, type SettingsPanelHandle } from './view/settingsPanel.js';
 import { createAboutBox, createHomeMenu, type AboutBoxHandle, type HomeMenuHandle } from './view/homeMenu.js';
+import { createPauseBox, type PauseBoxHandle } from './view/pauseBox.js';
 import { NetClient } from './net/connection.js';
 import { decodeTrace } from '@pcol/sim-core';
 import { Op, type AimStatePayload } from '@pcol/protocol';
@@ -141,6 +142,8 @@ let homeMenu: HomeMenuHandle | null = null;
 let menuTip: { title: string; body: string; kind: 'success' | 'info' | 'warn' } | null = null;
 /** ABOUT 盒子（装配在菜单之后） */
 let aboutBox: AboutBoxHandle | null = null;
+/** 暂停盒子（原版 `.pause-box`） */
+let pauseBox: PauseBoxHandle | null = null;
 
   // ---- 第一步：渲染 + M4a 玩法装配 ----
   let input: FpcInputHandle | null = null;
@@ -284,7 +287,15 @@ let aboutBox: AboutBoxHandle | null = null;
             placeHandle.toggleInHand();
           },
           onCancel: () => {
-      // 摆位态：ESC 取消摆位（原版）；否则 ESC 回主菜单（等价原版暂停）
+      // 暂停盒子开着时，ESC 等于 RESUME（原版盒子也是 ESC 关闭）
+      if (pauseBox?.isOpen) {
+        pauseBox.close();
+        menuTip = null;
+        gameStarted = true;
+        homeMenu?.hide();
+        return;
+      }
+      // 摆位态：ESC 取消摆位（原版）
       if (placeHandle.active) {
         placeHandle.cancel();
         return;
@@ -295,8 +306,7 @@ let aboutBox: AboutBoxHandle | null = null;
       }
       if (gameStarted) {
         gameStarted = false;
-        menuTip = { title: 'PAUSED', body: 'PICK A MODE TO RESUME.', kind: 'warn' };
-        homeMenu?.show();
+        pauseBox?.open();
       }
     },
           isPlacing: () => placeHandle.active,
@@ -474,13 +484,82 @@ let aboutBox: AboutBoxHandle | null = null;
      * 暂停入口：右上角按钮（原版 `.pause-button`）与 `ESC` 都回主菜单。
      * 回菜单时把 `gameStarted` 置回 false ⇒ HUD 隐藏、菜单显示（等价原版暂停盒子）。
      */
-    const backToMenu = (): void => {
+    /*
+     * 暂停盒子（原版 `.game-box.stack-box.pause-box`）：
+     * RESUME 继续 / RESTART 回主菜单重开（本工程没有真暂停与重开 API，见模块注释）
+     * / CONTROLS GUIDE 打开帮助 / QUIT 回主菜单。
+     */
+    const resumeGame = (): void => {
+      pauseBox?.close();
+      menuTip = null;
+      gameStarted = true;
+      homeMenu?.hide();
+    };
+
+    pauseBox = createPauseBox({
+      host: document.body,
+      onSelect: (action) => {
+        if (action === 'resume') {
+          resumeGame();
+          return;
+        }
+        if (action === 'controls') {
+          // 帮助面板挂在 HUD 内部，必须先恢复 HUD 再打开
+          resumeGame();
+          hud.toggleHelp();
+          return;
+        }
+        /*
+         * restart / quit：都回主菜单（RESTART 走"回主菜单再开一局"的实现）。
+         *
+         * ⚠️ 这里**不能**调 `backToMenu()`：它开头有 `if (!gameStarted) return;` 的守卫，
+         * 而打开暂停盒子时已经把 `gameStarted` 置成 false 了 ⇒ 点了 QUIT 什么都不会发生。
+         */
+        pauseBox?.close();
+        gameStarted = false;
+        menuTip =
+          action === 'restart'
+            ? { title: 'RESTART', body: 'PICK A MODE TO START A NEW MATCH.', kind: 'warn' }
+            : null;
+        homeMenu?.show();
+      },
+    });
+
+    // 右上暂停按钮：打开暂停盒子（原版点 ❚❚ 就是这个）
+    const openPause = (): void => {
       if (!gameStarted) return;
       gameStarted = false;
-      menuTip = { title: 'PAUSED', body: 'PICK A MODE TO RESUME.', kind: 'warn' };
-      homeMenu?.show();
+      pauseBox?.open();
     };
-    hud.setPauseHandler(backToMenu);
+    hud.setPauseHandler(openPause);
+
+    /*
+     * `Esc` 的暂停入口要**单独挂 window 监听**：
+     * 输入层里 `Esc` 只绑在"摆位子控制组"上（原版 gaming 组里 Esc 没有绑定，
+     * 见 `view/fpcInput.ts` 的说明），所以游戏内按 Esc 不会走 `onCancel`。
+     */
+    window.addEventListener('keydown', (ev) => {
+      if (ev.key !== 'Escape') return;
+      if (pauseBox?.isOpen) {
+        ev.preventDefault();
+        pauseBox.close();
+        menuTip = null;
+        gameStarted = true;
+        homeMenu?.hide();
+        return;
+      }
+      if (aboutBox?.isOpen) {
+        ev.preventDefault();
+        aboutBox.close();
+        return;
+      }
+      // 摆位态交给输入层（Esc = 取消摆位）
+      if (placeBall?.active) return;
+      if (gameStarted) {
+        ev.preventDefault();
+        openPause();
+      }
+    });
 
     // 入场飞入：从"加载完成时的相机位"飞到原版机位（半径 3.1 m、-70°），飞完才出菜单
     view.setIntroDoneHandler(() => {
