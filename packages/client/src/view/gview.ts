@@ -1210,6 +1210,38 @@ esetStroke() 才拉回静止位。
       fpc.setConstrainedPitch(stillAimPose ? (this.stick?.posePitch ?? null) : null);
     }
 
+    /*
+     * ---- 力度条（原版 `powerview`）----
+     *
+     * 原版那根"细线"贴在母球**朝观众一侧**、随力度增长（沿本地 -X）。
+     *
+     * 🔴 必须放在 `showAim` 的早退**之前**：`showAim` 含 `!stroking`，
+     * 而出杆瞬间原版就把力度条 `autoAlpha` 置 0（`_onStickRendered` 里
+     * `i = (1 - uiFactor) * renderedRatio`，`uiFactor = pullbackProgress`）。
+     * 放在早退之后 ⇒ 出杆期间这里根本不会执行，力度条就停在上次状态、
+     * 跟着球杆一起飞出去（主人实测的 bug）。
+     */
+    {
+      const scene = this.scene;
+      const stickMesh = this.stick?.mesh ?? null;
+      if (scene && stickMesh) {
+        // 力度条是**球杆的子物体**（原版直接复制球杆世界矩阵），挂一次即可
+        if (!this.powerBar) this.powerBar = createPowerBar(scene, stickMesh);
+        /*
+         * ⚠️ 还要要求 `fpc.isAiming`：出杆后玩家会"起身"，`aimTransition` 从 1 慢慢降到 0，
+         * 若只按 transition 门控，力度条会在收杆过程中**又冒出来一截**。
+         * 原版靠 `uiFactor = pullbackProgress`（出杆后保持 1）压住，这里用 `isAiming` 等价。
+         */
+        if (stroking || this.isPlayingTrace) this.powerBarSuppressed = true;
+        // 真正起身之后才解除抑制（下一次瞄准时力度条重新出现）
+        if (!fpc.isAiming) this.powerBarSuppressed = false;
+        const hidden =
+          stroking || this.isPlayingTrace || this.powerBarSuppressed || !fpc.isAiming;
+        const barAlpha = hidden ? 0 : aimLineRamp(fpc.aimTransition, 0);
+        this.powerBar.update(fpc.shotParams().power, barAlpha);
+      }
+    }
+
     const showAim =
       fpc.isAiming &&
       !stroking &&
@@ -1250,26 +1282,6 @@ esetStroke() 才拉回静止位。
      *    见 @109948），所以上面 `stick.render({ stateRatio: fpc.aimTransition })` 不动。
      */
     this.aimOverlay?.setGlobalAlpha(aimLineRamp(fpc.aimTransition, stroking ? 1 : 0));
-
-    /*
-     * ---- 力度条（原版 `powerview`）----
-     *
-     * 原版那根"细线"贴在母球**朝观众一侧**、随力度增长（沿本地 -X）。
-     * 只在瞄准态（含过渡）显示；出杆动画与回放期间压到 0（与准星同一条门控）。
-     */
-    {
-      const scene = this.scene;
-      const stickMesh = this.stick?.mesh ?? null;
-      if (scene && stickMesh) {
-        /*
-         * 力度条是**球杆的子物体**（原版 `_worldMatrix.copyFrom(stickMesh._worldMatrix)`），
-         * 所以只需挂一次，之后跟着杆一起动；出杆时也随杆走。
-         */
-        if (!this.powerBar) this.powerBar = createPowerBar(scene, stickMesh);
-        const barAlpha = this.isPlayingTrace || stroking ? 0 : aimLineRamp(fpc.aimTransition, 0);
-        this.powerBar.update(fpc.shotParams().power, barAlpha);
-      }
-    }
 
     // 「参数变过没有」的指纹（原版 `nPhysicsChanged`）
     const params = fpc.shotParams();
@@ -1569,6 +1581,15 @@ esetStroke() 才拉回静止位。
   /** 对手那根杆（懒加载；加载失败就是 `null`，玩法不受影响） */
   /** 力度条（原版 `powerview`；见 `view/powerBar.ts`） */
   private powerBar: PowerBarHandle | null = null;
+
+  /**
+   * 出杆后是否**抑制**力度条，直到玩家真正起身（`fpc.isAiming === false`）为止。
+   *
+   * 原版：`_onStickRendered` 里 `i = (1 - uiFactor) * renderedRatio`，而
+   * `uiFactor = tipMotion.pullbackProgress` 在出杆后保持 1 ⇒ 力度条一直压住，
+   * 直到下一次进入瞄准。我们这里用等价的显式标志，避免收杆瞬间闪一下。
+   */
+  private powerBarSuppressed = false;
 
   private remoteStick: StickHandle | null = null;
   /** 正在加载第二根杆（防止每帧重复发起） */
