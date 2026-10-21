@@ -2280,7 +2280,15 @@ esetStroke() 才拉回静止位。
    */
   beginPlayTransition(duration = 0.7): void {
     const from = this.entryPose;
-    if (!from || !this.fpc) return;
+    if (!from || !this.fpc) {
+      /*
+       * 兜底：没有入场停留位姿（例如入场被跳过、或老页面残留状态）时，
+       * **必须**解除停留，否则相机会被永久冻在入场机位 ——
+       * 表现就是"鼠标拖动不了视角"。
+       */
+      this.entryHold = false;
+      return;
+    }
     const to = this.fpc.pose;
     this.playSettle = {
       t: 0,
