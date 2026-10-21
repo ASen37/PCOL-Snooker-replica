@@ -122,8 +122,10 @@ export interface HudState {
   readonly inHand: boolean;
   /** 一行提示（最近一杆判罚 / 犯规 / 操作反馈） */
   readonly message: string | null;
+  /** 提示条标题（原版 `.success-copy` 那行；为空表示只有正文） */
+  readonly messageTitle?: string | null;
   /** 提示的语气 */
-  readonly messageKind: 'info' | 'warn' | 'error';
+  readonly messageKind: 'info' | 'warn' | 'error' | 'success';
 }
 
 /**
@@ -321,6 +323,22 @@ function shortcutItem(spec: ShortcutSpec): HTMLElement {
  * ⚠️ 它**只读**状态、只写 DOM；不认识 `World`、也不认识 Babylon。
  *    状态由 `gview.ts` 每帧灌进来（`update(state)`）。
  */
+/**
+ * `ballOn` 文案 → 原版球色图集帧号（`ball-on-snooker.png` 每帧 20 px）。
+ *
+ * ⚠️ 帧顺序是按原版 CSS 里 `.b-2 / .b-4 …` 的位移推出来的（20 px 一帧），
+ *    若换图集需同步这里与 `hud.css` 的 `background-size`。
+ */
+const BALL_ON_FRAME: Record<string, number> = {
+  红球: 0,
+  黄球: 1,
+  绿球: 2,
+  棕球: 3,
+  蓝球: 4,
+  粉球: 5,
+  黑球: 6,
+};
+
 export class GameHud {
   private readonly root: HTMLElement;
   private readonly shortcutsBar: HTMLElement;
@@ -340,12 +358,15 @@ export class GameHud {
   private readonly ballOnText: HTMLElement;
   private readonly elevationText: HTMLElement;
   private readonly messageBox: HTMLElement;
+  private readonly messageTitleEl: HTMLElement;
+  private readonly messageBodyEl: HTMLElement;
   private readonly helpBox: HTMLElement;
 
   private helpVisible = false;
   /** 上一次提示的语气，避免每帧重设 class */
   private lastMessageKind: HudState['messageKind'] | null = null;
   private lastMessage: string | null = null;
+  private lastMessageTitle: string | null = null;
 
   constructor(root?: HTMLElement | null) {
     this.root = root ?? document.querySelector<HTMLElement>('#hud') ?? document.body;
@@ -359,8 +380,8 @@ export class GameHud {
      * 屏幕上没有任何十字标记。见 `view/aimOverlay.ts` 文件头。
      */
 
-    // ---- 计分条 ----
-    this.scoreBar = el('div', 'pcol-scorebar');
+    // ---- 计分条（原版 `.score-container`：左右对称两块） ----
+    this.scoreBar = el('div', 'pcol-scorebar score-container');
     this.root.appendChild(this.scoreBar);
 
     // ---- 状态面板（左下） ----
@@ -419,8 +440,17 @@ export class GameHud {
     this.shortcutsBar.appendChild(more);
     this.root.appendChild(this.shortcutsBar);
 
-    // ---- 消息框 ----
-    this.messageBox = el('div', 'pcol-message');
+    /*
+     * ---- 提示条（原版 `.message-box`：绿色/橙色**标题** + 说明正文）----
+     *
+     * 原版是 `MESSAGE(id, title, body, kind)`，标题用 `.success-copy`（#093）等配色，
+     * 正文里还夹 `<span class="kb">ESC</span>` 键帽。我们拆成两行，正文保持纯文本。
+     */
+    this.messageBox = el('div', 'pcol-message message-box');
+    this.messageTitleEl = el('h3', 'msg-title');
+    this.messageBodyEl = el('div', 'msg-body');
+    this.messageBox.appendChild(this.messageTitleEl);
+    this.messageBox.appendChild(this.messageBodyEl);
     this.root.appendChild(this.messageBox);
 
     // ---- 帮助面板 ----
@@ -526,38 +556,59 @@ export class GameHud {
     this.spinPad.classList.toggle('active', state.sideSpin !== 0 || state.verticalSpin !== 0);
 
     // ---- 计分 ----
-    const brk = el('div', 'brk');
-    brk.appendChild(el('span', 'brk-label', 'BREAK'));
-    brk.appendChild(el('span', 'brk-pts', String(state.currentBreak)));
     this.scoreBar.replaceChildren(
-      this.playerChip(0, state),
-      this.playerChip(1, state),
-      brk,
-      // 手中球徽标：只有"轮到的人有手中球"时才出现（`HudState.inHand` 已按轮次过滤）
-      el('div', state.inHand ? 'in-hand' : 'in-hand hidden', 'BALL IN HAND'),
+      this.playerPlate('left', 0, state),
+      this.playerPlate('right', 1, state),
     );
 
     // ---- 消息 ----
-    if (state.message !== this.lastMessage || state.messageKind !== this.lastMessageKind) {
+    if (
+      state.message !== this.lastMessage ||
+      state.messageKind !== this.lastMessageKind ||
+      (state.messageTitle ?? null) !== this.lastMessageTitle
+    ) {
       this.lastMessage = state.message;
       this.lastMessageKind = state.messageKind;
-      this.messageBox.textContent = state.message ?? '';
-      this.messageBox.className = `pcol-message ${state.messageKind}`;
-      this.messageBox.classList.toggle('hidden', !state.message);
+      this.lastMessageTitle = state.messageTitle ?? null;
+      const title = state.messageTitle ?? '';
+      this.messageTitleEl.textContent = title;
+      this.messageTitleEl.classList.toggle('hidden', title === '');
+      this.messageBodyEl.textContent = state.message ?? '';
+      this.messageBox.className = `pcol-message message-box ${state.messageKind}`;
+      this.messageBox.classList.toggle('hidden', !state.message && title === '');
     }
   }
 
-  private playerChip(index: number, state: HudState): HTMLElement {
-    const chip = el('div', 'player');
-    // 热座模式下「(YOU)」跟着**当前该打的人**走（同一台机器，谁上桌谁就是「你」）
+  /**
+   * 一侧记分牌（原版 `.score-container > .left / .right`）：
+   * `head`（玩家名）→ `ball-on-icon`（球色圆点）→ `brk-label`/`brk`（单杆分）→ `pts`（总分红块）。
+   */
+  private playerPlate(side: 'left' | 'right', index: number, state: HudState): HTMLElement {
+    const plate = el('div', side);
+    plate.classList.toggle('active', index === state.playerIndex);
+
     const isMe = state.hotseat ? index === state.playerIndex : index === state.mySeat;
-    chip.classList.toggle('active', index === state.playerIndex);
-    chip.classList.toggle('me', isMe);
-    chip.appendChild(el('span', 'name', `P${index + 1}`));
-    // 「(YOU)」用原版 `.ps` 的小字口径，不跟名字挤成一体
-    if (isMe) chip.appendChild(el('i', 'ps', '(YOU)'));
-    chip.appendChild(el('span', 'pts', String(state.scores[index] ?? 0)));
-    return chip;
+    const name = el('h2', 'head');
+    name.appendChild(el('span', 'name', `P${index + 1}`));
+    if (isMe) name.appendChild(el('i', 'ps', ' (YOU)'));
+    plate.appendChild(name);
+
+    // 球色圆点：原版是按 `ballOn` 切图集帧；这里用同一张图集，帧号见 `BALL_ON_FRAME`
+    const icon = el('div', 'ball-on-icon snooker');
+    const frame = BALL_ON_FRAME[state.ballOnText] ?? 0;
+    icon.style.backgroundPositionY = `${-20 * frame}px`;
+    icon.classList.toggle('is-hidden', !state.ballOnText);
+    plate.appendChild(icon);
+
+    plate.appendChild(el('div', 'brk-label', 'BRK'));
+    plate.appendChild(el('div', 'brk', String(state.currentBreak)));
+    plate.appendChild(el('div', 'pts', String(state.scores[index] ?? 0)));
+
+    // 手中球徽标只在"轮到的人有手中球"时出现（`inHand` 已按轮次过滤）
+    if (state.inHand && index === state.playerIndex) {
+      plate.appendChild(el('div', 'in-hand', 'BALL IN HAND'));
+    }
+    return plate;
   }
 
   dispose(): void {

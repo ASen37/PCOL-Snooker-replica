@@ -34,6 +34,7 @@ import {
 import { strokeLeadInSeconds } from './view/stickStroke.js';
 import { createSettingsStore } from './view/settings.js';
 import { createSettingsPanel, type SettingsPanelHandle } from './view/settingsPanel.js';
+import { createHomeMenu, type HomeMenuHandle } from './view/homeMenu.js';
 import { NetClient } from './net/connection.js';
 import { decodeTrace } from '@pcol/sim-core';
 import { Op, type AimStatePayload } from '@pcol/protocol';
@@ -132,6 +133,13 @@ async function main(): Promise<void> {
   const view = new GView({ canvas });
   const hud = new GameHud(document.querySelector<HTMLElement>('#hud'));
 
+/** 是否已从主菜单进入对局（入场飞行与菜单期间 HUD 不显示） */
+let gameStarted = false;
+/** 主菜单句柄（装配在设置面板之后） */
+let homeMenu: HomeMenuHandle | null = null;
+/** 菜单/提示注入的临时消息（覆盖 HUD 的常规消息） */
+let menuTip: { title: string; body: string; kind: 'success' | 'info' | 'warn' } | null = null;
+
   // ---- 第一步：渲染 + M4a 玩法装配 ----
   let input: FpcInputHandle | null = null;
   /** 母球摆位交互层（`P` / `Shift+P`；见 view/placeBallView.ts） */
@@ -168,7 +176,24 @@ async function main(): Promise<void> {
        */
       onFrame: (state) => {
         latestHudState = state;
-        hud.update({ ...state, placing: placeBall?.active ?? false });
+        /*
+         * 入场飞行与主菜单期间**不显示 HUD**（原版也是"飞完 → 菜单 → 进局后才有 HUD"）。
+         * 摆位态用原版那条提示的文案与配色（绿字标题 + 说明）。
+         */
+        const placing = placeBall?.active ?? false;
+        const tip = menuTip;
+        hud.update({
+          ...state,
+          placing,
+          visible: state.visible && gameStarted,
+          messageTitle: placing
+            ? 'PLACE CUE BALL'
+            : (tip?.title ?? state.messageTitle ?? null),
+          message: placing
+            ? 'CLICK IN THE "D" AREA ON THE TABLE TO PLACE THE CUE BALL. PRESS ESC TO CANCEL.'
+            : (tip?.body ?? state.message),
+          messageKind: placing ? 'success' : (tip?.kind ?? state.messageKind),
+        });
         placeBall?.update();
         /*
          * 调试面板：**每帧只做一次开关判断**（关闭时立刻返回，不取值、不格式化）。
@@ -385,6 +410,56 @@ async function main(): Promise<void> {
     applySettings(settings.get());
     settings.subscribe(applySettings);
     settingsPanel = createSettingsPanel({ store: settings });
+
+    /*
+     * ---- 主菜单（原版 `.game-side-menu`）+ 入场飞入 ----
+     *
+     * 原版顺序：场景就绪 → 相机从远处飞入（`_enterAnimation`）→ 飞完才 `activate()` 主菜单
+     * → 选模式后才进局、HUD 才出现。这里同样用 `setIntroDoneHandler()` 串起来。
+     */
+    homeMenu = createHomeMenu({
+      /*
+       * ⚠️ 挂到 `body` 而**不是** `#hud`：主菜单要在"进局前"显示，而那时 HUD 整体是
+       * `display:none`（`pcol-hud-hidden`）——挂在里面会一起被隐藏（实测 rect 全 0）。
+       */
+      host: document.body,
+      visible: false,
+      onSelect: (id) => {
+        if (id === 'settings') {
+          settingsPanel?.setOpen(true);
+          return;
+        }
+        if (id === 'online') {
+          menuTip = {
+            title: 'ONLINE',
+            body: 'OPEN THIS PAGE WITH ?connect=1&room=<ROOM> ON BOTH DEVICES TO PLAY ON THE LAN.',
+            kind: 'warn',
+          };
+          return;
+        }
+        if (id === 'about') {
+          menuTip = {
+            title: 'ABOUT',
+            body: 'PCOL - SNOOKER REPLICA · REVERSE-ENGINEERED FOR STUDY · ORIGINAL BY ZHENGXI ZHANG.',
+            kind: 'info',
+          };
+          return;
+        }
+        // SINGLE PLAY / PRACTICE：都是本地对局（练习只是不记分的说法）
+        menuTip =
+          id === 'practice'
+            ? { title: 'PRACTICE', body: 'FREE PRACTICE · PRESS H FOR STATE, O FOR SETTINGS.', kind: 'success' }
+            : null;
+        gameStarted = true;
+        homeMenu?.hide();
+      },
+    });
+
+    // 入场飞入：从"加载完成时的相机位"飞到原版机位（半径 3.1 m、-70°），飞完才出菜单
+    view.setIntroDoneHandler(() => {
+      homeMenu?.show();
+    });
+    view.startIntro();
     console.info(
       `[pcol] 设置：帧率上限 ${settings.get().fpsCap || '不限'} · 渲染倍率 ${settings.get().renderScale || '跟随屏幕'}`,
     );

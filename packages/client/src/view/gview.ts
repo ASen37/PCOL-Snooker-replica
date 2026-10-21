@@ -66,6 +66,7 @@ import {
 } from './fpc.js';
 import { latchSpin, type HudState, type LatchedSpin } from './hud.js';
 import { createPowerBar, type PowerBarHandle } from './powerBar.js';
+import { applyIntroPose, createIntroFly, type IntroFlyHandle, type IntroFlyPose } from './introFly.js';
 import { shouldSendAimState, type AimSnapshot } from '../net/aimThrottle.js';
 import {
   shouldShowRemoteAim,
@@ -1037,7 +1038,26 @@ export class GView {
      * 才能在同一帧用上受限俯仰。放在前面会整整晚一帧。
      */
     if (this.camMode === CameraMode.FPC && this.fpcCamera) {
-      this.applyFpcPose(this.fpcCamera, fpc.pose);
+      /*
+     * ---- 入场飞入（原版 `_enterAnimation`）----
+     *
+     * 飞行期间**不走 FPC 机位**：相机由补间直接写（球坐标 → 直角坐标），
+     * 完成后再交还给 `applyFpcPose()`，并触发一次 `onIntroDone`（主菜单在那之后显示）。
+     */
+    if (this.intro && !this.intro.complete) {
+      this.intro.update(dt);
+      const pose = this.intro.current;
+      if (pose) applyIntroPose(this.fpcCamera, pose);
+      if (this.intro.complete) {
+        const done = this.onIntroDone;
+        this.onIntroDone = null;
+        this.intro = null;
+        done?.();
+      }
+      return;
+    }
+
+    this.applyFpcPose(this.fpcCamera, fpc.pose);
     }
 
     // ---- 7. HUD ----
@@ -1581,6 +1601,12 @@ esetStroke() 才拉回静止位。
   /** 对手那根杆（懒加载；加载失败就是 `null`，玩法不受影响） */
   /** 力度条（原版 `powerview`；见 `view/powerBar.ts`） */
   private powerBar: PowerBarHandle | null = null;
+
+  /** 入场飞入动效（原版 `_enterAnimation`；见 `view/introFly.ts`） */
+  private intro: IntroFlyHandle | null = null;
+
+  /** 入场飞行结束后回调（主菜单在那之后才显示） */
+  private onIntroDone: (() => void) | null = null;
 
   /**
    * 出杆后是否**抑制**力度条，直到玩家真正起身（`fpc.isAiming === false`）为止。
@@ -2169,6 +2195,50 @@ esetStroke() 才拉回静止位。
         x: m.position.x,
         z: m.position.z,
       }));
+  }
+
+  /**
+   * 开始入场飞入（原版 `_enterAnimation`）。
+   *
+   * `from` 一般是"加载完成时相机所在的位置"（观察机位 / 默认机位），
+   * 目标由原版公式固定：半径 3.1 m、角度 -70°、眼高 `eyeHeight`、看向球台中心。
+   */
+  startIntro(): void {
+    /*
+     * 起点 = **当前相机位姿**（场景加载完的观察机位），终点按原版公式固定：
+     * 半径 3.1 m、角度 -70°、眼高 = FPC 站立眼高、看向球台中心。
+     */
+    const cam = this.fpcCamera;
+    if (!cam) return;
+    const target = cam.lockedTarget as { x: number; y: number; z: number } | null;
+    const from: IntroFlyPose = {
+      x: cam.position.x,
+      y: cam.position.y,
+      z: cam.position.z,
+      lookAtX: target ? target.x : PLAY_AREA.position.x,
+      lookAtY: target ? target.y : PLAY_AREA.position.y,
+      lookAtZ: target ? target.z : PLAY_AREA.position.z,
+    };
+    this.intro = createIntroFly({
+      from,
+      lookAt: { x: PLAY_AREA.position.x, y: PLAY_AREA.position.y + 0.02, z: PLAY_AREA.position.z },
+      eyeHeight: this.fpc?.pose.eye.y ?? 1.62,
+    });
+  }
+
+  /** 入场飞行结束后执行一次（主菜单在那之后才显示） */
+  setIntroDoneHandler(handler: (() => void) | null): void {
+    this.onIntroDone = handler;
+  }
+
+  /** 探针：是否还在入场飞行中 */
+  get introActive(): boolean {
+    return this.intro !== null && !this.intro.complete;
+  }
+
+  /** 探针：入场飞行进度 0..1 */
+  get introProgress(): number {
+    return this.intro ? this.intro.progress : 1;
   }
 
   /** 探针：对手杆网格当前是否启用 */

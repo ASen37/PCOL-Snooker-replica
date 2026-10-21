@@ -95,92 +95,170 @@
  */
 
 /* ---------------------------------------------------------------- 计分条 */
+/*
+ * 原版 `.score-container`（`reverse/page/index.css`）：
+ *   .score-container{position:absolute;top:10px;left:0;width:100%;min-width:800px}
+ *   .score-container .pts{width:68px;height:46px;line-height:46px;font-size:38px;
+ *                         background-color:rgba(255,174,47,.9);color:#000}
+ *   .score-container .left .pts{left:100%}  /  .right .pts{right:100%}
+ *   .brk / .brk-label{position:absolute;top:14px}；左侧 left:223 / 251，右侧镜像
+ *   .ball-on-icon{20x20;border:1px solid #fff;border-radius:50%;background-size:20px}
+ */
 
-.pcol-scorebar {
+.pcol-scorebar.score-container {
   position: absolute;
   top: 10px;
-  left: 50%;
-  transform: translateX(-50%);
-  display: flex;
-  align-items: stretch;
-  gap: 2px;
+  left: 0;
+  width: 100%;
+  height: 56px;
   font-family: var(--pcol-font-cond);
+  letter-spacing: 0.04em;
 }
 
-.pcol-scorebar .player {
-  display: flex;
-  align-items: center;
-  gap: var(--pcol-gap-2);
-  padding: 4px 12px;
+.score-container .left,
+.score-container .right {
+  position: absolute;
+  top: 0;
+  width: 50%;
+  height: 100%;
   background: var(--pcol-bg);
-  color: #b2b2b2;
-  font-size: 15px;
+}
+
+.score-container .left {
+  left: 0;
+}
+
+.score-container .right {
+  right: 0;
+}
+
+/* 当前击球方：上方橙色描边（原版是 `.head` 的高亮） */
+.score-container .left.active,
+.score-container .right.active {
+  box-shadow: inset 0 2px 0 var(--pcol-accent);
+}
+
+.score-container .head {
+  position: absolute;
+  top: 8px;
+  margin: 0;
+  font-size: 30px;
+  line-height: 40px;
+  font-weight: 700;
   letter-spacing: 0.06em;
   text-transform: uppercase;
-}
-
-.pcol-scorebar .player.active {
   color: var(--pcol-fg);
-  box-shadow: inset 0 -2px 0 var(--pcol-accent);
 }
 
-.pcol-scorebar .player.me .name {
-  color: var(--pcol-accent);
+.score-container .left .head {
+  left: 24px;
 }
 
-/* 「(YOU)」用原版 `.ps` 的小字口径，别跟名字挤成一体 */
-.pcol-scorebar .player .ps {
-  font-size: 0.72em;
+.score-container .right .head {
+  right: 24px;
+}
+
+.score-container .head .ps {
+  font-size: 0.42em;
   color: var(--pcol-faint);
-  letter-spacing: 0.06em;
+  letter-spacing: 0.1em;
 }
 
-.pcol-scorebar .pts {
-  min-width: 34px;
-  text-align: center;
-  background: var(--pcol-accent);
-  color: #000;
-  font-size: 20px;
-  font-weight: 700;
-  line-height: 24px;
-  letter-spacing: 0;
+/* 球色圆点（原版 `.ball-on-icon`，图集 `ball-on-snooker.png`，每帧 20 px） */
+.score-container .ball-on-icon {
+  position: absolute;
+  top: 18px;
+  display: none;
+  width: 20px;
+  height: 20px;
+  border: 1px solid #fff;
+  border-radius: 50%;
+  background-image: url('/page/ball-on-snooker.png');
+  background-repeat: no-repeat;
+  background-size: 20px;
+  box-sizing: border-box;
 }
 
-.pcol-scorebar .brk {
-  display: flex;
-  align-items: center;
-  gap: var(--pcol-gap-2);
-  padding: 4px 10px;
-  background: var(--pcol-bg);
+.score-container .ball-on-icon:not(.is-hidden) {
+  display: block;
+}
+
+.score-container .left .ball-on-icon {
+  left: 190px;
+}
+
+.score-container .right .ball-on-icon {
+  right: 190px;
+}
+
+/* BRK 标签与数值（原版 `top:14px`，左 223 / 251，右侧镜像） */
+.score-container .brk-label,
+.score-container .brk {
+  position: absolute;
+  top: 20px;
+  font-size: 15px;
+  line-height: 20px;
   color: var(--pcol-dim);
-  font-size: 14px;
-  letter-spacing: 0.06em;
   text-transform: uppercase;
 }
 
-/* BREAK 的数值与 `P1/P2` 的分数同宽同字重（原版计分条的对齐口径） */
-.pcol-scorebar .brk .brk-pts {
-  min-width: 20px;
-  text-align: right;
-  color: var(--pcol-fg);
-  font-weight: 700;
+.score-container .left .brk-label {
+  left: 223px;
 }
 
-/* 手中球徽标：橙色描边小牌，只在"轮到的人有手中球"时出现 */
-.pcol-scorebar .in-hand {
-  display: flex;
-  align-items: center;
-  padding: 4px 10px;
-  background: transparent;
+.score-container .left .brk {
+  left: 251px;
+  color: var(--pcol-fg);
+}
+
+.score-container .right .brk-label {
+  right: 223px;
+}
+
+.score-container .right .brk {
+  right: 251px;
+  color: var(--pcol-fg);
+}
+
+/* 总分红块：68x46、38px 黑字 */
+.score-container .pts {
+  position: absolute;
+  top: 0;
+  width: 68px;
+  height: 46px;
+  line-height: 46px;
+  font-size: 38px;
+  font-weight: 700;
+  text-align: center;
+  background-color: rgba(255, 174, 47, 0.9);
+  color: #000;
+}
+
+.score-container .left .pts {
+  left: 100%;
+}
+
+.score-container .right .pts {
+  right: 100%;
+}
+
+/* 手中球徽标：贴在各自半区的内侧 */
+.score-container .in-hand {
+  position: absolute;
+  top: 22px;
+  padding: 2px 8px;
   border: 1px solid var(--pcol-accent);
   color: var(--pcol-accent);
   font-size: 13px;
   letter-spacing: 0.1em;
-  text-transform: uppercase;
 }
 
-.pcol-scorebar .in-hand.hidden {
-  display: none;
+.score-container .left .in-hand {
+  left: 300px;
+}
+
+.score-container .right .in-hand {
+  right: 300px;
 }
 
 /* ---------------------------------------------------------------- 状态面板 */
@@ -360,30 +438,57 @@
   font-weight: 700;
 }
 
-/* ---------------------------------------------------------------- 消息 */
-
-.pcol-message {
+/* ---------------------------------------------------------------- 提示条 */
+/*
+ * 原版 `.message-box`：`bottom:70px; transform:translate(-50%); padding 1rem`，
+ * 标题走 `.success-copy`（#093 绿）/ `.warning-copy` / `.error-copy`。
+ */
+.pcol-message.message-box {
   position: absolute;
   left: 50%;
-  bottom: 74px;
+  bottom: 70px;
   transform: translateX(-50%);
-  min-width: 280px;
-  max-width: 70vw;
-  padding: var(--pcol-gap-2) 18px;
+  min-width: 420px;
+  max-width: 76vw;
+  padding: 1rem 2rem;
   background: var(--pcol-bg);
-  color: #b2b2b2;
   text-align: center;
-  font-size: 15px;
+  pointer-events: none;
 }
 
-.pcol-message.warn {
+.pcol-message .msg-title {
+  margin: 0 0 0.35rem;
+  font-family: var(--pcol-font-cond);
+  font-size: 26px;
+  line-height: 1.15;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--pcol-fg);
+}
+
+/* 原版三种语义色：成功是**绿色**（#093），警告橙、错误红 */
+.pcol-message.success .msg-title {
+  color: #009933;
+}
+
+.pcol-message.warn .msg-title {
   color: var(--pcol-accent);
 }
 
-.pcol-message.error {
+.pcol-message.error .msg-title {
   color: var(--pcol-danger);
 }
 
+.pcol-message .msg-body {
+  font-size: 14px;
+  line-height: 1.5;
+  letter-spacing: 0.02em;
+  color: #b2b2b2;
+  text-transform: uppercase;
+}
+
+.pcol-message .msg-title.hidden,
 .pcol-message.hidden {
   display: none;
 }
