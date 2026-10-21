@@ -358,6 +358,11 @@ export class GameHud {
   private readonly ballOnText: HTMLElement;
   private readonly elevationText: HTMLElement;
   private readonly messageBox: HTMLElement;
+  private readonly shade: HTMLElement;
+  private readonly pauseButton: HTMLButtonElement;
+
+  /** 点击暂停按钮的回调（`main.ts` 注入：回主菜单） */
+  private onPause: (() => void) | null = null;
   private readonly messageTitleEl: HTMLElement;
   private readonly messageBodyEl: HTMLElement;
   private readonly helpBox: HTMLElement;
@@ -446,6 +451,26 @@ export class GameHud {
      * 原版是 `MESSAGE(id, title, body, kind)`，标题用 `.success-copy`（#093）等配色，
      * 正文里还夹 `<span class="kb">ESC</span>` 键帽。我们拆成两行，正文保持纯文本。
      */
+    /*
+     * ---- 底部渐隐条（原版 `#game-shade`）----
+     * 底部 80px 的渐变图，横向拉伸；挡住台面与 HUD 的交界。
+     */
+    this.shade = el('div', 'pcol-shade');
+    this.root.appendChild(this.shade);
+
+    /*
+     * ---- 暂停按钮（原版 `.pause-button`：40x40 底 + 图集 `.pause-icon`）----
+     * 原版点它进暂停盒子；我们点它回主菜单（等价入口），并支持 `ESC`。
+     */
+    this.pauseButton = el('button', 'pause-button');
+    this.pauseButton.type = 'button';
+    this.pauseButton.appendChild(el('i', 'pause-icon sprite'));
+    this.pauseButton.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      this.onPause?.();
+    });
+    this.root.appendChild(this.pauseButton);
+
     this.messageBox = el('div', 'pcol-message message-box');
     this.messageTitleEl = el('h3', 'msg-title');
     this.messageBodyEl = el('div', 'msg-body');
@@ -477,6 +502,11 @@ export class GameHud {
       ),
     );
     this.root.appendChild(this.helpBox);
+  }
+
+  /** 注入暂停按钮的行为（`main.ts` 里回主菜单） */
+  setPauseHandler(handler: (() => void) | null): void {
+    this.onPause = handler;
   }
 
   /** 状态面板开关（`H`）。原版没有这块，所以默认关闭。 */

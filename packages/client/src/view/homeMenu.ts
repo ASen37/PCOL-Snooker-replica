@@ -162,3 +162,121 @@ export function createHomeMenu(options: HomeMenuOptions): HomeMenuHandle {
     },
   };
 }
+
+/**
+ * ABOUT 盒子（原版 `.about-box`：标题 + 正文 + 关闭按钮）。
+ *
+ * 复用设置面板的视觉语言（近黑暖底 / 方角 / 橙色强调 / 窄体大写标题），
+ * 内容是本工程的来源与使用限制。
+ */
+const ABOUT_ID = 'pcol-about';
+const ABOUT_STYLE_ID = `${ABOUT_ID}-style`;
+const ABOUT_STYLE = `
+#${ABOUT_ID} {
+  position: fixed; inset: 0; z-index: 9100;
+  display: flex; align-items: center; justify-content: center;
+  background: rgba(0, 0, 0, 0.62);
+  font-family: 'Open Sans', system-ui, 'Microsoft YaHei', sans-serif;
+  color: #d5d5d5; font-size: 13px; line-height: 1.7;
+  -webkit-font-smoothing: antialiased;
+}
+#${ABOUT_ID}.is-hidden { display: none; }
+#${ABOUT_ID} .box {
+  width: min(620px, 92vw); max-height: 80vh; overflow: auto;
+  background: rgba(15, 13, 5, 0.96);
+  border: 1px solid rgba(255, 174, 47, 0.22);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.6);
+  padding: 14px 2.5rem 16px;
+}
+#${ABOUT_ID} h2 {
+  margin: 0 0 8px;
+  font-family: 'Saira ExtraCondensed', 'Open Sans', system-ui, sans-serif;
+  font-size: 1.6rem; font-weight: 700; letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+#${ABOUT_ID} p { margin: 0 0 8px; color: #b2b2b2; }
+#${ABOUT_ID} .dim { color: #8a8a8a; font-size: 12px; }
+#${ABOUT_ID} .foot {
+  display: flex; justify-content: flex-end;
+  margin-top: 12px; padding-top: 10px;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+}
+#${ABOUT_ID} .btn {
+  cursor: pointer; padding: 3px 12px; border-radius: 2px; font-size: 12px;
+  color: #d5d5d5; background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  font-family: inherit;
+}
+#${ABOUT_ID} .btn:hover { background: rgba(255, 255, 255, 0.16); }
+`;
+
+export interface AboutBoxHandle {
+  open(): void;
+  close(): void;
+  readonly isOpen: boolean;
+}
+
+export function createAboutBox(host: HTMLElement): AboutBoxHandle {
+  if (!document.getElementById(ABOUT_STYLE_ID)) {
+    const style = document.createElement('style');
+    style.id = ABOUT_STYLE_ID;
+    style.textContent = ABOUT_STYLE;
+    document.head.appendChild(style);
+  }
+
+  const root = document.createElement('div');
+  root.id = ABOUT_ID;
+  root.classList.add('is-hidden');
+
+  const box = document.createElement('div');
+  box.className = 'box';
+
+  const title = document.createElement('h2');
+  title.textContent = 'ABOUT';
+  box.appendChild(title);
+
+  const lines: readonly string[] = [
+    'PCOL - SNOOKER REPLICA · REVERSE-ENGINEERED FOR STUDY.',
+    'ORIGINAL GAME & ART © ZHENGXI ZHANG (@heyzxz) — https://github.com/heyzxz/all-about-pcol',
+    'NO LICENSE GRANTED BY THE ORIGINAL AUTHOR. DO NOT REDISTRIBUTE ASSETS OR CODE.',
+    '',
+    'THIS BUILD ADDS: LAN PLAY, AUTHORITATIVE SERVER, KEYFRAME REPLAY, OPPONENT CUE, UI THEME.',
+  ];
+  for (const [i, text] of lines.entries()) {
+    const p = document.createElement('p');
+    p.textContent = text;
+    if (i === lines.length - 1) p.className = 'dim';
+    box.appendChild(p);
+  }
+
+  const foot = document.createElement('div');
+  foot.className = 'foot';
+  const close = document.createElement('button');
+  close.type = 'button';
+  close.className = 'btn';
+  close.textContent = 'CLOSE (ESC)';
+  close.addEventListener('click', () => {
+    root.classList.add('is-hidden');
+    opened = false;
+  });
+  foot.appendChild(close);
+  box.appendChild(foot);
+  root.appendChild(box);
+  root.addEventListener('pointerdown', (ev) => ev.stopPropagation());
+  host.appendChild(root);
+
+  let opened = false;
+  return {
+    get isOpen() {
+      return opened;
+    },
+    open(): void {
+      opened = true;
+      root.classList.remove('is-hidden');
+    },
+    close(): void {
+      opened = false;
+      root.classList.add('is-hidden');
+    },
+  };
+}

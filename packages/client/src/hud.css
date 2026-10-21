@@ -155,7 +155,8 @@
 }
 
 .score-container .right .head {
-  right: 24px;
+  /* 让开右上角的暂停按钮（原版 `AI-1` 也是缩在 ❚❚ 左侧的） */
+  right: 60px;
 }
 
 .score-container .head .ps {
@@ -591,4 +592,54 @@
   font-size: 0.75rem;
   color: var(--pcol-dim);
   line-height: 1.5;
+}
+
+/* ---------------------------------------------------------------- 底部渐隐 */
+
+/* 原版 `#game-shade`：底部 80px 渐变图，挡住台面与 HUD 的交界 */
+.pcol-shade {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  width: 100%;
+  height: 80px;
+  background-image: url('/page/game-shade.png');
+  background-size: 100% 100%;
+  background-repeat: no-repeat;
+  pointer-events: none;
+}
+
+/* ---------------------------------------------------------------- 暂停按钮 */
+
+/* 原版 `.sprite-button-std` 40x40 + `.pause-icon` 27x31（图集 `ui-sprite.png`，114x114 布局） */
+.pcol-hud .pause-button {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  width: 40px;
+  height: 40px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  pointer-events: auto;
+}
+
+.pcol-hud .pause-button .pause-icon {
+  display: block;
+  width: 27px;
+  height: 31px;
+  background-image: url('/page/ui-sprite.png');
+  background-repeat: no-repeat;
+  background-size: 114px 114px;
+  background-position: -83px -41px;
+  transform: scale(0.62);
+  filter: drop-shadow(0 0 2px rgba(0, 0, 0, 0.85));
+}
+
+.pcol-hud .pause-button:hover .pause-icon {
+  filter: drop-shadow(0 0 3px rgba(255, 174, 47, 0.9));
 }

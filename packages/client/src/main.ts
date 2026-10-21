@@ -34,7 +34,7 @@ import {
 import { strokeLeadInSeconds } from './view/stickStroke.js';
 import { createSettingsStore } from './view/settings.js';
 import { createSettingsPanel, type SettingsPanelHandle } from './view/settingsPanel.js';
-import { createHomeMenu, type HomeMenuHandle } from './view/homeMenu.js';
+import { createAboutBox, createHomeMenu, type AboutBoxHandle, type HomeMenuHandle } from './view/homeMenu.js';
 import { NetClient } from './net/connection.js';
 import { decodeTrace } from '@pcol/sim-core';
 import { Op, type AimStatePayload } from '@pcol/protocol';
@@ -139,6 +139,8 @@ let gameStarted = false;
 let homeMenu: HomeMenuHandle | null = null;
 /** 菜单/提示注入的临时消息（覆盖 HUD 的常规消息） */
 let menuTip: { title: string; body: string; kind: 'success' | 'info' | 'warn' } | null = null;
+/** ABOUT 盒子（装配在菜单之后） */
+let aboutBox: AboutBoxHandle | null = null;
 
   // ---- 第一步：渲染 + M4a 玩法装配 ----
   let input: FpcInputHandle | null = null;
@@ -281,7 +283,22 @@ let menuTip: { title: string; body: string; kind: 'success' | 'info' | 'warn' } 
              */
             placeHandle.toggleInHand();
           },
-          onCancel: () => placeHandle.cancel(),
+          onCancel: () => {
+      // 摆位态：ESC 取消摆位（原版）；否则 ESC 回主菜单（等价原版暂停）
+      if (placeHandle.active) {
+        placeHandle.cancel();
+        return;
+      }
+      if (aboutBox?.isOpen) {
+        aboutBox.close();
+        return;
+      }
+      if (gameStarted) {
+        gameStarted = false;
+        menuTip = { title: 'PAUSED', body: 'PICK A MODE TO RESUME.', kind: 'warn' };
+        homeMenu?.show();
+      }
+    },
           isPlacing: () => placeHandle.active,
           /*
            * 🔴 球还在动（单机 SIMULATING / 联机回放）时**不许俯身瞄准**。
@@ -438,11 +455,7 @@ let menuTip: { title: string; body: string; kind: 'success' | 'info' | 'warn' } 
           return;
         }
         if (id === 'about') {
-          menuTip = {
-            title: 'ABOUT',
-            body: 'PCOL - SNOOKER REPLICA · REVERSE-ENGINEERED FOR STUDY · ORIGINAL BY ZHENGXI ZHANG.',
-            kind: 'info',
-          };
+          aboutBox?.open();
           return;
         }
         // SINGLE PLAY / PRACTICE：都是本地对局（练习只是不记分的说法）
@@ -454,6 +467,20 @@ let menuTip: { title: string; body: string; kind: 'success' | 'info' | 'warn' } 
         homeMenu?.hide();
       },
     });
+
+    aboutBox = createAboutBox(document.body);
+
+    /*
+     * 暂停入口：右上角按钮（原版 `.pause-button`）与 `ESC` 都回主菜单。
+     * 回菜单时把 `gameStarted` 置回 false ⇒ HUD 隐藏、菜单显示（等价原版暂停盒子）。
+     */
+    const backToMenu = (): void => {
+      if (!gameStarted) return;
+      gameStarted = false;
+      menuTip = { title: 'PAUSED', body: 'PICK A MODE TO RESUME.', kind: 'warn' };
+      homeMenu?.show();
+    };
+    hud.setPauseHandler(backToMenu);
 
     // 入场飞入：从"加载完成时的相机位"飞到原版机位（半径 3.1 m、-70°），飞完才出菜单
     view.setIntroDoneHandler(() => {
