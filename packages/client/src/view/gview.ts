@@ -66,7 +66,7 @@ import {
 } from './fpc.js';
 import { latchSpin, type HudState, type LatchedSpin } from './hud.js';
 import { createPowerBar, type PowerBarHandle } from './powerBar.js';
-import { applyIntroPose, createIntroFly, type IntroFlyHandle, type IntroFlyPose } from './introFly.js';
+import { createIntroFly, type IntroFlyHandle, type IntroFlyPose } from './introFly.js';
 import { shouldSendAimState, type AimSnapshot } from '../net/aimThrottle.js';
 import {
   shouldShowRemoteAim,
@@ -1047,8 +1047,11 @@ export class GView {
     if (this.intro && !this.intro.complete) {
       this.intro.update(dt);
       const pose = this.intro.current;
-      if (pose) applyIntroPose(this.fpcCamera, pose);
+      if (pose) this.applyEntryPose(pose);
       if (this.intro.complete) {
+        // 飞完**停在这里**（原版就是不再动），等玩家点模式再走 `beginPlayTransition()`
+        this.entryHold = true;
+        this.entryPose = this.intro.current;
         const done = this.onIntroDone;
         this.onIntroDone = null;
         this.intro = null;
@@ -1059,6 +1062,25 @@ export class GView {
        * 之前提前 return ⇒ 入场期间 HUD 完全没被更新 ⇒ 它停在"可见"的初始态
        * （主人看到的"开场就有 HUD、菜单出来后 HUD 才消失"）。
        */
+    } else if (this.playSettle) {
+      /*
+       * 点了模式：从**入场停留位**平滑运动到开球机位（原版点 START 后才动）。
+       * 用 smoothstep 同时插值"眼睛位置"和"注视点"，最后交还 `applyFpcPose`。
+       */
+      const s = this.playSettle;
+      s.t = Math.min(s.dur, s.t + dt);
+      const k = s.dur > 0 ? s.t / s.dur : 1;
+      const e = k * k * (3 - 2 * k);
+      const lerp = (a: number, b: number): number => a + (b - a) * e;
+      const eye = { x: lerp(s.fromEye.x, s.toEye.x), y: lerp(s.fromEye.y, s.toEye.y), z: lerp(s.fromEye.z, s.toEye.z) };
+      const look = { x: lerp(s.fromLook.x, s.toLook.x), y: lerp(s.fromLook.y, s.toLook.y), z: lerp(s.fromLook.z, s.toLook.z) };
+      this.writeCameraPose(eye, look);
+      if (s.t >= s.dur) {
+        this.playSettle = null;
+        this.entryHold = false;
+      }
+    } else if (this.entryHold) {
+      // 入场停留：相机**一个像素都不动**（不再每帧写 FPC 机位）
     } else {
       this.applyFpcPose(this.fpcCamera, fpc.pose);
     }
@@ -1611,6 +1633,27 @@ esetStroke() 才拉回静止位。
 
   /** 入场飞行结束后回调（主菜单在那之后才显示） */
   private onIntroDone: (() => void) | null = null;
+
+  /**
+   * 入场飞完之后**停在原地**（原版行为）。
+   *
+   * ⚠️ 之前飞完立刻交还给 `applyFpcPose()` ⇒ 相机会"跳"回开球机位
+   * （主人实测：动画播完又切到开局机位）。原版是停在那儿等玩家点模式。
+   */
+  private entryHold = false;
+
+  /** 入场停留时的相机位姿（点模式后从这里补间到开球机位） */
+  private entryPose: IntroFlyPose | null = null;
+
+  /** 点模式后的"入场位 → 开球位"补间 */
+  private playSettle: {
+    t: number;
+    dur: number;
+    fromEye: { x: number; y: number; z: number };
+    fromLook: { x: number; y: number; z: number };
+    toEye: { x: number; y: number; z: number };
+    toLook: { x: number; y: number; z: number };
+  } | null = null;
 
   /**
    * 出杆后是否**抑制**力度条，直到玩家真正起身（`fpc.isAiming === false`）为止。
@@ -2199,6 +2242,54 @@ esetStroke() 才拉回静止位。
         x: m.position.x,
         z: m.position.z,
       }));
+  }
+
+  /**
+   * 直接把"眼睛 + 注视点"写成相机位姿（rotation 口径，和 `applyFpcPose` 一致）。
+   *
+   * ⚠️ `lockedTarget` 必须保持 `null`：否则 Babylon 的 `_getViewMatrix` 会
+   * 用 `setTarget()` 把 `rotation` 覆盖回去（见 `applyFpcPose` 的注释）。
+   */
+  private writeCameraPose(
+    eye: { x: number; y: number; z: number },
+    look: { x: number; y: number; z: number },
+  ): void {
+    const cam = this.fpcCamera;
+    if (!cam) return;
+    cam.lockedTarget = null;
+    cam.position.set(eye.x, eye.y, eye.z);
+    const rot = lookAtRotation(eye, look);
+    cam.rotation.x = rot.x;
+    cam.rotation.y = rot.y;
+    cam.rotation.z = rot.z;
+  }
+
+  private applyEntryPose(pose: IntroFlyPose): void {
+    this.writeCameraPose(pose, { x: pose.lookAtX, y: pose.lookAtY, z: pose.lookAtZ });
+  }
+
+  /** 入场停留中（主菜单显示、相机不动） */
+  get introHolding(): boolean {
+    return this.entryHold;
+  }
+
+  /**
+   * 点了模式：从入场停留位运动到开球机位（原版点 START 之后的那段移动）。
+   *
+   * 终点取**当前 FPC 位姿**（站立眼高 + 看向母球），插值结束后交给 `applyFpcPose()`。
+   */
+  beginPlayTransition(duration = 0.7): void {
+    const from = this.entryPose;
+    if (!from || !this.fpc) return;
+    const to = this.fpc.pose;
+    this.playSettle = {
+      t: 0,
+      dur: Math.max(0.05, duration),
+      fromEye: { x: from.x, y: from.y, z: from.z },
+      fromLook: { x: from.lookAtX, y: from.lookAtY, z: from.lookAtZ },
+      toEye: { x: to.eye.x, y: to.eye.y, z: to.eye.z },
+      toLook: { x: to.lookAt.x, y: to.lookAt.y, z: to.lookAt.z },
+    };
   }
 
   /**

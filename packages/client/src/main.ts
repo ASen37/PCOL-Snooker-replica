@@ -475,6 +475,11 @@ let pauseBox: PauseBoxHandle | null = null;
             : null;
         gameStarted = true;
         homeMenu?.hide();
+        /*
+         * 原版：点了模式之后，相机才从**入场停留位**运动到开球位
+         * （见 `gview.beginPlayTransition()`，0.7 s 的 smoothstep）。
+         */
+        view.beginPlayTransition();
       },
     });
 

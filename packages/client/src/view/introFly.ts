@@ -39,8 +39,6 @@
  * 见 `gview.applyFpcPose()` 的注释）。
  */
 
-import type * as BabylonNS from 'babylonjs';
-
 /** 目标半径（米）：原版写死 3.1 */
 const TARGET_RADIUS = 3.1;
 /** 目标角度：-70°（原版 `-70/180*Math.PI`） */
@@ -189,24 +187,6 @@ export function createIntroFly(options: IntroFlyOptions): IntroFlyHandle {
       return complete;
     },
   };
-}
-
-/** 把当前补间结果写进相机（每帧调用） */
-export function applyIntroPose(
-  camera: BabylonNS.TargetCamera,
-  pose: IntroFlyPose,
-): void {
-  camera.position.set(pose.x, pose.y, pose.z);
-  /*
-   * ⚠️ `TargetCamera.lockedTarget` 的类型是 `any`（Babylon 3.2 的 d.ts 就是这么写的），
-   * 所以这里**不能**直接 `copyFromFloats`（会触发 `no-unsafe-*` 规则）；
-   * 统一用 `setTarget()` + 手写 `lockedTarget` 的显式类型化路径。
-   */
-  const locked: BabylonNS.Vector3 | null =
-    (camera.lockedTarget as BabylonNS.Vector3 | null) ?? new BABYLON.Vector3(0, 0, 0);
-  const target: BabylonNS.Vector3 = locked;
-  target.copyFromFloats(pose.lookAtX, pose.lookAtY, pose.lookAtZ);
-  camera.lockedTarget = target;
 }
 
 /** 探针：把内部极坐标端点暴露出来（E2E 断言用） */
