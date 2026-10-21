@@ -1054,10 +1054,14 @@ export class GView {
         this.intro = null;
         done?.();
       }
-      return;
+      /*
+       * ⚠️ 这里**不能 return**：本函数后面还要构建 `HudState` 并回调 `onFrame`。
+       * 之前提前 return ⇒ 入场期间 HUD 完全没被更新 ⇒ 它停在"可见"的初始态
+       * （主人看到的"开场就有 HUD、菜单出来后 HUD 才消失"）。
+       */
+    } else {
+      this.applyFpcPose(this.fpcCamera, fpc.pose);
     }
-
-    this.applyFpcPose(this.fpcCamera, fpc.pose);
     }
 
     // ---- 7. HUD ----
@@ -2205,19 +2209,19 @@ esetStroke() 才拉回静止位。
    */
   startIntro(): void {
     /*
-     * 起点 = **当前相机位姿**（场景加载完的观察机位），终点按原版公式固定：
-     * 半径 3.1 m、角度 -70°、眼高 = FPC 站立眼高、看向球台中心。
+     * 起点 = 原版的 **`camInitialPosition`**（`reverse/bundles/1.chunk.js` 里
+     * tiger-club 场景配置写死的 `{x:-4.5, y:1.7, z:5}`），看向球台中心。
+     *
+     * ⚠️ 之前用"当前相机位"当起点是错的：场景加载完相机已经在台边，
+     * 极坐标半径/角度与终点几乎相同 ⇒ 补间几乎不动（主人反馈"入场运动没做/和原版不同"）。
      */
-    const cam = this.fpcCamera;
-    if (!cam) return;
-    const target = cam.lockedTarget as { x: number; y: number; z: number } | null;
     const from: IntroFlyPose = {
-      x: cam.position.x,
-      y: cam.position.y,
-      z: cam.position.z,
-      lookAtX: target ? target.x : PLAY_AREA.position.x,
-      lookAtY: target ? target.y : PLAY_AREA.position.y,
-      lookAtZ: target ? target.z : PLAY_AREA.position.z,
+      x: -4.5,
+      y: 1.7,
+      z: 5,
+      lookAtX: PLAY_AREA.position.x,
+      lookAtY: PLAY_AREA.position.y,
+      lookAtZ: PLAY_AREA.position.z,
     };
     this.intro = createIntroFly({
       from,

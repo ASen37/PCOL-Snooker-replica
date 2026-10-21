@@ -44,6 +44,20 @@
   font-display: swap;
 }
 
+/*
+ * 原版还有一个 `Saira ExtraCondensed ExCond` 族（= **Bold** 那一版），
+ * `.game-container,button{font-family:Saira ExtraCondensed ExCond,…}` 用的就是它。
+ * 我们之前只声明了 Semibold/Bold 两个字重、HUD 走 Semibold ⇒ 观感偏细
+ * （主人指出"字体有点细"）。这里补上同族名，指向 Bold 文件。
+ */
+@font-face {
+  font-family: 'Saira ExtraCondensed ExCond';
+  src: url('/font/saira-extracondensed-bold.woff2') format('woff2');
+  font-weight: 400 700;
+  font-style: normal;
+  font-display: swap;
+}
+
 :root {
   /* 底色与前景 */
   --pcol-bg: rgba(15, 13, 5, 0.9);
@@ -59,7 +73,7 @@
 
   /* 字体族 */
   --pcol-font-body: 'Open Sans', system-ui, 'Microsoft YaHei', sans-serif;
-  --pcol-font-cond: 'Saira ExtraCondensed', 'Open Sans', system-ui, sans-serif;
+  --pcol-font-cond: 'Saira ExtraCondensed ExCond', 'Saira ExtraCondensed', 'Open Sans', system-ui, sans-serif;
 
   /* 间距 */
   --pcol-gap-1: 4px;
@@ -115,24 +129,26 @@
   letter-spacing: 0.04em;
 }
 
+/* 原版：两块各 **290x46**，分别贴左右 20px（不是各占 50% 宽） */
 .score-container .left,
 .score-container .right {
   position: absolute;
   top: 0;
-  width: 50%;
-  height: 100%;
-  background: var(--pcol-bg);
+  width: 290px;
+  height: 46px;
+  background: rgba(15, 13, 5, 0.9);
+  color: var(--pcol-fg);
 }
 
 .score-container .left {
-  left: 0;
+  left: 20px;
 }
 
 .score-container .right {
-  right: 0;
+  right: 20px;
 }
 
-/* 当前击球方：上方橙色描边（原版是 `.head` 的高亮） */
+/* 当前击球方：上方橙色描边 */
 .score-container .left.active,
 .score-container .right.active {
   box-shadow: inset 0 2px 0 var(--pcol-accent);
@@ -140,10 +156,10 @@
 
 .score-container .head {
   position: absolute;
-  top: 8px;
+  top: 0;
   margin: 0;
   font-size: 30px;
-  line-height: 40px;
+  line-height: 46px;
   font-weight: 700;
   letter-spacing: 0.06em;
   text-transform: uppercase;
@@ -155,8 +171,7 @@
 }
 
 .score-container .right .head {
-  /* 让开右上角的暂停按钮（原版 `AI-1` 也是缩在 ❚❚ 左侧的） */
-  right: 60px;
+  right: 24px;
 }
 
 .score-container .head .ps {
@@ -168,7 +183,7 @@
 /* 球色圆点（原版 `.ball-on-icon`，图集 `ball-on-snooker.png`，每帧 20 px） */
 .score-container .ball-on-icon {
   position: absolute;
-  top: 18px;
+  top: 13px;
   display: none;
   width: 20px;
   height: 20px;
@@ -185,18 +200,18 @@
 }
 
 .score-container .left .ball-on-icon {
-  left: 190px;
+  left: 184px;
 }
 
 .score-container .right .ball-on-icon {
-  right: 190px;
+  right: 184px;
 }
 
 /* BRK 标签与数值（原版 `top:14px`，左 223 / 251，右侧镜像） */
 .score-container .brk-label,
 .score-container .brk {
   position: absolute;
-  top: 20px;
+  top: 14px;
   font-size: 15px;
   line-height: 20px;
   color: var(--pcol-dim);
@@ -221,7 +236,7 @@
   color: var(--pcol-fg);
 }
 
-/* 总分红块：68x46、38px 黑字 */
+/* 总分红块：68x46、38px 黑字，贴在 290 宽条的外侧 */
 .score-container .pts {
   position: absolute;
   top: 0;
@@ -254,12 +269,17 @@
   letter-spacing: 0.1em;
 }
 
+/* 徽标排在橙块（`left:100%` → 300..368）**之后**，不要压在分数上 */
 .score-container .left .in-hand {
-  left: 300px;
+  left: 372px;
 }
 
 .score-container .right .in-hand {
-  right: 300px;
+  right: 372px;
+}
+
+.score-container .in-hand {
+  white-space: nowrap;
 }
 
 /* ---------------------------------------------------------------- 状态面板 */

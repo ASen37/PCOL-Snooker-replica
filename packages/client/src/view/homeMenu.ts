@@ -45,17 +45,25 @@ const STYLE_TEXT = `
   position: absolute; top: 20%; left: 0; z-index: 40;
   display: flex; flex-direction: column;
   pointer-events: auto;
-  font-family: 'Saira ExtraCondensed', 'Open Sans', system-ui, sans-serif;
+  font-family: 'Saira ExtraCondensed ExCond', 'Saira ExtraCondensed', 'Open Sans', system-ui, sans-serif;
   transition: opacity 0.45s ease-out;
 }
 #${HOME_MENU_ID}.is-hidden { opacity: 0; pointer-events: none; }
 #${HOME_MENU_ID} .item {
   display: flex; align-items: center;
   text-align: left; cursor: pointer;
+  /*
+   * 原版 .side-button{padding:8px 16px 8px 48px} 加 .ss-xl{height:56px;line-height:56px;
+   * font-size:1.8rem} ⇒ 单条总高 56+16 = 72 px，字号 1.8rem（不是 2.4rem）。
+   * 字体走 Saira ExtraCondensed ExCond（原版 .game-container,button 的口径，Bold）。
+   */
   padding: 8px 16px 8px 48px;
+  height: 56px;
+  line-height: 56px;
   background: rgba(15, 13, 5, 0.9);
   color: #d5d5d5;
-  font-size: 2.4rem; line-height: 1.15;
+  font-size: 1.8rem;
+  font-weight: 700;
   letter-spacing: 0.04em;
   text-transform: uppercase;
   user-select: none;

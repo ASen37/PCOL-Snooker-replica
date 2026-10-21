@@ -623,11 +623,15 @@ export class GameHud {
     if (isMe) name.appendChild(el('i', 'ps', ' (YOU)'));
     plate.appendChild(name);
 
-    // 球色圆点：原版是按 `ballOn` 切图集帧；这里用同一张图集，帧号见 `BALL_ON_FRAME`
+    /*
+     * 球色圆点：**只画在当前该击球那一侧**（原版 `.ball-on-icon` 是"谁在打谁显示"）。
+     * 图集帧号见 `BALL_ON_FRAME`（每帧 20 px）。
+     */
     const icon = el('div', 'ball-on-icon snooker');
     const frame = BALL_ON_FRAME[state.ballOnText] ?? 0;
     icon.style.backgroundPositionY = `${-20 * frame}px`;
-    icon.classList.toggle('is-hidden', !state.ballOnText);
+    const showIcon = Boolean(state.ballOnText) && index === state.playerIndex;
+    icon.classList.toggle('is-hidden', !showIcon);
     plate.appendChild(icon);
 
     plate.appendChild(el('div', 'brk-label', 'BRK'));
