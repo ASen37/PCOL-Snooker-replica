@@ -145,6 +145,15 @@ let aboutBox: AboutBoxHandle | null = null;
 /** 暂停盒子（原版 `.pause-box`） */
 let pauseBox: PauseBoxHandle | null = null;
 
+/**
+ * 现在是否处在**对局中**（可接受游戏输入）。
+ *
+ * 三个反例：入场停留/主菜单、暂停盒子、ABOUT 盒子 —— 期间一律不接游戏输入，
+ * 原版这些界面打开时整层输入也是关的。
+ */
+const inGame = (): boolean =>
+  gameStarted && pauseBox?.isOpen !== true && aboutBox?.isOpen !== true;
+
   // ---- 第一步：渲染 + M4a 玩法装配 ----
   let input: FpcInputHandle | null = null;
   /** 母球摆位交互层（`P` / `Shift+P`；见 view/placeBallView.ts） */
@@ -246,8 +255,16 @@ let pauseBox: PauseBoxHandle | null = null;
         host: {
           fpc,
           cueBall: () => match.cueBallState(),
-          isMyTurn: () => match.isMyTurn,
+          /*
+     * 只有**进了对局**才允许瞄准/出杆。
+     *
+     * 🔴 主人实测：菜单还开着（入场停留）时按 `W` 能俯身、按空格能击球。
+     *    原版菜单期间整层游戏输入都是关的 ⇒ 这里用 `inGame()` 一起门控。
+     */
+    isMyTurn: () => inGame() && match.isMyTurn,
           submitShot: () => {
+            // 菜单/暂停/ABOUT 期间不接出杆，也不弹提示（否则会刷出"球还在滚"这类误导文案）
+            if (!inGame()) return { accepted: false } as const;
             const res = view.submitShot();
             view.setMessage(
               res.accepted ? null : (res.reason ?? '出杆被拒绝'),
@@ -317,8 +334,11 @@ let pauseBox: PauseBoxHandle | null = null;
            * `holdAimAt()` 冻住的**出杆瞬间**母球位置，于是「瞄的是母球运动的起点」。
            * 原版在 SIMULATING 期间根本不接受输入（回合状态机），这里照此把门关上。
            */
-          canAim: () => view.canStartAiming(),
-          onAimBlocked: () => view.setMessage('球还在滚，等停了再瞄准', 'info'),
+          canAim: () => inGame() && view.canStartAiming(),
+          // 菜单/暂停期间不提示（那时"不能瞄准"是正常的，不是球在滚）
+      onAimBlocked: () => {
+        if (inGame()) view.setMessage('球还在滚，等停了再瞄准', 'info');
+      },
         },
       });
       canvas.focus?.();

@@ -66,7 +66,7 @@ import {
 } from './fpc.js';
 import { latchSpin, type HudState, type LatchedSpin } from './hud.js';
 import { createPowerBar, type PowerBarHandle } from './powerBar.js';
-import { createIntroFly, type IntroFlyHandle, type IntroFlyPose } from './introFly.js';
+import { createIntroFly, introDuration, type IntroFlyHandle, type IntroFlyPose } from './introFly.js';
 import { shouldSendAimState, type AimSnapshot } from '../net/aimThrottle.js';
 import {
   shouldShowRemoteAim,
@@ -1070,10 +1070,25 @@ export class GView {
       const s = this.playSettle;
       s.t = Math.min(s.dur, s.t + dt);
       const k = s.dur > 0 ? s.t / s.dur : 1;
-      const e = k * k * (3 - 2 * k);
+      // 原版 `Power1.easeInOut`
+      const e = k < 0.5 ? 2 * k * k : 4 * k - 2 * k * k - 1;
       const lerp = (a: number, b: number): number => a + (b - a) * e;
-      const eye = { x: lerp(s.fromEye.x, s.toEye.x), y: lerp(s.fromEye.y, s.toEye.y), z: lerp(s.fromEye.z, s.toEye.z) };
-      const look = { x: lerp(s.fromLook.x, s.toLook.x), y: lerp(s.fromLook.y, s.toLook.y), z: lerp(s.fromLook.z, s.toLook.z) };
+      // 角度走最短弧
+      let dAngle = s.toAngle - s.fromAngle;
+      if (dAngle > Math.PI) dAngle -= 2 * Math.PI;
+      if (dAngle < -Math.PI) dAngle += 2 * Math.PI;
+      const radius = lerp(s.fromRadius, s.toRadius);
+      const angle = s.fromAngle + dAngle * e;
+      const eye = {
+        x: s.cx + Math.sin(angle) * radius,
+        y: lerp(s.fromY, s.toY),
+        z: s.cz + Math.cos(angle) * radius,
+      };
+      const look = {
+        x: lerp(s.fromLook.x, s.toLook.x),
+        y: lerp(s.fromLook.y, s.toLook.y),
+        z: lerp(s.fromLook.z, s.toLook.z),
+      };
       this.writeCameraPose(eye, look);
       if (s.t >= s.dur) {
         this.playSettle = null;
@@ -1645,13 +1660,24 @@ esetStroke() 才拉回静止位。
   /** 入场停留时的相机位姿（点模式后从这里补间到开球机位） */
   private entryPose: IntroFlyPose | null = null;
 
-  /** 点模式后的"入场位 → 开球位"补间 */
+  /**
+   * 点模式后的"入场位 → 开球位"补间。
+   *
+   * ⚠️ 用**和入场同一套极坐标语言**（绕台中心的 radius/angle + `Power1.easeInOut`），
+   * 而不是直线插值：原版从菜单进对局也有一次相机运动，观感和入场是一致的。
+   */
   private playSettle: {
     t: number;
     dur: number;
-    fromEye: { x: number; y: number; z: number };
+    cx: number;
+    cz: number;
+    fromRadius: number;
+    fromAngle: number;
+    fromY: number;
+    toRadius: number;
+    toAngle: number;
+    toY: number;
     fromLook: { x: number; y: number; z: number };
-    toEye: { x: number; y: number; z: number };
     toLook: { x: number; y: number; z: number };
   } | null = null;
 
@@ -2278,7 +2304,7 @@ esetStroke() 才拉回静止位。
    *
    * 终点取**当前 FPC 位姿**（站立眼高 + 看向母球），插值结束后交给 `applyFpcPose()`。
    */
-  beginPlayTransition(duration = 0.7): void {
+  beginPlayTransition(duration = 0): void {
     const from = this.entryPose;
     if (!from || !this.fpc) {
       /*
@@ -2290,12 +2316,30 @@ esetStroke() 才拉回静止位。
       return;
     }
     const to = this.fpc.pose;
+    // 绕台中心的极坐标（和入场同一套参数）
+    const cx = PLAY_AREA.position.x;
+    const cz = PLAY_AREA.position.z;
+    const fromRadius = Math.hypot(from.x - cx, from.z - cz);
+    const fromAngle = Math.atan2(from.x - cx, from.z - cz);
+    const toRadius = Math.hypot(to.eye.x - cx, to.eye.z - cz);
+    const toAngle = Math.atan2(to.eye.x - cx, to.eye.z - cz);
+    /*
+     * 时长：沿用入场的原版公式（角度差 + 距离差），但给一个 1.2 s 的下限，
+     * 否则菜单里点到开球位的角度差很小、几乎看不出运动。
+     */
+    const auto = Math.max(1.2, introDuration(fromRadius, fromAngle) + 0.4);
     this.playSettle = {
       t: 0,
-      dur: Math.max(0.05, duration),
-      fromEye: { x: from.x, y: from.y, z: from.z },
+      dur: duration > 0 ? duration : auto,
+      cx,
+      cz,
+      fromRadius,
+      fromAngle,
+      fromY: from.y,
+      toRadius,
+      toAngle,
+      toY: to.eye.y,
       fromLook: { x: from.lookAtX, y: from.lookAtY, z: from.lookAtZ },
-      toEye: { x: to.eye.x, y: to.eye.y, z: to.eye.z },
       toLook: { x: to.lookAt.x, y: to.lookAt.y, z: to.lookAt.z },
     };
   }
