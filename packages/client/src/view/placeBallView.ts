@@ -137,6 +137,13 @@ export interface PlaceBallViewOptions {
   /** 当前是否 FPC 相机（观察相机下不做自动转头） */
   readonly isFpcCamera?: () => boolean;
   /**
+   * 现在是否允许摆位交互（默认：永远允许）。
+   *
+   * 菜单 / 暂停盒子 / ABOUT 期间传 `false`：即便内部还停在摆位态，
+   * 鼠标也不再画落点预览、点击也不会真的把母球放下。
+   */
+  readonly enabled?: () => boolean;
+  /**
    * 联机摆放通道（T7，可选）。
    *
    * 给了它 = 「本地不是权威，放下只发意图」；不给则看全局通道
@@ -233,7 +240,11 @@ class PlaceBallView implements PlaceBallHandle {
   /** 进入摆位时的原 FPC 状态（退出时不要擅自改变玩家的姿态） */
   private disposed = false;
 
+  /** 宿主给的"是否允许摆位"判定（见 `PlaceBallViewOptions.enabled`） */
+  private readonly optionsEnabled: (() => boolean) | undefined;
+
   constructor(options: PlaceBallViewOptions) {
+    this.optionsEnabled = options.enabled;
     this.scene = options.scene;
     this.canvas = options.canvas;
     this.match = options.match;
@@ -272,6 +283,11 @@ class PlaceBallView implements PlaceBallHandle {
 
   get active(): boolean {
     return this._mode !== PlaceBallMode.NONE;
+  }
+
+  /** 宿主是否允许摆位交互（菜单/暂停期间为 false，见 `PlaceBallViewOptions.enabled`） */
+  private enabled(): boolean {
+    return this.optionsEnabled?.() ?? true;
   }
 
   get mode(): PlaceBallModeValue {
@@ -429,12 +445,14 @@ class PlaceBallView implements PlaceBallHandle {
   // ------------------------------------------------------------ 指针事件
 
   private readonly onPointerMove = (ev: PointerEvent): void => {
+    if (!this.enabled()) return;
     if (!this.active) return;
     this.hover = this.screenOf(ev);
     this.refresh();
   };
 
   private readonly onPointerDown = (ev: PointerEvent): void => {
+    if (!this.enabled()) return;
     if (!this.active) return;
     if (ev.button !== 0) return;
     // 点击位置就是落点来源（原版要求先 move 一次；本实现更直接，见文件头）

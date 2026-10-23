@@ -232,6 +232,12 @@ const inGame = (): boolean =>
         fpc,
         onMessage: (text, kind) => view.setMessage(text, kind),
         isFpcCamera: () => view.cameraMode === 'fpc',
+        /*
+         * 菜单 / 暂停盒子 / ABOUT 期间不许摆位交互：
+         * 即使内部还停在摆位态，鼠标也不再画落点、点击也不会真的放下母球
+         * （主人实测：退出对局后鼠标仍能预览、甚至真的把母球放下）。
+         */
+        enabled: () => inGame(),
       });
       // 让 HUD/探针能看到「是否在摆位态」（GView 自己不持有摆位层）
       const placeHandle = placeBall;
@@ -545,6 +551,7 @@ const inGame = (): boolean =>
         pauseBox?.close();
         gameStarted = false;
         view.setGameInputEnabled(false);
+        placeBall?.cancel();
         /*
          * 原版退出对局后**视角会自己退回菜单机位**；这里让相机从当前机位
          * 沿同一套极坐标补间飞回去（1.4 s），期间菜单同时淡入。
@@ -564,6 +571,12 @@ const inGame = (): boolean =>
       gameStarted = false;
       // 暂停期间不接对局输入（也不再显示手中球标记/摆位预览）
       view.setGameInputEnabled(false);
+      /*
+       * 🔴 光关 `gview` 的手中球提示不够：`placeBallView` 自己收 pointermove/pointerdown，
+       *    只要它还 active，鼠标就仍显示落点预览、点一下还真的会把母球放下。
+       *    所以离开对局时必须显式 `cancel()` 退出摆位态。
+       */
+      placeBall?.cancel();
       pauseBox?.open();
     };
     hud.setPauseHandler(openPause);
