@@ -494,10 +494,11 @@ const inGame = (): boolean =>
             ? { title: 'PRACTICE', body: 'FREE PRACTICE · PRESS H FOR STATE, O FOR SETTINGS.', kind: 'success' }
             : null;
         gameStarted = true;
+        view.setGameInputEnabled(true);
         homeMenu?.hide();
         /*
          * 原版：点了模式之后，相机才从**入场停留位**运动到开球位
-         * （见 `gview.beginPlayTransition()`，0.7 s 的 smoothstep）。
+         * （见 `gview.beginPlayTransition()`，同一套极坐标 + easeInOut）。
          */
         view.beginPlayTransition();
       },
@@ -518,6 +519,7 @@ const inGame = (): boolean =>
       pauseBox?.close();
       menuTip = null;
       gameStarted = true;
+      view.setGameInputEnabled(true);
       homeMenu?.hide();
     };
 
@@ -542,6 +544,12 @@ const inGame = (): boolean =>
          */
         pauseBox?.close();
         gameStarted = false;
+        view.setGameInputEnabled(false);
+        /*
+         * 原版退出对局后**视角会自己退回菜单机位**；这里让相机从当前机位
+         * 沿同一套极坐标补间飞回去（1.4 s），期间菜单同时淡入。
+         */
+        view.returnToEntry();
         menuTip =
           action === 'restart'
             ? { title: 'RESTART', body: 'PICK A MODE TO START A NEW MATCH.', kind: 'warn' }
@@ -554,6 +562,8 @@ const inGame = (): boolean =>
     const openPause = (): void => {
       if (!gameStarted) return;
       gameStarted = false;
+      // 暂停期间不接对局输入（也不再显示手中球标记/摆位预览）
+      view.setGameInputEnabled(false);
       pauseBox?.open();
     };
     hud.setPauseHandler(openPause);
@@ -570,6 +580,7 @@ const inGame = (): boolean =>
         pauseBox.close();
         menuTip = null;
         gameStarted = true;
+        view.setGameInputEnabled(true);
         homeMenu?.hide();
         return;
       }

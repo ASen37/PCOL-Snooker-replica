@@ -310,6 +310,14 @@ export class GView {
    * 摆好一次后 `LocalMatch` 会把等级降成 `1`（可再摆），那时不再自动进 —— 与原版一致。
    */
   private syncInHandPrompt(): void {
+    /*
+     * 菜单/暂停期间不提示手中球（否则还没进对局台面上就冒出摆位标记与提示）。
+     * 这里直接返回并把"已提示等级"归零，进对局后能正常再触发一次。
+     */
+    if (!this.gameInputEnabled) {
+      this.promptedInHandLevel = 0;
+      return;
+    }
     const match = this.match;
     const level = match?.inHandLevel ?? 0;
     if (level === this.promptedInHandLevel) return;
@@ -996,7 +1004,10 @@ export class GView {
     if (this.respotIcons) {
       const m = this.match;
       const placing = this.placingSource?.() === true;
-      const cue = placing && m && m.inHandLevel > 0 && m.isMyTurn ? m.cueBallState() : null;
+      const cue =
+      this.gameInputEnabled && placing && m && m.inHandLevel > 0 && m.isMyTurn
+        ? m.cueBallState()
+        : null;
       if (cue) this.respotIcons.showMarker(cue.x, cue.z);
       else this.respotIcons.hideMarker();
       this.respotIcons.update(dt);
@@ -1062,6 +1073,45 @@ export class GView {
        * 之前提前 return ⇒ 入场期间 HUD 完全没被更新 ⇒ 它停在"可见"的初始态
        * （主人看到的"开场就有 HUD、菜单出来后 HUD 才消失"）。
        */
+    } else if (this.entryReturn) {
+      /*
+       * 退出对局：相机从当前机位**运动回菜单机位**（原版 QUIT 后视角会退回）。
+       * 与入场同一套极坐标 + easeInOut；到位后冻结（`entryHold`），等玩家再选模式。
+       */
+      const r = this.entryReturn;
+      r.t = Math.min(r.dur, r.t + dt);
+      const k = r.dur > 0 ? r.t / r.dur : 1;
+      const e = k < 0.5 ? 2 * k * k : 4 * k - 2 * k * k - 1;
+      const lerp = (a: number, b: number): number => a + (b - a) * e;
+      let dAngle = r.toAngle - r.fromAngle;
+      if (dAngle > Math.PI) dAngle -= 2 * Math.PI;
+      if (dAngle < -Math.PI) dAngle += 2 * Math.PI;
+      const radius = lerp(r.fromRadius, r.toRadius);
+      const angle = r.fromAngle + dAngle * e;
+      this.writeCameraPose(
+        {
+          x: r.cx + Math.sin(angle) * radius,
+          y: lerp(r.fromY, r.toY),
+          z: r.cz + Math.cos(angle) * radius,
+        },
+        {
+          x: lerp(r.fromLook.x, r.toLook.x),
+          y: lerp(r.fromLook.y, r.toLook.y),
+          z: lerp(r.fromLook.z, r.toLook.z),
+        },
+      );
+      if (r.t >= r.dur) {
+        this.entryReturn = null;
+        this.entryHold = true;
+        this.entryPose = {
+          x: r.cx + Math.sin(r.toAngle) * r.toRadius,
+          y: r.toY,
+          z: r.cz + Math.cos(r.toAngle) * r.toRadius,
+          lookAtX: r.toLook.x,
+          lookAtY: r.toLook.y,
+          lookAtZ: r.toLook.z,
+        };
+      }
     } else if (this.playSettle) {
       /*
        * 点了模式：从**入场停留位**平滑运动到开球机位（原版点 START 后才动）。
@@ -1659,6 +1709,30 @@ esetStroke() 才拉回静止位。
 
   /** 入场停留时的相机位姿（点模式后从这里补间到开球机位） */
   private entryPose: IntroFlyPose | null = null;
+
+  /**
+   * 对局输入是否启用（菜单 / 暂停 / ABOUT 期间为 false）。
+   *
+   * 🔴 主人实测：入场飞完后还停在主菜单，但台面上已经出现"手中球"标记与摆位提示。
+   *    根因是手中球提示只看「轮到我 + inHandLevel」，不看「是否已进对局」。
+   */
+  private gameInputEnabled = false;
+
+  /** 退出对局时把相机送回菜单机位的补间（原版 QUIT 会让视角退回） */
+  private entryReturn: {
+    t: number;
+    dur: number;
+    cx: number;
+    cz: number;
+    fromRadius: number;
+    fromAngle: number;
+    fromY: number;
+    toRadius: number;
+    toAngle: number;
+    toY: number;
+    fromLook: { x: number; y: number; z: number };
+    toLook: { x: number; y: number; z: number };
+  } | null = null;
 
   /**
    * 点模式后的"入场位 → 开球位"补间。
@@ -2268,6 +2342,71 @@ esetStroke() 才拉回静止位。
         x: m.position.x,
         z: m.position.z,
       }));
+  }
+
+  /**
+   * 开关**对局输入**（菜单 / 暂停 / ABOUT 期间关掉）。
+   *
+   * 关掉时：手中球提示不再触发、台面上的手中球标记与摆位预览都不显示。
+   * 原版这些界面打开时整层游戏输入也是关的。
+   */
+  setGameInputEnabled(enabled: boolean): void {
+    if (this.gameInputEnabled === enabled) return;
+    this.gameInputEnabled = enabled;
+    if (!enabled) {
+      this.respotIcons?.hideMarker();
+      this.aimOverlay?.setVisible(false);
+    }
+  }
+
+  /** 探针：对局输入是否启用 */
+  get inputEnabled(): boolean {
+    return this.gameInputEnabled;
+  }
+
+  /**
+   * 退出对局：相机从当前机位运动回**菜单机位**（半径 3.1 m / −70° / 看向台心）。
+   *
+   * 原版 QUIT 后视角会自己退回菜单，这里用与入场相同的极坐标 + `Power1.easeInOut`。
+   */
+  returnToEntry(duration = 1.4): void {
+    const cam = this.fpcCamera;
+    const from = this.entryPose;
+    if (!cam) return;
+    const cx = PLAY_AREA.position.x;
+    const cz = PLAY_AREA.position.z;
+    // 起点取**当前相机**（可能已经俯身/移动），终点是固定的菜单机位
+    const current: IntroFlyPose = {
+      x: cam.position.x,
+      y: cam.position.y,
+      z: cam.position.z,
+      lookAtX: from ? from.lookAtX : cx,
+      lookAtY: from ? from.lookAtY : PLAY_AREA.position.y,
+      lookAtZ: from ? from.lookAtZ : cz,
+    };
+    const fromRadius = Math.hypot(current.x - cx, current.z - cz);
+    const fromAngle = Math.atan2(current.x - cx, current.z - cz);
+    const toRadius = 3.1;
+    const toAngle = (-70 / 180) * Math.PI;
+    this.entryReturn = {
+      t: 0,
+      dur: Math.max(0.2, duration),
+      cx,
+      cz,
+      fromRadius,
+      fromAngle,
+      fromY: current.y,
+      toRadius,
+      toAngle,
+      toY: this.fpc?.pose.eye.y ?? 1.62,
+      fromLook: { x: current.lookAtX, y: current.lookAtY, z: current.lookAtZ },
+      toLook: { x: cx, y: PLAY_AREA.position.y + 0.02, z: cz },
+    };
+  }
+
+  /** 探针：是否正在"退回菜单机位" */
+  get returningToMenu(): boolean {
+    return this.entryReturn !== null;
   }
 
   /**
