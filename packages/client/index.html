@@ -96,8 +96,12 @@
       }
 
       /* 原版 `.img-loading-icon{width:64px;height:64px}` */
+      /*
+       * 旋转图标默认**隐藏**（主人 2026-10：「先隐藏，我看看效果，或者预留一个开关」）。
+       * 开关：URL 加 `?spinner=1` 就显示（见 <body> 前的内联脚本）。
+       */
       .img-loading-icon {
-        display: block;
+        display: none;
         width: 64px;
         height: 64px;
         position: relative;
@@ -110,6 +114,11 @@
       /* 原版 `.endless-r{animation:rotating .4s linear infinite}` */
       .endless-r {
         animation: rotating 0.4s linear infinite;
+      }
+
+      /* `?spinner=1` ⇒ <html class="show-boot-spinner"> ⇒ 显示图标 */
+      html.show-boot-spinner .img-loading-icon {
+        display: block;
       }
 
       @keyframes rotating {
@@ -143,6 +152,12 @@
     </style>
   </head>
   <body>
+    <script>
+      // 加载页旋转图标的开关：`?spinner=1` 显示，缺省隐藏
+      if (/[?&]spinner=1(?:&|$)/.test(location.search)) {
+        document.documentElement.classList.add('show-boot-spinner');
+      }
+    </script>
     <div id="app">
       <canvas id="render-canvas"></canvas>
 
