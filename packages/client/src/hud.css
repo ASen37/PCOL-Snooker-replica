@@ -154,7 +154,8 @@
   position: absolute;
   top: 0;
   margin: 0;
-  font-size: 30px;
+  /* 玩家名放大（30 → 40 px） */
+  font-size: 40px;
   line-height: 46px;
   font-weight: 700;
   letter-spacing: 0.06em;
@@ -207,28 +208,31 @@
 .score-container .brk-label,
 .score-container .brk {
   position: absolute;
-  top: 14px;
-  font-size: 15px;
-  line-height: 20px;
+  top: 12px;
+  /* BRK 放大并加粗（15 → 20 px、700） */
+  font-size: 20px;
+  line-height: 22px;
+  font-weight: 700;
   color: var(--pcol-dim);
   text-transform: uppercase;
 }
 
+/* 字号放大后 BRK 变宽，标签与数值要拉开（原来 223 / 251 会挤在一起） */
 .score-container .left .brk-label {
-  left: 223px;
+  left: 212px;
 }
 
 .score-container .left .brk {
-  left: 251px;
+  left: 262px;
   color: var(--pcol-fg);
 }
 
 .score-container .right .brk-label {
-  right: 223px;
+  right: 212px;
 }
 
 .score-container .right .brk {
-  right: 251px;
+  right: 262px;
   color: var(--pcol-fg);
 }
 
@@ -239,7 +243,8 @@
   width: 68px;
   height: 46px;
   line-height: 46px;
-  font-size: 38px;
+  /* 总分数字也放大一档（38 → 42 px） */
+  font-size: 42px;
   font-weight: 700;
   text-align: center;
   background-color: rgba(255, 174, 47, 0.9);
@@ -261,7 +266,8 @@
   padding: 2px 8px;
   border: 1px solid var(--pcol-accent);
   color: var(--pcol-accent);
-  font-size: 13px;
+  font-size: 15px;
+  font-weight: 700;
   letter-spacing: 0.1em;
 }
 
@@ -634,10 +640,11 @@
  */
 .pcol-hud .pause-button {
   position: absolute;
-  top: 64px;
-  right: 24px;
-  width: 40px;
-  height: 40px;
+  top: 62px;
+  right: 18px;
+  /* 比原来（40×40）放大一档，图标同步放大 */
+  width: 56px;
+  height: 56px;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -659,7 +666,7 @@
   background-repeat: no-repeat;
   background-size: 114px 114px;
   background-position: -83px -41px;
-  transform: scale(0.62);
+  transform: scale(0.95);
   filter: drop-shadow(0 0 2px rgba(0, 0, 0, 0.85));
 }
 
