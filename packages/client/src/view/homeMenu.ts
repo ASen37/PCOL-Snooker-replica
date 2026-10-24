@@ -29,10 +29,10 @@ export type HomeMenuItemId = 'single' | 'online' | 'practice' | 'about' | 'setti
 
 export const HOME_MENU_ITEMS: readonly { id: HomeMenuItemId; label: string }[] = [
   { id: 'single', label: 'SINGLE PLAY' },
-  { id: 'online', label: 'ONLINE' },
   { id: 'practice', label: 'PRACTICE' },
-  { id: 'about', label: 'ABOUT' },
+  { id: 'online', label: 'ONLINE' },
   { id: 'settings', label: 'SETTINGS' },
+  { id: 'about', label: 'ABOUT' },
 ];
 
 const STYLE_ID = `${HOME_MENU_ID}-style`;
@@ -95,13 +95,6 @@ const STYLE_TEXT = `
   -webkit-text-stroke-color: #000;
   outline: none;
 }
-#${HOME_MENU_ID} .item .tag {
-  margin-left: 0.6em;
-  font-size: 0.45em;
-  letter-spacing: 0.12em;
-  color: #8a8a8a;
-}
-#${HOME_MENU_ID} .item:hover .tag { color: rgba(0, 0, 0, 0.6); }
 `;
 
 export interface HomeMenuOptions {
@@ -142,16 +135,9 @@ export function createHomeMenu(options: HomeMenuOptions): HomeMenuHandle {
     btn.type = 'button';
     btn.className = 'item';
     btn.dataset.item = item.id;
-    // 「本工程新增/差异」的项用小字标注，避免让人以为是原版条目
     const text = document.createElement('span');
     text.textContent = item.label;
     btn.appendChild(text);
-    if (item.id === 'online') {
-      const tag = document.createElement('span');
-      tag.className = 'tag';
-      tag.textContent = '(LAN)';
-      btn.appendChild(tag);
-    }
     btn.addEventListener('click', (ev) => {
       ev.stopPropagation();
       onSelect(item.id);
