@@ -309,8 +309,12 @@ function shortcutItem(spec: ShortcutSpec): HTMLElement {
     const kb = el('span', spec.plus ? 'kb assi-key' : 'kb', spec.key);
     item.appendChild(kb);
   }
-  if (spec.plus) item.appendChild(el('span', 'plus-icon', '+'));
-  if (spec.mouse) item.appendChild(el('span', 'mouse-icon', spec.mouse));
+  // `+` 与鼠标图标都用原版那张精灵图（`ui-sprite.png`）的切片
+  if (spec.plus) item.appendChild(el('span', 'plus-icon sprite-icon'));
+  if (spec.mouse) {
+    item.appendChild(el('span', 'mouse-icon sprite-icon'));
+    item.appendChild(document.createTextNode(spec.mouse));
+  }
   item.appendChild(document.createTextNode(spec.label));
   // 原版 `.ps`：键位后面的小字说明（`.75em / #4e4e4e`）
   if (spec.hint) item.appendChild(el('span', 'ps', spec.hint));

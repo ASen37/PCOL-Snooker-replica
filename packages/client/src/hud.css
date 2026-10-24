@@ -632,10 +632,14 @@
 /* ---------------------------------------------------------------- 暂停按钮 */
 
 /* 原版 `.sprite-button-std` 40x40 + `.pause-icon` 27x31（图集 `ui-sprite.png`，114x114 布局） */
+/*
+ * 暂停按钮放在**右上角 P2 记分牌的下方**（主人要求）：
+ * 记分牌 top:10 + 高 46 ⇒ 底边 56，这里从 64 起、右缘与记分牌对齐。
+ */
 .pcol-hud .pause-button {
   position: absolute;
-  top: 8px;
-  right: 8px;
+  top: 64px;
+  right: 24px;
   width: 40px;
   height: 40px;
   display: flex;
@@ -662,4 +666,36 @@
 
 .pcol-hud .pause-button:hover .pause-icon {
   filter: drop-shadow(0 0 3px rgba(255, 174, 47, 0.9));
+}
+
+/* ---------------------------------------------------------------- 键帽精灵 */
+
+/*
+ * 原版 `.sprite{background-image:url(ui-sprite.png);background-size:114px 114px}`，
+ * 各图标就是这张图上的切片（坐标见 `reverse/page/index.css`）。用到三片：
+ *   `.m-d-i` 鼠标拖动 36x45 @ -4px -4px
+ *   `.m-w-i` 滚轮     17x26 @ -92px -4px
+ *   `.plus-icon` 加号 10x10 @ -4px -93px
+ */
+.pcol-hud .sprite-icon {
+  display: inline-block;
+  background-image: url('/page/ui-sprite.png');
+  background-repeat: no-repeat;
+  background-size: 114px 114px;
+  flex: 0 0 auto;
+}
+
+.pcol-hud .mouse-icon.sprite-icon {
+  width: 22px;
+  height: 28px;
+  background-position: -2px -2px;
+  background-size: 70px 70px;
+  margin: 0 4px 0 2px;
+}
+
+.pcol-hud .plus-icon.sprite-icon {
+  width: 10px;
+  height: 10px;
+  background-position: -4px -93px;
+  margin: 0 4px;
 }
