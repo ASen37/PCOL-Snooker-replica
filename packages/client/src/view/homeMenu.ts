@@ -58,7 +58,10 @@ const STYLE_TEXT = `
    * font-size:1.8rem} = 72 px 高；这里放大到 **96 px 高 / 2.6rem 字号 / 最小 380 px 宽**，
    * 配合 Saira ExtraCondensed ExCond（Bold）与轻微描边，得到原版那种厚重的黑条观感。
    */
-  padding: 12px 56px 12px 56px;
+  /* 文字**右对齐**（贴着条子的右缘），左侧只留一点安全边距 */
+  padding: 12px 36px 12px 16px;
+  justify-content: flex-end;
+  text-align: right;
   height: 72px;
   line-height: 72px;
   background: rgba(15, 13, 5, 0.9);
@@ -80,11 +83,11 @@ const STYLE_TEXT = `
  * 阶梯状（原版的观感）：**第 1 项最长，往下逐级缩短**。
  * 每级收 30 px，文字始终左对齐，所以右边形成一条斜边。
  */
-#${HOME_MENU_ID} .item:nth-child(1) { width: 430px; }
-#${HOME_MENU_ID} .item:nth-child(2) { width: 400px; }
-#${HOME_MENU_ID} .item:nth-child(3) { width: 370px; }
-#${HOME_MENU_ID} .item:nth-child(4) { width: 340px; }
-#${HOME_MENU_ID} .item:nth-child(5) { width: 310px; }
+#${HOME_MENU_ID} .item:nth-child(1) { width: 258px; }
+#${HOME_MENU_ID} .item:nth-child(2) { width: 240px; }
+#${HOME_MENU_ID} .item:nth-child(3) { width: 222px; }
+#${HOME_MENU_ID} .item:nth-child(4) { width: 204px; }
+#${HOME_MENU_ID} .item:nth-child(5) { width: 186px; }
 #${HOME_MENU_ID} .item:hover,
 #${HOME_MENU_ID} .item:focus-visible {
   background: rgba(255, 174, 47, 0.92);
