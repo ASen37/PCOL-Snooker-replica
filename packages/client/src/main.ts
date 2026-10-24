@@ -144,6 +144,9 @@ async function main(): Promise<void> {
 let gameStarted = false;
 /** 主菜单句柄（装配在设置面板之后） */
 let homeMenu: HomeMenuHandle | null = null;
+/** QUIT 之后标记「下次开局要复位」（首次开局本身是新的，不需要） */
+let pendingReset = false;
+
 /** 菜单/提示注入的临时消息（覆盖 HUD 的常规消息） */
 let menuTip: { title: string; body: string; kind: 'success' | 'info' | 'warn' } | null = null;
 /** ABOUT 盒子（装配在菜单之后） */
@@ -521,6 +524,14 @@ const inGame = (): boolean =>
         view.setGameInputEnabled(true);
         homeMenu?.hide();
         /*
+         * QUIT 之后重新开局 = **复位球**（QUIT 时球是保持原样的，只有这里才摆回去）。
+         * 首次从菜单开局不用复位（构造时就是新的一局）。
+         */
+        if (pendingReset) {
+          view.restartMatch();
+          pendingReset = false;
+        }
+        /*
          * 原版：点了模式之后，相机才从**入场停留位**运动到开球位
          * （见 `gview.beginPlayTransition()`，同一套极坐标 + easeInOut）。
          */
@@ -536,8 +547,8 @@ const inGame = (): boolean =>
      */
     /*
      * 暂停盒子（原版 `.game-box.stack-box.pause-box`）：
-     * RESUME 继续 / RESTART 回主菜单重开（本工程没有真暂停与重开 API，见模块注释）
-     * / CONTROLS GUIDE 打开帮助 / QUIT 回主菜单。
+     * RESUME 继续 / RESTART **原地重开一局**（球复位、换人开球，留在对局）
+     * / CONTROLS GUIDE 打开帮助 / QUIT 回主菜单（球保持不动，下次开局才复位）。
      */
     const resumeGame = (): void => {
       pauseBox?.close();
@@ -561,25 +572,49 @@ const inGame = (): boolean =>
           return;
         }
         /*
-         * restart / quit：都回主菜单（RESTART 走"回主菜单再开一局"的实现）。
+         * RESTART 与 QUIT 是**两件不同的事**（主人 2026-10 明确）：
          *
-         * ⚠️ 这里**不能**调 `backToMenu()`：它开头有 `if (!gameStarted) return;` 的守卫，
-         * 而打开暂停盒子时已经把 `gameStarted` 置成 false 了 ⇒ 点了 QUIT 什么都不会发生。
+         * | 动作 | 球 | 相机 | 界面 |
+         * |---|---|---|---|
+         * | RESTART | **全部复位**、换人开球 | 留在对局机位 | 留在对局，收起暂停盒子 |
+         * | QUIT | **保持不动** | 退回菜单机位 | 回主菜单（下次开局才复位） |
          */
+        if (action === 'restart') {
+          pauseBox?.close();
+          menuTip = null;
+          gameStarted = true;
+          view.setGameInputEnabled(true);
+          homeMenu?.hide();
+          view.restartMatch();
+          return;
+        }
+
+        // QUIT：先起身（若还在俯身），再退相机 + 回菜单
         pauseBox?.close();
-        gameStarted = false;
-        view.setGameInputEnabled(false);
+        menuTip = null;
         placeBall?.cancel();
-        /*
-         * 原版退出对局后**视角会自己退回菜单机位**；这里让相机从当前机位
-         * 沿同一套极坐标补间飞回去（1.4 s），期间菜单同时淡入。
-         */
-        view.returnToEntry();
-        menuTip =
-          action === 'restart'
-            ? { title: 'RESTART', body: 'PICK A MODE TO START A NEW MATCH.', kind: 'warn' }
-            : null;
-        homeMenu?.show();
+
+        const finishQuit = (): void => {
+          gameStarted = false;
+          pendingReset = true;
+          view.setGameInputEnabled(false);
+          // 原版退出对局后**视角会自己退回菜单机位**
+          view.returnToEntry();
+          homeMenu?.show();
+        };
+        const aimNow = fpc;
+        if (aimNow && aimNow.aimTransition > 0.01) {
+          // 瞄准态：先站起来（原版即使 QUIT 也会把俯身补间走完）
+          aimNow.standUp();
+          const startedAt = performance.now();
+          const step = (): void => {
+            if (aimNow.aimTransition <= 0.01 || performance.now() - startedAt > 800) finishQuit();
+            else requestAnimationFrame(step);
+          };
+          requestAnimationFrame(step);
+        } else {
+          finishQuit();
+        }
       },
     });
 

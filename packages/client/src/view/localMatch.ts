@@ -308,7 +308,15 @@ export type InHandLevelValue = (typeof InHandLevel)[keyof typeof InHandLevel];
  */
 export class LocalMatch {
   /** 物理世界（**唯一权威**） */
-  readonly world: World;
+  /** 物理世界（`restart()` 会整体重建 ⇒ 不能是 `readonly`） */
+  world: World;
+
+  /** 构造时用的碰撞网格与球组（`restart()` 重建世界要用） */
+  private readonly _meshJson: CollisionMeshJson;
+  private readonly _ballSet: LocalMatchOptions['ballSet'];
+
+  /** 开球方座位（每次 `restart()` 换边：0 → 1 → 0 …） */
+  private _breakSeat = 0;
 
   /**
    * 库边几何（建一次复用；`buildStrokeVars` 的打点限制输入）。
@@ -364,6 +372,8 @@ export class LocalMatch {
   private _autoStandPending = false;
 
   constructor(options: LocalMatchOptions) {
+    this._meshJson = options.mesh;
+    this._ballSet = options.ballSet;
     this.world = createWorld({
       mesh: options.mesh,
       ...(options.ballSet ? { ballSet: options.ballSet } : {}),
@@ -1134,6 +1144,33 @@ export class LocalMatch {
     }
     this.settleAfterBookkeeping();
     return true;
+  }
+
+  /**
+   * **重开一局**（原版暂停盒子里的 RESTART）：所有球复位、开球方换人。
+   *
+   * ⚠️ 与「退出对局（QUIT）」不同：QUIT 只是回菜单、球位保持不动；
+   *    真正复位发生在这里 —— 以及下次从菜单开局时。
+   */
+  restart(): void {
+    this.world = createWorld({
+      mesh: this._meshJson,
+      ...(this._ballSet ? { ballSet: this._ballSet } : {}),
+    });
+    // 开球方换边：0 → 1 → 0 …
+    this._breakSeat = this._breakSeat === 0 ? 1 : 0;
+    this._frame = createFrameState({ firstPlayer: this._breakSeat });
+    // 斯诺克开球是从 D 区打的（与构造里的语义一致）
+    this._inHand = InHandLevel.D_AREA;
+    this._phase = MatchPhase.READY;
+    this._seq = 0;
+    this._pendingShot = null;
+    this._ballsBefore = [];
+    this._lastTrace = null;
+    this._recorder = null;
+    this._autoStandCountdown = -1;
+    this._autoStandPending = false;
+    this.syncBalls();
   }
 
   /** 最近一杆的关键帧（本机录制；还没打过杆时为 `null`）。回放功能用它。 */

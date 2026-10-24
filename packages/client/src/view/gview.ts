@@ -1705,6 +1705,22 @@ esetStroke() 才拉回静止位。
     return this.replaySlomo;
   }
 
+  /**
+   * **重开一局**（暂停盒子的 RESTART）：所有球复位、开球方换人、留在对局里。
+   *
+   * ⚠️ 与 QUIT 的区别：QUIT 只回菜单、球位保持；复位发生在这里和下次开局。
+   */
+  restartMatch(): boolean {
+    const match = this.match;
+    if (!match) return false;
+    if (this.replayTrace) this.exitReplay();
+    // 瞄准态先起身（原版 RESTART 也会把俯身收掉）
+    this.fpc?.standUp();
+    match.restart();
+    this.setMessage('新的一局：所有球已复位，换人开球', 'info');
+    return true;
+  }
+
   /** 退出回放：把球位恢复成对局当前状态（原版切回 gaming 也会重新同步） */
   exitReplay(): void {
     this.replayTrace = null;
