@@ -61,14 +61,15 @@ const STYLE_TEXT = `
    * 配合 Saira ExtraCondensed ExCond（Bold）与轻微描边，得到原版那种厚重的黑条观感。
    */
   /* 文字**右对齐**（贴着条子的右缘），左侧只留一点安全边距 */
-  padding: 12px 36px 12px 16px;
+  padding: 6px 44px 6px 16px;
   justify-content: flex-end;
   text-align: right;
   height: 72px;
   line-height: 72px;
   background: rgba(15, 13, 5, 0.9);
   color: #d5d5d5;
-  font-size: 2.6rem;
+  /* 原版的字"快把选项卡顶满"：3.8rem（60.8 px）配 72 px 行高 */
+  font-size: 3.8rem;
   font-weight: 700;
   letter-spacing: 0.02em;
   /* 内置字体最粗只到 Bold，再用极细描边加厚，避免"发虚" */
@@ -107,11 +108,11 @@ const STYLE_TEXT = `
  * 阶梯状（原版的观感）：**第 1 项最长，往下逐级缩短**。
  * 每级收 30 px，文字始终左对齐，所以右边形成一条斜边。
  */
-#${HOME_MENU_ID} .item:nth-child(1) { width: 322px; }
-#${HOME_MENU_ID} .item:nth-child(2) { width: 296px; }
-#${HOME_MENU_ID} .item:nth-child(3) { width: 270px; }
-#${HOME_MENU_ID} .item:nth-child(4) { width: 244px; }
-#${HOME_MENU_ID} .item:nth-child(5) { width: 218px; }
+#${HOME_MENU_ID} .item:nth-child(1) { width: 366px; }
+#${HOME_MENU_ID} .item:nth-child(2) { width: 336px; }
+#${HOME_MENU_ID} .item:nth-child(3) { width: 306px; }
+#${HOME_MENU_ID} .item:nth-child(4) { width: 276px; }
+#${HOME_MENU_ID} .item:nth-child(5) { width: 246px; }
 #${HOME_MENU_ID} .item:hover,
 #${HOME_MENU_ID} .item:focus-visible {
   background: rgba(255, 174, 47, 0.92);

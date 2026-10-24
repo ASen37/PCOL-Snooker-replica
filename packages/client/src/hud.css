@@ -148,11 +148,7 @@
   right: 20px;
 }
 
-/* 当前击球方：上方橙色描边 */
-.score-container .left.active,
-.score-container .right.active {
-  box-shadow: inset 0 2px 0 var(--pcol-accent);
-}
+
 
 .score-container .head {
   position: absolute;
@@ -656,6 +652,9 @@
   display: block;
   width: 27px;
   height: 31px;
+  /* 原版这类控制按钮是半透明的（`.control-button-opa`），默认 0.6、悬停 1 */
+  opacity: 0.6;
+  transition: opacity 0.15s ease;
   background-image: url('/page/ui-sprite.png');
   background-repeat: no-repeat;
   background-size: 114px 114px;
@@ -665,6 +664,7 @@
 }
 
 .pcol-hud .pause-button:hover .pause-icon {
+  opacity: 1;
   filter: drop-shadow(0 0 3px rgba(255, 174, 47, 0.9));
 }
 
@@ -679,6 +679,7 @@
  */
 .pcol-hud .sprite-icon {
   display: inline-block;
+  opacity: 0.75;
   background-image: url('/page/ui-sprite.png');
   background-repeat: no-repeat;
   background-size: 114px 114px;
