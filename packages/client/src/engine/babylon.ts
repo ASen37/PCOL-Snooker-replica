@@ -140,12 +140,33 @@ export function createEngine(canvas: HTMLCanvasElement): BabylonNamespace.Engine
       `[pcol] 渲染 A/B：antialias=${antialias} preserveDrawingBuffer=${preserveDrawingBuffer}（URL 显式指定）`,
     );
   }
-  return new BABYLON.Engine(
+  const engine = new BABYLON.Engine(
     canvas,
     antialias,
     { limitDeviceRatio: 2, preserveDrawingBuffer },
     true,
   );
+
+  /*
+   * 关掉 Babylon **自带的加载动画**（那个旋转的方块 logo）。
+   *
+   * 我们自己的加载页是原版那张球桌特写 + 细圆环（`#boot-status`），
+   * 但资源加载过程中 Babylon 会自己 `displayLoadingUI()` 插一个 `#babylonjsLoadingDiv`
+   * （实测 ~1.9 s 时出现），它层级更高 ⇒ 屏幕上同时出现两个加载动画，
+   * 主人看到的就是「入场时那个魔方一样的方块」。
+   *
+   * 直接把它两个方法置空：本工程不需要 Babylon 的默认 loading UI。
+   */
+  engine.displayLoadingUI = (): void => {
+    /* 故意留空：加载页由 `#boot-status` 负责 */
+  };
+  engine.hideLoadingUI = (): void => {
+    document.getElementById('babylonjsLoadingDiv')?.remove();
+  };
+  // 万一它在引擎构造期间就已经插过（例如 UMD 初始化），这里顺手清一次
+  document.getElementById('babylonjsLoadingDiv')?.remove();
+
+  return engine;
 }
 
 /** 构造 `Vector3`（避免业务代码里到处 `new BABYLON.Vector3`） */
