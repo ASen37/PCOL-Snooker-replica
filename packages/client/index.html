@@ -76,7 +76,16 @@
         flex-direction: column;
         align-items: center;
         justify-content: center;
-        background-color: rgba(0, 0, 0, 0.7);
+        /*
+         * 背景 = 原版加载页那张球桌特写（`71d7e9a2….jpg`，1600×562），
+         * 按原版 `.intro-container` 的口径 `cover / 50% / no-repeat` 铺满；
+         * 用不透明底图，避免 3D 场景透出来（之前用了 0.7 黑底，会看到球桌）。
+         */
+        background-color: #0b0d10;
+        background-image: url('/page/71d7e9a206dbcc1777cadd7484cc700e.jpg');
+        background-size: cover;
+        background-position: 50%;
+        background-repeat: no-repeat;
         transition: opacity 0.35s ease;
         z-index: 3020;
       }
@@ -91,7 +100,11 @@
         display: block;
         width: 64px;
         height: 64px;
+        position: relative;
+        z-index: 1;
         user-select: none;
+        /* 原图是细灰圆环，在照片背景上加深一点描边以保证可见 */
+        filter: drop-shadow(0 0 3px rgba(0, 0, 0, 0.85));
       }
 
       /* 原版 `.endless-r{animation:rotating .4s linear infinite}` */
