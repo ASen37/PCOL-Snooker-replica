@@ -96,8 +96,13 @@ function showError(title: string, detail: string): void {
   bootStatus.classList.remove('hidden');
   bootStatus.classList.add('error');
   const titleEl = bootStatus.querySelector('.title');
-  if (titleEl) titleEl.textContent = title;
-  if (bootDetail) bootDetail.textContent = detail;
+  if (titleEl) {
+    titleEl.textContent = title;
+    if (bootDetail) bootDetail.textContent = detail;
+  } else if (bootDetail) {
+    // 加载页已换成原版"只有旋转图标"的形态（没有标题行）⇒ 标题并进正文
+    bootDetail.textContent = `${title}\n${detail}`;
+  }
   bootBar?.parentElement?.remove();
 }
 

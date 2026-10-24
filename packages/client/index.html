@@ -63,7 +63,12 @@
         pointer-events: none;
       }
 
-      /* 加载 / 出错浮层：把「黑屏」变成「有信息」 */
+      /*
+       * 加载浮层（原版 `#game-loading`，见 reverse/page/index.html）：
+       * 半透明黑底 + **居中的旋转图标**（`img-loading-icon` + `endless-r`），
+       * 图标就是原版那张 `19fde965…png`（已随 assets/page 入库），0.4 s 一圈。
+       * 出错时把 `#boot-detail` 的内容显示出来（原版没有这段，属本工程增强）。
+       */
       #boot-status {
         position: absolute;
         inset: 0;
@@ -71,13 +76,9 @@
         flex-direction: column;
         align-items: center;
         justify-content: center;
-        gap: 14px;
-        padding: 32px;
-        color: #cfd6dd;
-        text-align: center;
-        background: radial-gradient(circle at 50% 40%, #1a2028 0%, #0b0d10 70%);
+        background-color: rgba(0, 0, 0, 0.7);
         transition: opacity 0.35s ease;
-        z-index: 10;
+        z-index: 3020;
       }
 
       #boot-status.hidden {
@@ -85,45 +86,47 @@
         pointer-events: none;
       }
 
-      #boot-status .title {
-        font-size: 18px;
-        letter-spacing: 0.08em;
-        color: #8ea3b8;
+      /* 原版 `.img-loading-icon{width:64px;height:64px}` */
+      .img-loading-icon {
+        display: block;
+        width: 64px;
+        height: 64px;
+        user-select: none;
       }
 
+      /* 原版 `.endless-r{animation:rotating .4s linear infinite}` */
+      .endless-r {
+        animation: rotating 0.4s linear infinite;
+      }
+
+      @keyframes rotating {
+        from {
+          transform: rotate(0deg);
+        }
+        to {
+          transform: rotate(1turn);
+        }
+      }
+
+      /* 出错信息：图标下方一行等宽小字（正常加载时是空的，不占位） */
       #boot-status .detail {
-        max-width: 760px;
+        position: absolute;
+        top: calc(50% + 56px);
+        left: 50%;
+        transform: translateX(-50%);
+        width: min(760px, 86vw);
         font-size: 13px;
         line-height: 1.7;
-        color: #7c8794;
+        color: #9aa4ae;
         white-space: pre-wrap;
         text-align: left;
         font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
       }
 
-      #boot-status.error .title {
+      #boot-status.error .detail {
         color: #ff8b7a;
       }
 
-      #boot-status.error .detail {
-        color: #d7a49b;
-      }
-
-      #boot-progress {
-        width: 220px;
-        height: 3px;
-        overflow: hidden;
-        background: #222a33;
-        border-radius: 2px;
-      }
-
-      #boot-progress > i {
-        display: block;
-        width: 0%;
-        height: 100%;
-        background: #4a9be8;
-        transition: width 0.2s ease;
-      }
     </style>
   </head>
   <body>
@@ -131,8 +134,13 @@
       <canvas id="render-canvas"></canvas>
 
       <div id="boot-status">
-        <div class="title">正在加载球桌场景…</div>
-        <div id="boot-progress"><i></i></div>
+        <!-- 原版的加载图标（64x64，`endless-r` 匀速旋转） -->
+        <img
+          class="img-loading-icon endless-r"
+          src="/page/19fde9655ac9e264f1555d6fdd06c7be.png"
+          alt=""
+          draggable="false"
+        />
         <div class="detail" id="boot-detail"></div>
       </div>
 
