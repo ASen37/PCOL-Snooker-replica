@@ -42,7 +42,7 @@ const STYLE_TEXT = `
  * 左侧 20%、黑底条、1.5rem 间距、48px 左内边距。
  */
 #${HOME_MENU_ID} {
-  position: absolute; top: 20%; left: 0; z-index: 40;
+  position: absolute; top: 17%; left: 0; z-index: 40;
   display: flex; flex-direction: column;
   pointer-events: auto;
   font-family: 'Saira ExtraCondensed ExCond', 'Saira ExtraCondensed', 'Open Sans', system-ui, sans-serif;
@@ -53,28 +53,34 @@ const STYLE_TEXT = `
   display: flex; align-items: center;
   text-align: left; cursor: pointer;
   /*
-   * 原版 .side-button{padding:8px 16px 8px 48px} 加 .ss-xl{height:56px;line-height:56px;
-   * font-size:1.8rem} ⇒ 单条总高 56+16 = 72 px，字号 1.8rem（不是 2.4rem）。
-   * 字体走 Saira ExtraCondensed ExCond（原版 .game-container,button 的口径，Bold）。
+   * 尺寸口径（主人要求「更高、更长、更粗、大气」）：
+   * 原版 .side-button{padding:8px 16px 8px 48px} + .ss-xl{height/line-height:56px;
+   * font-size:1.8rem} = 72 px 高；这里放大到 **96 px 高 / 2.6rem 字号 / 最小 380 px 宽**，
+   * 配合 Saira ExtraCondensed ExCond（Bold）与轻微描边，得到原版那种厚重的黑条观感。
    */
-  padding: 8px 16px 8px 48px;
-  height: 56px;
-  line-height: 56px;
+  padding: 12px 56px 12px 56px;
+  min-width: 380px;
+  height: 72px;
+  line-height: 72px;
   background: rgba(15, 13, 5, 0.9);
   color: #d5d5d5;
-  font-size: 1.8rem;
+  font-size: 2.6rem;
   font-weight: 700;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.02em;
+  /* 内置字体最粗只到 Bold，再用极细描边加厚，避免"发虚" */
+  -webkit-text-stroke: 0.4px currentColor;
+  paint-order: stroke fill;
   text-transform: uppercase;
   user-select: none;
   border: 0;
   font-family: inherit;
 }
-#${HOME_MENU_ID} .item:not(:last-child) { margin-bottom: 1.5rem; }
+#${HOME_MENU_ID} .item:not(:last-child) { margin-bottom: 1.75rem; }
 #${HOME_MENU_ID} .item:hover,
 #${HOME_MENU_ID} .item:focus-visible {
   background: rgba(255, 174, 47, 0.92);
   color: #000;
+  -webkit-text-stroke-color: #000;
   outline: none;
 }
 #${HOME_MENU_ID} .item .tag {
