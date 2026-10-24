@@ -59,7 +59,6 @@ const STYLE_TEXT = `
    * 配合 Saira ExtraCondensed ExCond（Bold）与轻微描边，得到原版那种厚重的黑条观感。
    */
   padding: 12px 56px 12px 56px;
-  min-width: 380px;
   height: 72px;
   line-height: 72px;
   background: rgba(15, 13, 5, 0.9);
@@ -76,6 +75,16 @@ const STYLE_TEXT = `
   font-family: inherit;
 }
 #${HOME_MENU_ID} .item:not(:last-child) { margin-bottom: 1.75rem; }
+
+/*
+ * 阶梯状（原版的观感）：**第 1 项最长，往下逐级缩短**。
+ * 每级收 30 px，文字始终左对齐，所以右边形成一条斜边。
+ */
+#${HOME_MENU_ID} .item:nth-child(1) { width: 430px; }
+#${HOME_MENU_ID} .item:nth-child(2) { width: 400px; }
+#${HOME_MENU_ID} .item:nth-child(3) { width: 370px; }
+#${HOME_MENU_ID} .item:nth-child(4) { width: 340px; }
+#${HOME_MENU_ID} .item:nth-child(5) { width: 310px; }
 #${HOME_MENU_ID} .item:hover,
 #${HOME_MENU_ID} .item:focus-visible {
   background: rgba(255, 174, 47, 0.92);
