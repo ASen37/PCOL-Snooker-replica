@@ -133,6 +133,7 @@ import {
   type ShotLogData,
   type ShotParams,
   type StrokeGeomContext,
+  TraceRecorder,
   type Trace,
   type World,
 } from '@pcol/sim-core';
@@ -344,6 +345,16 @@ export class LocalMatch {
   private _authority = true;
 
   /** `applyTraceFrame()` 的临时缓冲（每帧复用，避免 22 球 × 每帧分配） */
+  /*
+   * ---- 本机回放用：把每一杆录成关键帧 ----
+   *
+   * 单机模式物理全在本地跑，原本**不产出 Trace**（只有服务端才录）；
+   * 但「回放上一杆」需要它，所以在 `shoot()` 开录、`update()` 每步记一帧、
+   * `finishShot()` 收尾存进 `_lastTrace`。
+   */
+  private _recorder: TraceRecorder | null = null;
+  private _lastTrace: Trace | null = null;
+
   private readonly _frameA = new Float32Array(FRAME_COMPONENTS_PER_BALL);
   private readonly _frameB = new Float32Array(FRAME_COMPONENTS_PER_BALL);
 
@@ -498,6 +509,10 @@ export class LocalMatch {
 
     this._seq++;
     this._phase = MatchPhase.SIMULATING;
+
+    // 起录：第 0 帧 = 击球瞬间的球位（回放从这一帧开始）
+    this._recorder = new TraceRecorder({ shotSeq: this._seq, seed: this._seq });
+    this._recorder.recordFrame(this.world.balls);
     // 杆已经出去了，母球不再「在手中」（原版 `checkResult` 里 `t.inHand = 0`）
     this._inHand = InHandLevel.NONE;
     // 出杆后自动站起来（延迟见 AUTO_STAND_DELAY_SECONDS）
@@ -569,6 +584,8 @@ export class LocalMatch {
      */
     this.world.step(clamped);
     this.syncBalls();
+    // 录制当前物理步（回放用；每帧记满 22 颗球，落袋的写 NaN）
+    this._recorder?.recordFrame(this.world.balls);
 
     if (this.world.allAsleep) this.finishShot();
   }
@@ -587,6 +604,15 @@ export class LocalMatch {
   private finishShot(): void {
     const pending = this._pendingShot;
     this._phase = MatchPhase.READY;
+    /*
+     * 收尾录制：把最后一帧（全部静止）也记进去，然后留在 `_lastTrace` 里给回放用。
+     * 必须先记最后一帧再 `finish()`，否则回放会少掉停球那一下。
+     */
+    if (this._recorder) {
+      this._recorder.recordFrame(this.world.balls);
+      this._lastTrace = this._recorder.finish();
+      this._recorder = null;
+    }
     if (!pending) return;
 
     const log = this.world.endShotLog();
@@ -1108,6 +1134,11 @@ export class LocalMatch {
     }
     this.settleAfterBookkeeping();
     return true;
+  }
+
+  /** 最近一杆的关键帧（本机录制；还没打过杆时为 `null`）。回放功能用它。 */
+  get lastTrace(): Trace | null {
+    return this._lastTrace;
   }
 
   /** 台面上球心的高度（= 台面 + 半径；与 `sim-core` 的 `createWorld` 同源） */

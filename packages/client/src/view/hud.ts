@@ -364,9 +364,13 @@ export class GameHud {
   private readonly messageBox: HTMLElement;
   private readonly shade: HTMLElement;
   private readonly pauseButton: HTMLButtonElement;
+  private readonly replayButton: HTMLButtonElement;
 
   /** 点击暂停按钮的回调（`main.ts` 注入：回主菜单） */
   private onPause: (() => void) | null = null;
+
+  /** 点击回放按钮的回调（`main.ts` 注入：回放最近一杆） */
+  private onReplay: (() => void) | null = null;
   private readonly messageTitleEl: HTMLElement;
   private readonly messageBodyEl: HTMLElement;
   private readonly helpBox: HTMLElement;
@@ -475,6 +479,20 @@ export class GameHud {
     });
     this.root.appendChild(this.pauseButton);
 
+    /*
+     * ---- 回放按钮（原版同样放在暂停按钮旁边，图标取图集 `.replay-icon`）----
+     * 位置由 CSS 放在暂停按钮正下方（`top: 118px`）。
+     */
+    this.replayButton = el('button', 'replay-button');
+    this.replayButton.type = 'button';
+    this.replayButton.title = 'REPLAY LAST SHOT';
+    this.replayButton.appendChild(el('i', 'replay-icon sprite-icon'));
+    this.replayButton.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      this.onReplay?.();
+    });
+    this.root.appendChild(this.replayButton);
+
     this.messageBox = el('div', 'pcol-message message-box');
     this.messageTitleEl = el('h3', 'msg-title');
     this.messageBodyEl = el('div', 'msg-body');
@@ -511,6 +529,11 @@ export class GameHud {
   /** 注入暂停按钮的行为（`main.ts` 里回主菜单） */
   setPauseHandler(handler: (() => void) | null): void {
     this.onPause = handler;
+  }
+
+  /** 注入回放按钮的行为（`main.ts` 里回放最近一杆） */
+  setReplayHandler(handler: (() => void) | null): void {
+    this.onReplay = handler;
   }
 
   /** 状态面板开关（`H`）。原版没有这块，所以默认关闭。 */

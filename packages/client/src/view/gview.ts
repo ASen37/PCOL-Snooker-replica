@@ -961,8 +961,26 @@ export class GView {
       (this.match?.phase === MatchPhase.SIMULATING && this.match?.hotseat !== true) ||
       this.isPlayingTrace;
     this.stick?.mesh?.setEnabled(localStickNeeded);
+    /*
+     * 回放期间**球杆不隐藏**（主人要求）：上面的 `localStickNeeded` 只看
+     * 瞄准/出杆态，回放时两样都不成立会把杆关掉，这里强制打开。
+     */
+    if (this.replayTrace) this.stick?.mesh?.setEnabled(true);
 
-    if (this.player.isPlaying) {
+    if (this.replayTrace && this.replayPlayer) {
+      /*
+       * ---- 回放中：只推进回放播放器，物理停摆 ----
+       *
+       * 球位由 `applyFrame()` 按关键帧插值写回网格；球杆保持（主人要求不隐藏）。
+       */
+      const rp = this.replayPlayer;
+      if (rp.isPlaying) {
+        rp.speed = this.replaySlomo ? 0.25 : 1;
+        rp.advance(dt);
+        this.applyFrame(this.replayTrace, rp.currentFrame, 0);
+        if (!rp.isPlaying) this.setMessage('回放结束', 'info');
+      }
+    } else if (this.player.isPlaying) {
       this.drivePlayback(dt);
       /*
        * ⚠️ 播放期间 `update()` 不会被调用（本地物理停摆），但「出杆后自动起身」
@@ -1610,6 +1628,91 @@ esetStroke() 才拉回静止位。
     return this.match?.lastShot ?? null;
   }
 
+  // ------------------------------------------------------------ 回放 API
+
+  /** 是否正在回放（`main.ts` 用它来隐藏 HUD / 锁输入） */
+  get replayActive(): boolean {
+    return this.replayTrace !== null;
+  }
+
+  /** 回放是否正在播放（false = 暂停） */
+  get replayPlaying(): boolean {
+    return this.replayPlayer?.isPlaying === true;
+  }
+
+  /** 回放进度 0..1 */
+  get replayProgress(): number {
+    return this.replayPlayer?.progress ?? 0;
+  }
+
+  /**
+   * 开始回放**最近一杆**（原版 replay 控制器的 `_play(0)`）。
+   *
+   * @returns 是否成功进入回放（没有可回放的杆 / 已在回放中 ⇒ false）
+   */
+  startReplay(): boolean {
+    const match = this.match;
+    const trace = match?.lastTrace ?? null;
+    if (!match || !trace || trace.frames <= 0) return false;
+    if (this.replayTrace) return false;
+
+    this.replayTrace = trace;
+    const player = new TracePlayer();
+    player.load(trace);
+    this.replayPlayer = player;
+    this.replaySlomo = false;
+    // 从第 0 帧贴上去（原版也是先 seek(0) 再播）
+    this.applyFrame(trace, 0, 0);
+    player.seek(0);
+    player.load(trace);
+    return true;
+  }
+
+  /** 播放 / 暂停（原版 SPACE） */
+  replayPlay(): void {
+    const player = this.replayPlayer;
+    if (!player || !this.replayTrace) return;
+    // 播到末尾再按播放 ⇒ 从头再来（和原版 `_play(0)` 一致）
+    if (player.progress >= 1) {
+      player.load(this.replayTrace);
+      this.applyFrame(this.replayTrace, 0, 0);
+      return;
+    }
+    player.play();
+  }
+
+  replayPause(): void {
+    this.replayPlayer?.pause();
+  }
+
+  /** 拖动/点击进度条：ratio 0..1 */
+  replaySeek(ratio: number): void {
+    const player = this.replayPlayer;
+    const trace = this.replayTrace;
+    if (!player || !trace) return;
+    const last = Math.max(0, trace.frames - 1);
+    const frame = Math.round(Math.min(1, Math.max(0, ratio)) * last);
+    player.seek(frame);
+    this.applyFrame(trace, frame, 0);
+  }
+
+  /** 慢动作（原版按住 S：`timeScale = .25`） */
+  replaySetSlowMotion(on: boolean): void {
+    this.replaySlomo = on;
+  }
+
+  get replaySlowMotion(): boolean {
+    return this.replaySlomo;
+  }
+
+  /** 退出回放：把球位恢复成对局当前状态（原版切回 gaming 也会重新同步） */
+  exitReplay(): void {
+    this.replayTrace = null;
+    this.replayPlayer = null;
+    this.replaySlomo = false;
+    this.match?.syncBalls();
+  }
+
   /**
    * 一杆结束：把判罚写进 HUD 的提示框。
    *
@@ -1692,6 +1795,17 @@ esetStroke() 才拉回静止位。
   /** 对手那根杆（懒加载；加载失败就是 `null`，玩法不受影响） */
   /** 力度条（原版 `powerview`；见 `view/powerBar.ts`） */
   private powerBar: PowerBarHandle | null = null;
+
+  /*
+   * ---- 回放（原版 `replay` 控制器 / `replay-control`）----
+   *
+   * 回放对象 = **最近一杆**（`LocalMatch.lastTrace`，两人拿到的是同一杆），
+   * 由玩家主动触发。回放期间：HUD 隐藏、球杆保留、物理停摆。
+   */
+  private replayPlayer: TracePlayer | null = null;
+  private replayTrace: Trace | null = null;
+  /** 慢动作（原版按住 S：`timeScale = .25`） */
+  private replaySlomo = false;
 
   /** 入场飞入动效（原版 `_enterAnimation`；见 `view/introFly.ts`） */
   private intro: IntroFlyHandle | null = null;

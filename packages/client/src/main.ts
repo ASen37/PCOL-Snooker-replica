@@ -36,6 +36,7 @@ import { createSettingsStore } from './view/settings.js';
 import { createSettingsPanel, type SettingsPanelHandle } from './view/settingsPanel.js';
 import { createAboutBox, createHomeMenu, type AboutBoxHandle, type HomeMenuHandle } from './view/homeMenu.js';
 import { createPauseBox, type PauseBoxHandle } from './view/pauseBox.js';
+import { createReplayBar, type ReplayBarHandle } from './view/replayBar.js';
 import { NetClient } from './net/connection.js';
 import { decodeTrace } from '@pcol/sim-core';
 import { Op, type AimStatePayload } from '@pcol/protocol';
@@ -149,6 +150,8 @@ let menuTip: { title: string; body: string; kind: 'success' | 'info' | 'warn' } 
 let aboutBox: AboutBoxHandle | null = null;
 /** 暂停盒子（原版 `.pause-box`） */
 let pauseBox: PauseBoxHandle | null = null;
+/** 回放控制条（原版 `.replay-control`） */
+let replayBar: ReplayBarHandle | null = null;
 
 /**
  * 现在是否处在**对局中**（可接受游戏输入）。
@@ -157,7 +160,10 @@ let pauseBox: PauseBoxHandle | null = null;
  * 原版这些界面打开时整层输入也是关的。
  */
 const inGame = (): boolean =>
-  gameStarted && pauseBox?.isOpen !== true && aboutBox?.isOpen !== true;
+  gameStarted &&
+  pauseBox?.isOpen !== true &&
+  aboutBox?.isOpen !== true &&
+  !view.replayActive;
 
   // ---- 第一步：渲染 + M4a 玩法装配 ----
   let input: FpcInputHandle | null = null;
@@ -201,10 +207,17 @@ const inGame = (): boolean =>
          */
         const placing = placeBall?.active ?? false;
         const tip = menuTip;
+        // 回放期间同步回放条（进度 / 播放态 / 慢动作高亮）
+        if (view.replayActive && replayBar) {
+          replayBar.setProgress(view.replayProgress);
+          replayBar.setPlaying(view.replayPlaying);
+          replayBar.setSlowMotion(view.replaySlowMotion);
+        }
         hud.update({
           ...state,
           placing,
-          visible: state.visible && gameStarted,
+          // 回放期间 HUD 隐藏（主人要求：HUD 隐藏、球杆保留）
+          visible: state.visible && gameStarted && !view.replayActive,
           messageTitle: placing
             ? 'PLACE CUE BALL'
             : (tip?.title ?? state.messageTitle ?? null),
@@ -570,6 +583,60 @@ const inGame = (): boolean =>
       },
     });
 
+    /*
+     * ---- 回放（原版 `replay-control`）----
+     *
+     * 回放对象 = **最近一杆**（`LocalMatch.lastTrace`）；两人回放的是同一杆。
+     * 回放期间：HUD 隐藏、球杆保留、物理停摆（`gview` 里只推进回放播放器）。
+     */
+    replayBar = createReplayBar(document.body, {
+      onPlay: () => view.replayPlay(),
+      onPause: () => view.replayPause(),
+      onSeek: (ratio) => view.replaySeek(ratio),
+      onClose: () => stopReplay(),
+    });
+
+    const startReplay = (): void => {
+      if (view.replayActive) return;
+      if (!view.startReplay()) {
+        view.setMessage('还没有可回放的杆', 'warn');
+        return;
+      }
+      replayBar?.open();
+      replayBar?.setPlaying(view.replayPlaying);
+      replayBar?.setProgress(0);
+      menuTip = null;
+    };
+
+    const stopReplay = (): void => {
+      if (!view.replayActive) return;
+      view.exitReplay();
+      replayBar?.close();
+    };
+
+    hud.setReplayHandler(startReplay);
+
+    /*
+     * 回放键位（原版口径）：`SPACE` 播放/暂停、按住 `S` 慢动作（0.25×）、`Esc` 关闭。
+     */
+    window.addEventListener('keydown', (ev) => {
+      if (!view.replayActive) return;
+      if (ev.key === ' ') {
+        ev.preventDefault();
+        if (view.replayPlaying) view.replayPause();
+        else view.replayPlay();
+        return;
+      }
+      if (ev.key === 's' || ev.key === 'S') {
+        ev.preventDefault();
+        view.replaySetSlowMotion(true);
+      }
+    });
+    window.addEventListener('keyup', (ev) => {
+      if (!view.replayActive) return;
+      if (ev.key === 's' || ev.key === 'S') view.replaySetSlowMotion(false);
+    });
+
     // 右上暂停按钮：打开暂停盒子（原版点 ❚❚ 就是这个）
     const openPause = (): void => {
       if (!gameStarted) return;
@@ -593,6 +660,11 @@ const inGame = (): boolean =>
      */
     window.addEventListener('keydown', (ev) => {
       if (ev.key !== 'Escape') return;
+      if (view.replayActive) {
+        ev.preventDefault();
+        stopReplay();
+        return;
+      }
       if (pauseBox?.isOpen) {
         ev.preventDefault();
         pauseBox.close();

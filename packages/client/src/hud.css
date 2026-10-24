@@ -707,3 +707,39 @@
   background-position: -4px -93px;
   margin: 0 4px;
 }
+
+/* ---------------------------------------------------------------- 回放按钮 */
+
+/* 在暂停按钮**正下方**，同样 56x56、半透明（原版也是并排的控制按钮） */
+.pcol-hud .replay-button {
+  position: absolute;
+  top: 118px;
+  right: 18px;
+  width: 56px;
+  height: 56px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  pointer-events: auto;
+}
+
+/* 原版 `.replay-icon`：40x31 @ -46px -4px */
+.pcol-hud .replay-button .replay-icon {
+  width: 40px;
+  height: 31px;
+  background-position: -46px -4px;
+  background-size: 114px 114px;
+  opacity: 0.6;
+  transform: scale(0.85);
+  transition: opacity 0.15s ease;
+  filter: drop-shadow(0 0 2px rgba(0, 0, 0, 0.85));
+}
+
+.pcol-hud .replay-button:hover .replay-icon {
+  opacity: 1;
+  filter: drop-shadow(0 0 3px rgba(255, 174, 47, 0.9));
+}
