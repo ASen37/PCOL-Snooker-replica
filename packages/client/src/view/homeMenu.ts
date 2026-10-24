@@ -39,7 +39,9 @@ const STYLE_ID = `${HOME_MENU_ID}-style`;
 const STYLE_TEXT = `
 /*
  * 视觉语言与 HUD 同族（原版 reverse/page/index.css 的口径）：
- * 左侧 20%、黑底条、1.5rem 间距、48px 左内边距。
+ * 左侧、黑底条、阶梯宽度、右对齐文字。
+ *
+ * 入场动画：相机停稳后，五个选项**从上到下依次弹出**（每条间隔 80 ms）。
  */
 #${HOME_MENU_ID} {
   position: absolute; top: 17%; left: 0; z-index: 40;
@@ -79,15 +81,37 @@ const STYLE_TEXT = `
 }
 #${HOME_MENU_ID} .item:not(:last-child) { margin-bottom: 1.75rem; }
 
+/* 逐条弹出：从左侧滑入 + 淡入，间隔 80 ms */
+#${HOME_MENU_ID}.is-entering .item {
+  opacity: 0;
+  animation: pcol-item-in 0.42s cubic-bezier(0.2, 0.7, 0.2, 1) forwards;
+}
+#${HOME_MENU_ID}.is-entering .item:nth-child(1) { animation-delay: 0ms; }
+#${HOME_MENU_ID}.is-entering .item:nth-child(2) { animation-delay: 80ms; }
+#${HOME_MENU_ID}.is-entering .item:nth-child(3) { animation-delay: 160ms; }
+#${HOME_MENU_ID}.is-entering .item:nth-child(4) { animation-delay: 240ms; }
+#${HOME_MENU_ID}.is-entering .item:nth-child(5) { animation-delay: 320ms; }
+
+@keyframes pcol-item-in {
+  from {
+    opacity: 0;
+    transform: translateX(-18px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
 /*
  * 阶梯状（原版的观感）：**第 1 项最长，往下逐级缩短**。
  * 每级收 30 px，文字始终左对齐，所以右边形成一条斜边。
  */
-#${HOME_MENU_ID} .item:nth-child(1) { width: 258px; }
-#${HOME_MENU_ID} .item:nth-child(2) { width: 240px; }
-#${HOME_MENU_ID} .item:nth-child(3) { width: 222px; }
-#${HOME_MENU_ID} .item:nth-child(4) { width: 204px; }
-#${HOME_MENU_ID} .item:nth-child(5) { width: 186px; }
+#${HOME_MENU_ID} .item:nth-child(1) { width: 322px; }
+#${HOME_MENU_ID} .item:nth-child(2) { width: 296px; }
+#${HOME_MENU_ID} .item:nth-child(3) { width: 270px; }
+#${HOME_MENU_ID} .item:nth-child(4) { width: 244px; }
+#${HOME_MENU_ID} .item:nth-child(5) { width: 218px; }
 #${HOME_MENU_ID} .item:hover,
 #${HOME_MENU_ID} .item:focus-visible {
   background: rgba(255, 174, 47, 0.92);
@@ -149,8 +173,17 @@ export function createHomeMenu(options: HomeMenuOptions): HomeMenuHandle {
   host.appendChild(root);
 
   let visible = options.visible === true;
+
+  /** 重新播放"逐条弹出"（先摘类 + 强制重排，否则同一元素不会重启动画） */
+  const replayEnterAnimation = (): void => {
+    root.classList.remove('is-entering');
+    void root.offsetWidth;
+    root.classList.add('is-entering');
+  };
+
   const sync = (): void => {
     root.classList.toggle('is-hidden', !visible);
+    if (visible) replayEnterAnimation();
   };
   sync();
 
