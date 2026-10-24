@@ -247,6 +247,23 @@ const ABOUT_STYLE = `
   margin-top: 12px; padding-top: 10px;
   border-top: 1px solid rgba(255, 255, 255, 0.06);
 }
+#${ABOUT_ID} .close-icon-button {
+  position: absolute; top: 8px; right: 10px;
+  width: 34px; height: 34px;
+  display: flex; align-items: center; justify-content: center;
+  padding: 0; border: 0; background: transparent; cursor: pointer;
+}
+#${ABOUT_ID} .sprite-close-icon {
+  display: block; width: 30px; height: 31px;
+  background-image: url('/page/ui-sprite.png');
+  background-repeat: no-repeat;
+  background-size: 114px 114px;
+  background-position: -46px -41px;
+  opacity: 0.6;
+  transition: opacity 0.15s ease;
+}
+#${ABOUT_ID} .close-icon-button:hover .sprite-close-icon { opacity: 1; }
+#${ABOUT_ID} .box { position: relative; }
 #${ABOUT_ID} .btn {
   cursor: pointer; padding: 3px 12px; border-radius: 2px; font-size: 12px;
   color: #d5d5d5; background: rgba(255, 255, 255, 0.08);
@@ -280,6 +297,21 @@ export function createAboutBox(host: HTMLElement): AboutBoxHandle {
   const title = document.createElement('h2');
   title.textContent = 'ABOUT';
   box.appendChild(title);
+
+  // 右上角关闭图标（原版 `.close-icon`）
+  const closeIconBtn = document.createElement('button');
+  closeIconBtn.type = 'button';
+  closeIconBtn.className = 'close-icon-button';
+  closeIconBtn.title = 'CLOSE (ESC)';
+  const closeSprite = document.createElement('span');
+  closeSprite.className = 'sprite-close-icon';
+  closeIconBtn.appendChild(closeSprite);
+  closeIconBtn.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    root.classList.add('is-hidden');
+    opened = false;
+  });
+  box.appendChild(closeIconBtn);
 
   const lines: readonly string[] = [
     'PCOL - SNOOKER REPLICA · REVERSE-ENGINEERED FOR STUDY.',

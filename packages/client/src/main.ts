@@ -665,6 +665,12 @@ const inGame = (): boolean =>
       if (ev.key === 's' || ev.key === 'S') {
         ev.preventDefault();
         view.replaySetSlowMotion(true);
+        return;
+      }
+      // 原版 `C`：切换回放机位
+      if (ev.key === 'c' || ev.key === 'C') {
+        ev.preventDefault();
+        view.replayCycleCamera();
       }
     });
     window.addEventListener('keyup', (ev) => {

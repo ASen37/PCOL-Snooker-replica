@@ -211,6 +211,7 @@ export function createReplayBar(host: HTMLElement, handlers: ReplayBarHandlers):
   for (const [key, label] of [
     ['SPACE', 'PLAY/PAUSE'],
     ['S', 'SLOW-MO'],
+    ['C', 'CAMERA'],
     ['ESC', 'CLOSE'],
   ] as const) {
     const item = document.createElement('div');

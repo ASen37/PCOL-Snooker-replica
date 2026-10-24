@@ -974,6 +974,17 @@ export class GView {
        * 球位由 `applyFrame()` 按关键帧插值写回网格；球杆保持（主人要求不隐藏）。
        */
       const rp = this.replayPlayer;
+      // 机位 1：俯视全景（原版 `C` 切换的那类机位）
+      if (this.replayCamMode === 1) {
+        const cx = PLAY_AREA.position.x;
+        const cz = PLAY_AREA.position.z;
+        const angle = (-70 / 180) * Math.PI;
+        const radius = 5.4;
+        this.writeCameraPose(
+          { x: cx + Math.sin(angle) * radius, y: 3.6, z: cz + Math.cos(angle) * radius },
+          { x: cx, y: PLAY_AREA.position.y, z: cz },
+        );
+      }
       if (rp.isPlaying) {
         rp.speed = this.replaySlomo ? 0.25 : 1;
         rp.advance(dt);
@@ -1066,7 +1077,26 @@ export class GView {
      * 这个顺序），而 `fpc.pose` 是**实时 getter** ⇒ 这样相机的「眼睛位置 + 注视方向」
      * 才能在同一帧用上受限俯仰。放在前面会整整晚一帧。
      */
-    if (this.camMode === CameraMode.FPC && this.fpcCamera) {
+    if (this.replayTrace && this.fpcCamera) {
+      /*
+       * 回放期间**相机由回放接管**（原版 replay 控制器有自己的机位表）：
+       * 机位 0 = 保持不动；机位 1 = 俯视全景（`C` 切换）。
+       * ⚠️ 必须在这里接管，否则下面的 FPC 分支会每帧把机位写回去（实测相机不动）。
+       */
+      if (this.replayCamMode === 1) {
+        const cx = PLAY_AREA.position.x;
+        const cz = PLAY_AREA.position.z;
+        const angle = (-70 / 180) * Math.PI;
+        const radius = 5.4;
+        this.writeCameraPose(
+          { x: cx + Math.sin(angle) * radius, y: 3.6, z: cz + Math.cos(angle) * radius },
+          { x: cx, y: PLAY_AREA.position.y, z: cz },
+        );
+      } else if (this.fpc) {
+        // 机位 0 = 回到玩家自己的机位（切回来时不会停在俯视图上）
+        this.applyFpcPose(this.fpcCamera, this.fpc.pose);
+      }
+    } else if (this.camMode === CameraMode.FPC && this.fpcCamera) {
       /*
      * ---- 入场飞入（原版 `_enterAnimation`）----
      *
@@ -1696,6 +1726,16 @@ esetStroke() 才拉回静止位。
     this.applyFrame(trace, frame, 0);
   }
 
+  /** 切换回放机位（原版 `C`）：0 = 当前机位 / 1 = 俯视全景 */
+  replayCycleCamera(): void {
+    this.replayCamMode = this.replayCamMode === 0 ? 1 : 0;
+  }
+
+  /** 当前回放机位（0 / 1） */
+  get replayCameraMode(): number {
+    return this.replayCamMode;
+  }
+
   /** 慢动作（原版按住 S：`timeScale = .25`） */
   replaySetSlowMotion(on: boolean): void {
     this.replaySlomo = on;
@@ -1726,6 +1766,7 @@ esetStroke() 才拉回静止位。
     this.replayTrace = null;
     this.replayPlayer = null;
     this.replaySlomo = false;
+    this.replayCamMode = 0;
     this.match?.syncBalls();
   }
 
@@ -1822,6 +1863,9 @@ esetStroke() 才拉回静止位。
   private replayTrace: Trace | null = null;
   /** 慢动作（原版按住 S：`timeScale = .25`） */
   private replaySlomo = false;
+
+  /** 回放机位：0 = 当前 FPC 机位，1 = 俯视全景（原版 `C` 切换机位） */
+  private replayCamMode = 0;
 
   /** 入场飞入动效（原版 `_enterAnimation`；见 `view/introFly.ts`） */
   private intro: IntroFlyHandle | null = null;

@@ -72,6 +72,7 @@ const defaultDom: SettingsDom = {
 
 /** 面板样式（只在打开时注入；id 用于去重） */
 const STYLE_ID = `${SETTINGS_PANEL_ID}-style`;
+
 const STYLE_TEXT = `
 /*
  * 视觉语言与 HUD 同一套（原版 reverse/page/index.css 的口径）：
@@ -94,7 +95,28 @@ const STYLE_TEXT = `
   box-shadow: 0 18px 48px rgba(0, 0, 0, 0.6);
   padding: 14px 0 0;
 }
+
 #${SETTINGS_PANEL_ID} .h2 {
+  display: flex;
+  align-items: center;
+}
+/* 关闭按钮（原版 sprite 图集 .close-icon 30x31 @ -46px -41px） */
+#${SETTINGS_PANEL_ID} .close-icon-button {
+  display: flex; align-items: center; justify-content: center;
+  width: 34px; height: 34px;
+  margin-left: auto; padding: 0;
+  border: 0; background: transparent; cursor: pointer;
+}
+#${SETTINGS_PANEL_ID} .sprite-close-icon {
+  display: block; width: 30px; height: 31px;
+  background-image: url('/page/ui-sprite.png');
+  background-repeat: no-repeat;
+  background-size: 114px 114px;
+  background-position: -46px -41px;
+  opacity: 0.6;
+  transition: opacity 0.15s ease;
+}
+#${SETTINGS_PANEL_ID} .close-icon-button:hover .sprite-close-icon { opacity: 1; }
   margin: 0; padding: 0 2.5rem 6px;
   font-family: 'Saira ExtraCondensed', 'Open Sans', system-ui, sans-serif;
   font-size: 1.6rem; font-weight: 700; letter-spacing: 0.08em;
@@ -267,6 +289,22 @@ export function createSettingsPanel(options: SettingsPanelOptions): SettingsPane
     const h2 = dom.createElement('span');
     h2.textContent = 'SETTINGS';
     title.appendChild(h2);
+    /*
+     * 关闭按钮（原版 `.close-icon` 30×31 @ -46px -41px）：
+     * 与底部"关闭"文字按钮等价，只是右上角更顺手。
+     */
+    const closeIcon = dom.createElement('button');
+    closeIcon.setAttribute('type', 'button');
+    closeIcon.className = 'close-icon-button';
+    closeIcon.title = 'CLOSE (O / ESC)';
+    const closeSprite = dom.createElement('span');
+    closeSprite.className = 'sprite-close-icon';
+    closeIcon.appendChild(closeSprite);
+    closeIcon.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      close();
+    });
+    title.appendChild(closeIcon);
     box.appendChild(title);
 
     const sub = dom.createElement('div');

@@ -263,8 +263,10 @@ export const HELP_SECTIONS: readonly {
     rows: [
       { key: '/', label: 'SHOW / HIDE THIS GUIDE' },
       { key: 'O', label: 'SETTINGS' },
+      { key: 'ESC', label: 'PAUSE MENU', hint: ' (THIS BUILD)' },
       { key: 'H', label: 'STATE PANEL', hint: ' (THIS BUILD)' },
       { key: 'V', label: 'OBSERVER CAMERA', hint: ' (THIS BUILD)' },
+      { key: '', label: 'REPLAY LAST SHOT', hint: ' (◀ BUTTON, TOP-RIGHT)' },
     ],
   },
   {
@@ -287,6 +289,7 @@ export const HELP_SECTIONS: readonly {
       { key: '', label: 'SET POWER', mouse: 'MOUSE WHEEL' },
       { key: 'Alt', label: 'ELEVATION', plus: true, mouse: 'MOUSE WHEEL' },
       { key: 'R', label: 'RESET LOOK' },
+      { key: 'C', label: 'REPLAY CAMERA', hint: ' (IN REPLAY)' },
     ],
   },
 ];
